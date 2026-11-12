@@ -44,6 +44,7 @@ class ControlPlane {
       null, // sessionManager
       this.terminalBridge
     );
+    this.runtime.isAnySearchEnabled = () => store.getSetting('anySearchEnabled') === true;
     this.runtime.terminalBridge = this.terminalBridge;
     this.runtime.multiAgents = this.multiAgents;
     this.runtime.synthesizer = this.synthesizer;
@@ -431,7 +432,7 @@ class ControlPlane {
     });
 
     ipcMain.handle('session:send-chat', async (event, message) => {
-      await this.runtime.processCommand(message, 'adion-chat');
+      await this.runtime.processCommand(message, 'jarvis-chat');
       return this.runtime.sessionManager.getHistory();
     });
 
