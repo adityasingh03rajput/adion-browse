@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node server/index.js",
+    "build": "npx puppeteer browsers install chrome",
     "electron": "node scripts/supervisor.js",
     "test": "node test/domStateMachine.test.js && node test/stateMachinePerception.test.js && node test/semanticAffordanceEngine.test.js"
   },
