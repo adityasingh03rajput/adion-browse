@@ -36,7 +36,7 @@ class GroqProvider extends BaseProvider {
 
     const candidates = [
       options.model || this.model,
-      ...this.zeroCostCandidates
+      ...(options.allowModelFallback === false ? [] : this.zeroCostCandidates)
     ].filter(Boolean).filter((m, idx, arr) => arr.indexOf(m) === idx);
 
     const maxRetries = candidates.length;
@@ -77,6 +77,7 @@ class GroqProvider extends BaseProvider {
 
         const res = await this.fetchFn(this.apiUrl, {
           method: 'POST',
+          signal: options.signal,
           headers: {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${this.apiKey}`
@@ -94,7 +95,7 @@ class GroqProvider extends BaseProvider {
           // If model returned a refusal (e.g. "I'm sorry, but I can't help with that") with 0 actions, failover to next candidate model
           const thoughtLower = (parsed?.thought || '').toLowerCase();
           const isRefusal = thoughtLower.includes("can't help") || thoughtLower.includes("cannot help") || thoughtLower.includes("i'm sorry");
-          if (parsed && !isRefusal && (Array.isArray(parsed.actions) || parsed.thought)) {
+          if (parsed && (!isRefusal || options.allowModelFallback === false) && (Array.isArray(parsed.actions) || parsed.thought || parsed.response)) {
             if (!Array.isArray(parsed.actions)) parsed.actions = [];
             return parsed;
           }

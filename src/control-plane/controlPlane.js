@@ -468,10 +468,11 @@ class ControlPlane {
     });
 
     ipcMain.handle('ai:set-provider', (event, providerName) => {
+      if (this.runtime.commandRunning) throw new Error('Wait for the current request to finish before changing models.');
       const client = this.runtime.modelClient || this.runtime.model;
       if (client) {
-        store.setSetting('activeAIProvider', providerName);
         client.setActiveProvider(providerName);
+        store.setSetting('activeAIProvider', providerName);
         return {
           success: true,
           activeProvider: providerName,
@@ -482,6 +483,7 @@ class ControlPlane {
     });
 
     ipcMain.handle('ai:configure-provider', (event, { name, apiKey, apiUrl, model, pageUrl }) => {
+      if (this.runtime.commandRunning) throw new Error('Wait for the current request to finish before changing models.');
       const client = this.runtime.modelClient || this.runtime.model;
       if (client) {
         const configured = client.configureProvider(name, { apiKey, apiUrl, model, pageUrl });

@@ -104,8 +104,14 @@ class BaseProvider {
       headers['Authorization'] = `Bearer ${this.apiKey}`;
     }
 
-    const res = await this.fetchFn(this.apiUrl, {
+    let targetUrl = (this.apiUrl || '').trim();
+    if ((this.name === 'custom' || this.name === 'freemodel') && targetUrl &&
+        !targetUrl.endsWith('/chat/completions') && !targetUrl.endsWith('/completions')) {
+      targetUrl = targetUrl.replace(/\/+$/, '') + '/chat/completions';
+    }
+    const res = await this.fetchFn(targetUrl, {
       method: 'POST',
+      signal: options.signal,
       headers,
       body: JSON.stringify(payload)
     });

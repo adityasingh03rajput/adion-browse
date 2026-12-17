@@ -43,6 +43,7 @@ class MercuryProvider extends BaseProvider {
 
     let res = await this.fetchFn(targetUrl, {
       method: 'POST',
+      signal: options.signal,
       headers,
       body: JSON.stringify({
         model: modelToUse,
@@ -67,6 +68,7 @@ class MercuryProvider extends BaseProvider {
       maxTokens = 8192;
       res = await this.fetchFn(targetUrl, {
         method: 'POST',
+        signal: options.signal,
         headers,
         body: JSON.stringify({
           model: modelToUse,

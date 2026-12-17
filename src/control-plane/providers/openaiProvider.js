@@ -66,6 +66,7 @@ class OpenAIProvider extends BaseProvider {
 
     const res = await this.fetchFn(this.apiUrl, {
       method: 'POST',
+      signal: options.signal,
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${this.apiKey}`

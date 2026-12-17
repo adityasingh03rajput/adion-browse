@@ -1186,12 +1186,10 @@ class AgentRuntime extends EventEmitter {
 
       if (this.model) {
         try {
-          initialPlan = await Promise.race([
-            this.model.planActions(plannedText, pageContext, conversationHistory),
-            new Promise((_, rej) => setTimeout(() => rej(new Error('initial-plan timeout 25s')), 25000)),
-          ]);
+          initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory);
         } catch (err) {
           console.warn('[AgentRuntime] Initial AI Model planning error:', err.message);
+          throw err;
         }
       }
 
@@ -1810,10 +1808,7 @@ class AgentRuntime extends EventEmitter {
             if (__heartbeat.unref) __heartbeat.unref();
             let nextPlan;
             try {
-              nextPlan = await Promise.race([
-                this.model.planActions(plannedText, livePageContext, augmentedHistory),
-                new Promise((_, rej) => setTimeout(() => rej(new Error('replan timeout 15s')), 15000))
-              ]);
+              nextPlan = await this.model.planActions(plannedText, livePageContext, augmentedHistory);
             } finally {
               clearInterval(__heartbeat);
             }
@@ -1862,6 +1857,11 @@ class AgentRuntime extends EventEmitter {
             }
           } catch (replanErr) {
             console.warn('[AgentRuntime GoalLoop] Re-planning error:', replanErr.message);
+            if (['MODEL_FAILED', 'MODEL_MISSING'].includes(replanErr.code)) {
+              goalAborted = true;
+              finalFeedback = replanErr.message;
+              break;
+            }
             if (this.persistentGoal && replanRetries < 8) {
               replanRetries++;
               this.emit('feedback', { message: `Planner error (${replanErr.message}) — retrying in 8s (${replanRetries}/8)...`, level: 'warning' });
@@ -1960,7 +1960,8 @@ class AgentRuntime extends EventEmitter {
       });
     } catch (err) {
       console.warn('[AgentRuntime] Handled fault:', err.message);
-      const generalizedMsg = this.getGeneralizedErrorMessage(err);
+      const generalizedMsg = ['MODEL_FAILED', 'MODEL_MISSING'].includes(err.code)
+        ? err.message : this.getGeneralizedErrorMessage(err);
       this.setState(AgentState.ERROR, { error: generalizedMsg });
       this.emit('feedback', { message: generalizedMsg, level: 'warning', isCompletion: true });
       this.emit('adion-notification', { type: 'alert', message: generalizedMsg });

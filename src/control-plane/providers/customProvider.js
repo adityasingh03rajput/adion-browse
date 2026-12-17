@@ -49,6 +49,7 @@ class CustomProvider extends BaseProvider {
 
     const res = await this.fetchFn(targetUrl, {
       method: 'POST',
+      signal: options.signal,
       headers,
       body: JSON.stringify(payload)
     });

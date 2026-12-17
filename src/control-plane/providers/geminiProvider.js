@@ -79,6 +79,7 @@ class GeminiProvider extends BaseProvider {
 
     const res = await this.fetchFn(endpoint, {
       method: 'POST',
+      signal: options.signal,
       headers: {
         'Content-Type': 'application/json'
       },
@@ -111,7 +112,7 @@ class GeminiProvider extends BaseProvider {
     }
 
     const modelToUse = options.model || this.model || 'gemini-1.5-pro';
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelToUse}:generateContent?key=${this.apiKey}`;
+    const endpoint = `${this.apiUrl.replace(/\/$/, '')}/${modelToUse}:generateContent?key=${this.apiKey}`;
 
     const rawHistory = Array.isArray(options.history) ? options.history : [];
     const formattedHistory = rawHistory.map(h => {
@@ -137,7 +138,12 @@ class GeminiProvider extends BaseProvider {
         })),
         {
           role: 'user',
-          parts: [{ text: prompt }]
+          parts: [
+            ...(typeof options.imageDataUrl === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(options.imageDataUrl)
+              ? [{ inlineData: { mimeType: options.imageDataUrl.slice(5, options.imageDataUrl.indexOf(';')), data: options.imageDataUrl.slice(options.imageDataUrl.indexOf(',') + 1) } }]
+              : []),
+            { text: prompt }
+          ]
         }
       ],
       generationConfig: {
@@ -150,6 +156,7 @@ class GeminiProvider extends BaseProvider {
 
     const res = await this.fetchFn(endpoint, {
       method: 'POST',
+      signal: options.signal,
       headers: {
         'Content-Type': 'application/json'
       },

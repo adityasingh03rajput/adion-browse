@@ -2156,7 +2156,7 @@ document.addEventListener('DOMContentLoaded', () => {
     groq: {
       displayName: 'Groq Cloud',
       icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-      hint: 'Ultra-fast LPU inference. Free tier included by default with automatic model failover.',
+      hint: 'Ultra-fast LPU inference. Free tier available; the selected model is used without automatic model failover.',
       defaultUrl: 'https://api.groq.com/openai/v1/chat/completions',
       defaultModel: 'openai/gpt-oss-120b',
       suggestedModels: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'allam-2-7b']
@@ -2175,31 +2175,17 @@ document.addEventListener('DOMContentLoaded', () => {
     return null;
   }
 
-  function updateActiveBadgeLabel(activeName, mode) {
-    if (!activeModelLabel) return;
-    if (mode === 'auto') {
-      activeModelLabel.textContent = 'Auto';
-      return;
-    }
-    const target = (mode && mode !== 'auto') ? mode : activeName;
-    const labelMap = {
-      mercury: 'Mercury-3',
-      freemodel: 'FreeModel',
-      gemini: 'Gemini',
-      openai: 'GPT-4o',
-      anthropic: 'Claude',
-      groq: 'Groq',
-      custom: 'Custom'
-    };
-    activeModelLabel.textContent = labelMap[target] || target || 'Auto';
+  function updateActiveBadgeLabel(data) {
+    if (!activeModelLabel || !data) return;
+    const provider = (data.providers || []).find(p => p.name === data.activeProvider);
+    const selection = provider ? `${provider.displayName}: ${provider.currentModel || 'default'}${provider.isConfigured ? '' : ' (setup required)'}` : 'not configured';
+    activeModelLabel.textContent = data.mode === 'auto' ? `Auto: ${selection}` : selection;
+    activeModelLabel.title = `Selected for future requests: ${selection}. The serving model is not independently verified.`;
   }
 
   async function refreshActiveModelBadge() {
     const data = await fetchProviders();
-    if (data) {
-      const active = (data.mode && data.mode !== 'auto') ? data.mode : data.activeProvider;
-      updateActiveBadgeLabel(active, data.mode);
-    }
+    if (data) updateActiveBadgeLabel(data);
   }
 
   function renderModelMenuList(data) {
@@ -2215,8 +2201,8 @@ document.addEventListener('DOMContentLoaded', () => {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
         </span>
         <div class="model-item-details">
-          <span class="model-item-name">Auto (Smart Failover)</span>
-          <span class="model-item-id">Auto-prioritizes configured models / zero-cost fallback</span>
+          <span class="model-item-name">Auto (first configured provider)</span>
+          <span class="model-item-id">Chooses one configured provider; no automatic failover</span>
         </div>
       </div>
       <div class="model-item-actions">
@@ -2225,9 +2211,9 @@ document.addEventListener('DOMContentLoaded', () => {
     `;
     autoItem.addEventListener('click', async () => {
       try {
-        await window.adionAPI?.ai?.setProvider('auto');
-        showAdionToast('AI Model switched to Auto (Smart Failover)', 'success');
-        updateActiveBadgeLabel('auto', 'auto');
+        const selected = await window.adionAPI.ai.setProvider('auto');
+        showAdionToast('AI Model switched to Auto (first configured provider)', 'success');
+        updateActiveBadgeLabel(selected);
         closeModelMenu();
       } catch (err) {
         showAdionToast(`Failed to switch provider: ${err.message}`, 'error');
@@ -2274,9 +2260,9 @@ document.addEventListener('DOMContentLoaded', () => {
       item.addEventListener('click', async (e) => {
         if (e.target.closest('.btn-item-config')) return;
         try {
-          await window.adionAPI?.ai?.setProvider(p.name);
-          showAdionToast(`AI Model switched to ${meta.displayName || p.displayName}`, 'success');
-          updateActiveBadgeLabel(p.name, p.name);
+          const selected = await window.adionAPI.ai.setProvider(p.name);
+          showAdionToast(`${meta.displayName || p.displayName} selected${p.isConfigured ? '' : ' — setup required'}`, p.isConfigured ? 'success' : 'info');
+          updateActiveBadgeLabel(selected);
           closeModelMenu();
           if (!p.isConfigured && p.name !== 'groq') {
             setTimeout(() => openModelConfigModal(p.name), 250);
@@ -2470,12 +2456,12 @@ document.addEventListener('DOMContentLoaded', () => {
           payload.apiKey = apiKey;
         }
 
-        await window.adionAPI?.ai?.configureProvider(payload);
-        await window.adionAPI?.ai?.setProvider(providerName);
+        await window.adionAPI.ai.configureProvider(payload);
+        const selected = await window.adionAPI.ai.setProvider(providerName);
 
         const meta = providerMeta[providerName] || { displayName: providerName };
         showAdionToast(`Saved & activated ${meta.displayName} (${model || 'default'})`, 'success');
-        updateActiveBadgeLabel(providerName, providerName);
+        updateActiveBadgeLabel(selected);
 
         // Refresh cache
         await fetchProviders();

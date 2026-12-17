@@ -1031,12 +1031,14 @@ class MCPServer extends EventEmitter {
       }
 
       case 'ai_set_provider': {
+        if (this.runtime?.commandRunning) throw new Error('Wait for the current request to finish before changing models.');
         if (!this.runtime?.modelClient) throw new Error('ModelClient unavailable');
         const active = this.runtime.modelClient.setActiveProvider(args.provider);
         return { success: true, activeProvider: active ? active.name : args.provider };
       }
 
       case 'ai_configure_credentials': {
+        if (this.runtime?.commandRunning) throw new Error('Wait for the current request to finish before changing models.');
         if (!this.runtime?.modelClient) throw new Error('ModelClient unavailable');
         const updated = this.runtime.modelClient.configureProvider(args.provider, {
           apiKey: args.apiKey,
