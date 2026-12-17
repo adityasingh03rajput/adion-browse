@@ -50,7 +50,7 @@ function toTurn(entry) {
     entry.actions || entry.response?.actions || entry.modelResponse?.actions
   );
   const status = entry.status || entry.response?.status || 'success';
-  const failed = status === 'failed' || status === 'error';
+  const failed = status === 'failed' || status === 'error' || status === 'aborted';
 
   let assistant = thought;
   if (executed) assistant += `${assistant ? ' ' : ''}[executed: ${executed}]`;

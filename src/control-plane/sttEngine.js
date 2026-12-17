@@ -27,17 +27,21 @@ class STTEngine {
     }
 
     let rawTranscript = '';
+    let providerResponded = false;
+    const errors = [];
 
     // 1. High-Performance Whisper-Large-v3-Turbo
     if (config.groqApiKey) {
       try {
         const groqText = await this.queryGroqWhisper(pcmBuffer);
+        providerResponded = true;
         if (groqText && groqText.trim()) {
           console.log(`[STTEngine] Whisper-large-v3-turbo transcribed: "${groqText}"`);
           rawTranscript = groqText.trim();
         }
       } catch (err) {
-        console.warn('[STTEngine] Whisper cloud call failed, using fallback:', err.message);
+        errors.push(`Groq: ${err.message}`);
+        console.warn('[STTEngine] Whisper cloud call failed, trying local Whisper:', err.message);
       }
     }
 
@@ -45,13 +49,17 @@ class STTEngine {
     if (!rawTranscript) {
       try {
         const whisperResult = await this.queryLocalWhisper(pcmBuffer);
+        providerResponded = true;
         if (whisperResult && whisperResult.trim()) {
           console.log(`[STTEngine] Local Whisper transcribed: "${whisperResult}"`);
           rawTranscript = whisperResult.trim();
         }
       } catch (e) {
-        // Whisper endpoint not running; fall through to edge acoustic classifier
+        errors.push(`Local Whisper: ${e.message}`);
       }
+    }
+    if (!providerResponded && !this.acousticFallback) {
+      throw new Error(`Speech transcription unavailable. ${errors.join('; ')}. Check the Groq key/network or start the local Whisper server.`);
     }
 
     // 3. Fast Acoustic & Phonetic Pattern Matcher (GATED — see constructor).
@@ -117,8 +125,8 @@ class STTEngine {
     {
       const bare = text.replace(/[.\s]+$/g, '').trim().toLowerCase();
       if (
-        /^(thank you|thanks|thankyou|you|uh|um|hmm|ah|oh)$/.test(bare) ||
-        /^[^a-z0-9]*$/.test(text)
+        (/^(thank you|thanks|thankyou|you|uh|um|hmm|ah|oh)$/.test(bare) && (!pcmBuffer || this.rmsOf(pcmBuffer) < 0.005)) ||
+        !/\p{L}|\p{N}/u.test(text)
       ) {
         console.warn(`[STTEngine] Discarded bare non-content hallucination: "${text}"`);
         return '';
@@ -129,7 +137,7 @@ class STTEngine {
     // phrase repeated 3+ times in a row is kept once — sliding window version.
     {
       const w = text.split(/\s+/).filter(Boolean);
-      const key = (s) => s.toLowerCase().replace(/[^a-z0-9']/g, '');
+      const key = (s) => s.toLowerCase().replace(/[^\p{L}\p{M}\p{N}']/gu, '');
       const out = [];
       let i = 0;
       while (i < w.length) {
@@ -193,10 +201,7 @@ class STTEngine {
     formData.append('file', blob, 'speech.wav');
     formData.append('model', config.groqWhisperModel || 'whisper-large-v3-turbo');
     formData.append('response_format', 'json');
-    // Voice-garble fix: bias the decoder toward our command vocabulary so
-    // short commands ("close tab") don't decode as lookalikes ("clothes tub").
-    // Whisper treats prompt as context/style primer, not as transcript.
-    formData.append('prompt', 'Browser voice commands: open youtube, open google, new tab, close tab, go back, go forward, reload, scroll down, scroll up, search, stop, cancel, never mind, next, continue. The speaker gives one short browser command.');
+    // Avoid injecting command examples: Whisper can repeat a prompt as speech.
     // Bilingual STT: auto-detect speech language (Hindi/Hinglish/English). Forcing
     // 'en' mistranscribes Hindi commands. Lock via config.groqWhisperLanguage if needed.
     if (config.groqWhisperLanguage) formData.append('language', config.groqWhisperLanguage);
@@ -222,7 +227,7 @@ class STTEngine {
       const data = await res.json();
       return (data.text || '').trim();
     }
-    return '';
+    throw new Error(`HTTP ${res.status}`);
   }
 
   /**
@@ -352,21 +357,21 @@ class STTEngine {
     const timeout = setTimeout(() => controller.abort(), budgetMs);
 
     try {
+      // whisper.cpp's /inference endpoint expects multipart form data.
+      const form = new FormData();
+      form.append('file', new Blob([wavBuffer], { type: 'audio/wav' }), 'speech.wav');
+      form.append('response_format', 'json');
       const res = await fetch(this.whisperEndpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'audio/wav' },
-        body: wavBuffer,
+        body: form,
         signal: controller.signal
       });
-      clearTimeout(timeout);
-      if (res.ok) {
-        const json = await res.json();
-        return json.text || '';
-      }
-    } catch (e) {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      return json.text || '';
+    } finally {
       clearTimeout(timeout);
     }
-    return '';
   }
 
   /**

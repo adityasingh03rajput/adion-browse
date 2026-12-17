@@ -174,19 +174,10 @@ document.addEventListener('DOMContentLoaded', () => {
         updatePageSharingContext();
       }
 
-      // Update Omnibox display
+      // Shield controls must follow the current page even while editing the URL.
+      currentDomain = extractDomain(tab.url);
       if (document.activeElement !== omniboxInput) {
-        if (tab.url === 'adion://newtab') {
-          omniboxInput.value = '';
-          currentDomain = '';
-        } else {
-          omniboxInput.value = tab.url;
-          try {
-            currentDomain = new URL(tab.url).hostname;
-          } catch (e) {
-            currentDomain = '';
-          }
-        }
+        omniboxInput.value = tab.url === 'adion://newtab' ? '' : tab.url;
       }
 
       // Update Navigation button states
@@ -220,6 +211,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const tabItem = currentTabs.find(t => t.id === tab.id);
     if (tabItem) {
       tabItem.title = tab.title;
+      tabItem.url = tab.url;
+      tabItem.isBookmarked = tab.isBookmarked;
       tabItem.favicon = tab.favicon;
       tabItem.isLoading = tab.isLoading;
       renderTabs(currentTabs, currentActiveTabId);
@@ -326,8 +319,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 1200);
         return;
       }
-      const res = await window.adionAPI.toggleBookmark(currentActiveTitle || currentActiveUrl, currentActiveUrl);
-      if (res && res.isBookmarked) {
+      const bookmarkUrl = currentActiveUrl;
+      const bookmarkTitle = currentActiveTitle || bookmarkUrl;
+      const res = await window.adionAPI.toggleBookmark(bookmarkTitle, bookmarkUrl);
+      for (const tab of currentTabs) {
+        if (tab.url === bookmarkUrl) tab.isBookmarked = Boolean(res?.isBookmarked);
+      }
+      if (currentActiveUrl !== bookmarkUrl) return;
+      if (res?.error) {
+        showAdionToast(res.error);
+      } else if (res && res.isBookmarked) {
         btnBookmark.classList.add('bookmarked');
         showAdionToast(`Bookmarked: ${currentActiveTitle || currentActiveUrl}`);
       } else {
@@ -545,6 +546,7 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   btnClearHistory.addEventListener('click', async () => {
+    historySearchVersion++;
     await window.adionAPI.clearHistory();
     renderHistory([]);
   });
@@ -558,12 +560,16 @@ document.addEventListener('DOMContentLoaded', () => {
     items.forEach(h => {
       const li = document.createElement('li');
       li.className = 'list-row';
-      li.innerHTML = `
-        <div class="list-row-info">
-          <span class="list-row-title">${h.title}</span>
-          <span class="list-row-url">${h.url}</span>
-        </div>
-      `;
+      const info = document.createElement('div');
+      info.className = 'list-row-info';
+      const title = document.createElement('span');
+      title.className = 'list-row-title';
+      title.textContent = h.title || h.url;
+      const url = document.createElement('span');
+      url.className = 'list-row-url';
+      url.textContent = h.url;
+      info.append(title, url);
+      li.appendChild(info);
       li.addEventListener('click', () => {
         window.adionAPI.navigate(h.url);
         historyModal.classList.remove('show');
@@ -573,10 +579,13 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  let historySearchVersion = 0;
   historySearchInput.addEventListener('input', async () => {
+    const version = ++historySearchVersion;
     const query = historySearchInput.value.toLowerCase();
     const history = await window.adionAPI.getHistory();
-    const filtered = history.filter(h => (h.title && h.title.toLowerCase().includes(query)) || (h.url && h.url.toLowerCase().includes(query)));
+    if (version !== historySearchVersion) return;
+    const filtered = history.filter(h => String(h.title || '').toLowerCase().includes(query) || String(h.url || '').toLowerCase().includes(query));
     renderHistory(filtered);
   });
 
@@ -2509,6 +2518,12 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  // BrowserView shortcuts are forwarded by the main process because its
+  // focused page lives in a different renderer.
+  window.adionAPI.onBrowserShortcut(({ key, shift }) => {
+    window.dispatchEvent(new KeyboardEvent('keydown', { key, ctrlKey: true, shiftKey: shift }));
+  });
+
   // Global Keyboard Shortcuts
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -2519,7 +2534,7 @@ document.addEventListener('DOMContentLoaded', () => {
     } else if (e.ctrlKey && (e.key === 'k' || e.key === 'K')) {
       e.preventDefault();
       toggleTaskModal();
-    } else if (e.ctrlKey && (e.key === 'j' || e.key === 'J')) {
+    } else if (e.ctrlKey && !e.shiftKey && (e.key === 'j' || e.key === 'J')) {
       e.preventDefault();
       toggleSidePanel();
     } else if (e.ctrlKey && e.key === 't') {
@@ -2770,6 +2785,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const gain = ctx.createGain();
       osc.connect(gain);
       gain.connect(ctx.destination);
+      osc.onended = () => { ctx.close().catch(() => {}); };
       osc.type = 'sine';
       const now = ctx.currentTime;
       if (isActive) {
@@ -3023,6 +3039,10 @@ document.addEventListener('DOMContentLoaded', () => {
       const errMsg = err && err.message ? err.message : String(err);
       try { window.adionAPI.log('[Voice UI] [ERROR] getUserMedia() FAILED: ' + errMsg); } catch(_) {}
       console.warn('[Microphone Stream] Error accessing microphone:', err);
+      // A session is started before getUserMedia; close it on capture failure.
+      window.adionAPI.agent.stopVoice().catch(() => {});
+      if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); audioStream = null; }
+      if (audioContext && audioContext.state !== 'closed') { audioContext.close().catch(() => {}); audioContext = null; }
       isListening = false;
       if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
       const omnibox = document.querySelector('.omnibox-wrapper');
@@ -3809,7 +3829,20 @@ document.addEventListener('DOMContentLoaded', () => {
         for (const p of data.profiles) {
           const item = document.createElement('div');
           item.className = 'profile-item' + (p.active ? ' active' : '');
-          item.innerHTML = `<span class="profile-dot" style="background:${p.color}"></span><span class="grow">${p.name.replace(/</g, '&lt;')}</span>${data.profiles.length > 1 ? '<span class="del" title="Delete profile">×</span>' : ''}`;
+          const dot = document.createElement('span');
+          dot.className = 'profile-dot';
+          dot.style.background = p.color;
+          const name = document.createElement('span');
+          name.className = 'grow';
+          name.textContent = p.name;
+          item.append(dot, name);
+          if (data.profiles.length > 1) {
+            const remove = document.createElement('span');
+            remove.className = 'del';
+            remove.title = 'Delete profile';
+            remove.textContent = '×';
+            item.appendChild(remove);
+          }
           item.addEventListener('click', async (e) => {
             if (e.target.classList.contains('del')) {
               e.stopPropagation();

@@ -16,8 +16,9 @@ function scoreTokenOverlap(target, candidate) {
     'please', 'click', 'type', 'enter', 'fill', 'write', 'put'
   ]);
   const normalize = (value) => String(value || '')
+    .normalize('NFKC')
     .toLowerCase()
-    .replace(/[^a-z0-9\u0900-\u097F]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
     .split(/\s+/)
     .filter(Boolean);
   const targetTokens = [...new Set(normalize(target).filter((t) => !STOPWORDS.has(t)))];

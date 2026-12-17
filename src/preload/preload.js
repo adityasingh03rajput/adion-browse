@@ -19,6 +19,9 @@ contextBridge.exposeInMainWorld('adionAPI', {
   setSidePanelOpen: (isOpen) => ipcRenderer.send('set-side-panel-open', isOpen),
 
   // Event Listeners from Main
+  onBrowserShortcut: (callback) => {
+    ipcRenderer.on('browser-shortcut', (event, data) => callback(data));
+  },
   onTabUpdated: (callback) => {
     ipcRenderer.on('tab-updated', (event, data) => callback(data));
   },

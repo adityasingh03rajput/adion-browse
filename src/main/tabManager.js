@@ -1,7 +1,7 @@
 const { BrowserView, app, session } = require('electron');
 const path = require('path');
-const fs = require('fs');
-const { URL } = require('url');
+const { URL, pathToFileURL } = require('url');
+const { resolveAddress } = require('./addressResolver');
 const shield = require('./shield');
 const store = require('./store');
 
@@ -97,74 +97,23 @@ class TabManager {
   }
 
   resolveUrl(input) {
-    if (!input || input === 'adion://newtab' || input === 'about:blank') {
+    let newTabUrl = '';
+    if (typeof input !== 'string' || ['', 'adion://newtab', 'about:blank'].includes(input.trim())) {
       const stats = store.get('stats');
-      return `file://${this.newTabPath}?blocked=${stats.totalBlocked}&kb=${stats.estimatedBandwidthSavedKB}&sec=${stats.estimatedTimeSavedSec}&reward=14.50`;
+      const newTab = pathToFileURL(this.newTabPath);
+      newTab.search = new URLSearchParams({
+        blocked: stats.totalBlocked,
+        kb: stats.estimatedBandwidthSavedKB,
+        sec: stats.estimatedTimeSavedSec,
+        reward: '14.50'
+      }).toString();
+      newTabUrl = newTab.href;
     }
-
-    if (input === 'adion://dashboard' || input === 'adion://metrics' || input === 'adion://telemetry') {
-      return `file://${this.dashboardPath}`;
-    }
-
-    const trimmed = input.trim();
-
-    // Opaque/script-capable schemes must never become a top-level document.
-    if (/^(?:javascript|data|vbscript|blob):/i.test(trimmed)) {
-      console.warn('[TabManager] Blocked unsafe navigation scheme');
-      return this.buildSearchUrl(trimmed);
-    }
-
-    // 1. Direct file:// protocol
-    if (trimmed.startsWith('file://')) {
-      return trimmed;
-    }
-
-    // 2. Windows drive absolute path (e.g. D:\Adion Browse\audio.html or D:/Adion Browse/audio.html)
-    if (/^[a-zA-Z]:[\\\/]/.test(trimmed)) {
-      const resolved = path.resolve(trimmed).replace(/\\/g, '/');
-      return `file:///${resolved}`;
-    }
-
-    // 3. Local workspace file match (e.g. "audio.html", "audio", "./audio.html")
-    const workspaceFilePath = path.resolve(process.cwd(), trimmed);
-    if (fs.existsSync(workspaceFilePath) && fs.statSync(workspaceFilePath).isFile()) {
-      return `file:///${workspaceFilePath.replace(/\\/g, '/')}`;
-    }
-    if (!trimmed.includes('.') && fs.existsSync(`${workspaceFilePath}.html`)) {
-      return `file:///${(`${workspaceFilePath}.html`).replace(/\\/g, '/')}`;
-    }
-
-    // 4. Relative paths or Unix-style paths
-    if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
-      const resolved = path.resolve(trimmed);
-      if (fs.existsSync(resolved)) {
-        return `file:///${resolved.replace(/\\/g, '/')}`;
-      }
-    }
-
-    // 5. Explicit URL with a supported protocol. Unknown schemes are never
-    // handed to the OS (they can launch external applications).
-    const schemeMatch = trimmed.match(/^([a-zA-Z][a-zA-Z0-9+.\-]*):/);
-    if (schemeMatch) {
-      const scheme = schemeMatch[1].toLowerCase();
-      const remainder = trimmed.slice(schemeMatch[0].length);
-      // "localhost:3000" and "example.com:8080" are hosts with ports, not schemes.
-      const isHostPort = /^\d+(?:\/|$)/.test(remainder);
-      if (!isHostPort) {
-        if (scheme === 'http' || scheme === 'https' || scheme === 'file') return trimmed;
-        if (scheme === 'about' && /^about:blank$/i.test(trimmed)) return 'about:blank';
-        console.warn('[TabManager] Blocked unhandled navigation scheme:', scheme);
-        return this.buildSearchUrl(trimmed);
-      }
-    }
-
-    // 6. Domain name (e.g. example.com, localhost:3000, wikipedia.org)
-    if (/^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(:\d+)?(\/.*)?$/.test(trimmed) || /^localhost(:\d+)?(\/.*)?$/.test(trimmed)) {
-      return `https://${trimmed}`;
-    }
-
-    // 7. Otherwise, treat as web search
-    return this.buildSearchUrl(trimmed);
+    return resolveAddress(input, {
+      newTabUrl,
+      dashboardUrl: pathToFileURL(this.dashboardPath).href,
+      search: (text) => this.buildSearchUrl(text)
+    });
   }
 
   /** Build the configured search-engine URL for arbitrary text. */
@@ -246,7 +195,9 @@ class TabManager {
       }
 
       // Check with shield engine if blocker is active
-      if (shield && shield.blocker) {
+      let popupShieldEnabled = false;
+      try { popupShieldEnabled = store.getSiteShield(new URL(tab.url).hostname).enabled && store.getSetting('blockTrackersAndAds'); } catch (_) {}
+      if (popupShieldEnabled && shield && shield.blocker) {
         try {
           const { Request } = require('@ghostery/adblocker');
           const req = Request.fromRawDetails({ url: trimmed, type: 'popup', sourceUrl: tab.url });
@@ -277,11 +228,22 @@ class TabManager {
 
     // Keyboard shortcut handler for DevTools from within page webContents
     const beforeInputHandler = (event, input) => {
-      if (input.type === 'keyDown') {
-        if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
-          event.preventDefault();
-          this.toggleDevTools('detach');
-        }
+      if (input.type !== 'keyDown') return;
+      const key = String(input.key || '').toLowerCase();
+      if (input.key === 'F12' || (input.control && input.shift && key === 'i')) {
+        event.preventDefault();
+        this.toggleDevTools('detach');
+        return;
+      }
+      // BrowserView has a separate webContents: shortcuts handled by the chrome
+      // renderer do not receive keystrokes while a web page has focus.
+      const modifier = process.platform === 'darwin' ? input.meta : input.control;
+      const basicShortcut = !input.shift && ['l', 't', 'w', 'r', 'h'].includes(key);
+      const tabShortcut = key === 'tab' || (!input.shift && /^[1-9]$/.test(key));
+      if (modifier && !input.alt && (basicShortcut || tabShortcut)) {
+        event.preventDefault();
+        if (key === 'l') this.mainWindow.webContents.focus();
+        this.mainWindow.webContents.send('browser-shortcut', { key: key === 'tab' ? 'Tab' : key, shift: Boolean(input.shift) });
       }
     };
     wc.on('before-input-event', beforeInputHandler);
@@ -308,6 +270,7 @@ class TabManager {
 
     const titleUpdateHandler = (e, title) => {
       tab.title = title || 'Untitled';
+      store.updateHistoryTitle(tab.url, tab.title);
       this.sendTabUpdate(tab);
     };
     wc.on('page-title-updated', titleUpdateHandler);
@@ -332,7 +295,9 @@ class TabManager {
 
     // Load initial URL
     const targetUrl = this.resolveUrl(initialUrl);
-    view.webContents.loadURL(targetUrl);
+    view.webContents.loadURL(targetUrl).catch((err) => {
+      console.warn('[TabManager] Initial navigation failed:', err.message);
+    });
 
     // Make active unless explicitly backgrounded
     if (options.activate !== false) {
@@ -360,7 +325,7 @@ class TabManager {
     try {
       if (!isNewTab && !isDashboard) {
         domain = new URL(url).hostname;
-        store.addHistory({ title: tab.title, url: tab.url });
+        store.addHistory({ title: url, url: tab.url });
       }
     } catch (e) {}
 
@@ -449,13 +414,16 @@ class TabManager {
   }
 
   navigateActiveTab(input) {
-    if (!this.activeTabId) return;
+    if (!this.activeTabId) return Promise.resolve({ success: false, reason: 'No active tab' });
     const tab = this.tabs.get(this.activeTabId);
-    if (!tab) return;
+    if (!tab) return Promise.resolve({ success: false, reason: 'No active tab' });
 
     this.resizeActiveTab();
     const url = this.resolveUrl(input);
-    tab.view.webContents.loadURL(url);
+    return tab.view.webContents.loadURL(url).then(
+      () => ({ success: true, url }),
+      (err) => ({ success: false, reason: err.message || 'Navigation failed', url })
+    );
   }
 
   reloadActiveTab() {
@@ -740,6 +708,7 @@ class TabManager {
       url: t.url,
       favicon: t.favicon,
       isLoading: t.isLoading,
+      isBookmarked: store.isBookmarked(t.url),
       isActive: t.id === this.activeTabId
     }));
     this.mainWindow.webContents.send('tabs-list-updated', {

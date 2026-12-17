@@ -348,6 +348,7 @@ ${openTabsSection}${computerUseSection}${completedPrefixSection}${entityContextS
 User Command: "${userInput}"
 
 Conversational & Goal Execution Instructions:
+- When a name could refer to either a desktop app or a website and the user's intent and current context do not resolve it, ask which they mean rather than guessing. A request to search within the current site should use that site, not a new web search.
 - Maintain conversational memory across turns. When the user says "it", "this", "that", "them", "open it", "click it", or asks a follow-up, resolve the reference using the Recent Conversation History and Current Active Page.
 - Never output generic search queries for pronouns like "it". Instead, target the specific item, search result, link, or entity discussed.
 - Do NOT Brave-search a follow-up section (messages/inbox/DMs/profile/settings/history). If Current Active Page is a site, stay on that site: CLICK_SELECTOR the matching button or NAVIGATE to that site's section URL.
@@ -489,7 +490,9 @@ JSON Action Plan:
     const lower = raw.toLowerCase();
 
     // 1. Navigation intents (e.g. "open canva.com", "open github.com/trending", "go to wikipedia.org")
-    const openMatch = lower.match(/^(?:open|go\s+to|visit|launch)\s+([^\s]+)/i);
+    // Only explicit web addresses are safe to execute without a model.
+    // A bare product name may mean a desktop app or a website.
+    const openMatch = lower.match(/^(?:open|go\s+to|visit)\s+((?:https?:\/\/)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:[\/?:#][^\s]*)?)\s*[.!]?$/i);
     const domainMatch = lower.match(/^([a-z0-9-]+\.(?:com|org|net|io|in|edu|gov|co|ai)(?:\/[^\s]*)?)$/i);
     if (openMatch || domainMatch) {
       let target = openMatch ? openMatch[1] : domainMatch[1];
@@ -505,6 +508,10 @@ JSON Action Plan:
 
     // 2. Search intents (e.g. "search brave for modern portfolio templates", "search wikipedia for James Webb")
     if (lower.startsWith('search ')) {
+      // A follow-up search on a live site may refer to that site's search box;
+      // do not silently replace it with an unrelated web search.
+      const explicitWebSearch = /^search\s+(?:brave|google|wikipedia)\s+for\s+/i.test(raw);
+      if (!explicitWebSearch && /^https?:\/\//i.test(pageContext.url || '')) return null;
       let searchEngine = 'brave';
       let query = raw.replace(/^search\s+/i, '');
       if (lower.startsWith('search brave for ')) {

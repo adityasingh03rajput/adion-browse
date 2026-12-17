@@ -238,3 +238,33 @@
     - ✅ Cleaner error reporting with actionable feedback
 
 
+
+### Address bar tips
+
+Type a web address or a search directly into the address bar. Local addresses
+such as `localhost:3000` and `127.0.0.1:8080` use HTTP by default; other
+hostnames use HTTPS. For a remote HTTP site, include `http://` explicitly and
+disable HTTPS upgrade in Settings if it is enabled.
+Existing local files can be opened by path, and Ctrl+L focuses the address bar.
+
+### Profile and Shields limitations
+
+Profiles use separate Chromium session partitions for cookies and site storage.
+Bookmarks, history, and browser settings currently remain shared across profiles.
+Removing a profile removes its entry; it does not currently erase its on-disk
+Chromium session data. Shields applies network filtering, HTTPS upgrade, and
+optional script blocking; cosmetic filtering is not currently integrated into
+the per-site Shields controls.
+
+### Voice, PC control, and the terminal
+
+Voice transcription needs a configured Groq key or a running local Whisper
+endpoint. Conversation mode keeps listening until stopped; review the transcript
+before relying on it for consequential actions. PC screen control is currently
+Windows-only and requires its sidecars; an in-flight action may finish after stop.
+
+The optional terminal HTTP bridge listens on loopback and rejects browser-origin
+requests. It is not authenticated against other local processes: enable it only
+when trusted local software needs it. Commands run by the assistant use the local
+terminal directly and do not require opening this HTTP bridge. Provider settings
+saved through the UI, including API keys, are stored in the local profile file.

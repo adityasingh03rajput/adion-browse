@@ -118,7 +118,7 @@ class JarvisSession extends EventEmitter {
   /**
    * Add a conversation turn (user message + assistant response)
    */
-  addTurn(userMessage, assistantResponse, pageContext = {}) {
+  addTurn(userMessage, assistantResponse, pageContext = {}, status = 'success') {
     // Extract key context information for session memory
     const contextSummary = {
       url: pageContext.url || this.pageContext.url || 'adion://newtab',
@@ -134,6 +134,7 @@ class JarvisSession extends EventEmitter {
       timestamp: new Date().toISOString(),
       user: userMessage,
       assistant: assistantResponse,
+      status,
       pageContext: contextSummary,
       contextSummary: `On page "${contextSummary.title}" with ${contextSummary.buttons.length} buttons, ${contextSummary.headings.length} headings`
     };

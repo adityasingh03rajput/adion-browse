@@ -281,8 +281,9 @@ class ControlPlane {
 
     // Cancel active agent task
     ipcMain.on(IPCChannels.AGENT_CANCEL_TASK, () => {
+      this.runtime.cancelCurrentTask();
       this.runtime.setState(AgentState.IDLE);
-      this.runtime.emit('feedback', { message: 'Agent task cancelled', level: 'warning' });
+      this.runtime.emit('feedback', { message: 'Cancellation requested; an in-flight action may take time to stop.', level: 'warning' });
     });
 
     // Context-Aware Page Extraction & Page Sharing (Chrome Gemini Architecture)
