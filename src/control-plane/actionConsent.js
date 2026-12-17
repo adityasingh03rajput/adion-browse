@@ -160,15 +160,11 @@ function classifyCommand(command) {
  * -> { class, family, reason }
  */
 function classifyPageAction(action = {}, intent = {}) {
-  const label = String(action.label || action.text || '').trim();
+  const label = String(action.label || '').trim();
   const fieldName = String(action.fieldName || action.selector || '');
 
-  // Exception: Secret code fields for WhatsApp Chat Lock / protected chats
-  // When user explicitly provides secretCode, allow typing into password/secret fields
-  if (intent.secretCode && /password|passcode|pin|secret|code/i.test(fieldName)) {
-    return { class: 'safe', family: 'secret-code-unlock', reason: 'secret code unlock for protected chat' };
-  }
-
+  // Model-proposed secretCode is not proof that the user authorized or
+  // supplied a credential. Private-field decisions cannot be bypassed by it.
   // Private fields are never typed into or submitted — regardless of what the
   // prompt asked. Mirrors D:\help's sensitiveTarget refusal.
   if (action.fieldName && sensitiveField(fieldName, action.fieldType)) {
@@ -182,18 +178,14 @@ function classifyPageAction(action = {}, intent = {}) {
     if (MONEY_LABEL.test(label)) return { class: 'commit', family: 'money', reason: 'spends money' };
     return { class: 'commit', family: 'commit', reason: 'sends, submits, deletes or posts something' };
   }
-  const hay = [fieldName, label, action.text].filter(Boolean).join(' ');
-  if (action.submit && MESSAGE_FIELD.test(hay)) {
-    // Search/filter boxes are never message composers — even when their
-    // aria-label mentions "chat" (e.g. WhatsApp "Search or start a new chat").
-    // Typing a query + Enter is a reversible search, not a send.
-    const isSearchField = /\b(search|filter|find|query|lookup)\b/i.test(hay) &&
+  if (action.submit) {
+    // Submitting an unknown field can transmit data. Only a field whose own
+    // label identifies a search/filter is treated as reversible navigation.
+    const field = [fieldName, label].filter(Boolean).join(' ');
+    const searchField = /\b(search|filter|find|query|lookup)\b/i.test(field) &&
       !/\b(message|compose|reply|comment|tweet|status|dm|inbox|conversation)\b/i.test(fieldName);
-    const looksLikeQuery = !action.text || String(action.text).trim().split(/\s+/).length <= 6;
-    if (!(isSearchField && looksLikeQuery)) {
-      return { class: 'commit', family: 'send', reason: 'types and sends a message' };
-    }
-    return { class: 'safe', family: 'navigation', reason: 'search or filter' };
+    if (searchField) return { class: 'safe', family: 'navigation', reason: 'search or filter' };
+    return { class: 'commit', family: MESSAGE_FIELD.test(field) ? 'send' : 'commit', reason: 'submits a field or sends data' };
   }
   if (label && SAFE_LABEL.test(label) && !RISKY_LABEL.test(label)) {
     return { class: 'safe', family: 'navigation', reason: 'reversible navigation' };

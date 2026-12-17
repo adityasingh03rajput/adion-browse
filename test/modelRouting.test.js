@@ -42,6 +42,45 @@ async function run() {
   await assert.rejects(client.queryJSON('hello', 'JSON only'), e => e.code === 'MODEL_FAILED');
   assert.deepStrictEqual(calls, [['plan', false], ['chat'], ['chat']]);
 
+  // Cancellation is propagated to the selected provider and promptly releases
+  // the caller even when that provider ignores AbortSignal.
+  const alreadyCancelled = new AbortController();
+  alreadyCancelled.abort();
+  let invoked = 0;
+  selected.plan = async () => { invoked++; return { actions: [] }; };
+  await assert.rejects(client.planActions('hello', {}, [], { signal: alreadyCancelled.signal }), e => e.code === 'REQUEST_CANCELLED');
+  assert.strictEqual(invoked, 0, 'a pre-cancelled request must never reach the provider');
+
+  let providerSignal;
+  let notifyStarted;
+  const started = new Promise(resolve => { notifyStarted = resolve; });
+  selected.plan = async (_prompt, _system, options) => {
+    providerSignal = options.signal;
+    notifyStarted();
+    return new Promise(() => {}); // provider deliberately ignores abort
+  };
+  const cancelPlan = new AbortController();
+  const pendingPlan = client.planActions('hello', {}, [], { signal: cancelPlan.signal });
+  await started;
+  cancelPlan.abort();
+  await assert.rejects(pendingPlan, e => e.code === 'REQUEST_CANCELLED');
+  assert.strictEqual(providerSignal.aborted, true);
+
+  let chatSignal;
+  let notifyChatStarted;
+  const chatStarted = new Promise(resolve => { notifyChatStarted = resolve; });
+  selected.chat = async (_prompt, _system, options) => {
+    chatSignal = options.signal;
+    notifyChatStarted();
+    return new Promise(() => {});
+  };
+  const cancelAnswer = new AbortController();
+  const pendingAnswer = client.synthesizeAnswer('hello', {}, [], { signal: cancelAnswer.signal });
+  await chatStarted;
+  cancelAnswer.abort();
+  await assert.rejects(pendingAnswer, e => e.code === 'REQUEST_CANCELLED');
+  assert.strictEqual(chatSignal.aborted, true);
+
   selected.chat = async () => '{"ok":true}';
   assert.deepStrictEqual(await client.queryJSON('hello', 'JSON only'), { ok: true });
   selected.isConfigured = () => false;

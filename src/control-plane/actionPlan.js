@@ -9,7 +9,7 @@
 const PARAM_KEYS = [
   'url', 'query', 'direction', 'amount', 'target', 'selector', 'text',
   'command', 'value', 'attribute', 'action', 'message', 'contact', 'phone',
-  'secretCode', 'panel', 'key', 'keys', 'x', 'y', 'path', 'id', 'name', 'app', 'enter', 'shortcut'
+  'secretCode', 'panel', 'key', 'keys', 'x', 'y', 'path', 'id', 'name', 'app', 'topic', 'product', 'enter', 'submit', 'shortcut'
 ];
 
 const TYPE_ALIASES = {
@@ -40,8 +40,8 @@ const TYPE_ALIASES = {
 };
 
 /**
- * Balance braces/brackets and close an unterminated string so a truncated
- * model response can still be decoded instead of failing the whole turn.
+ * Balance braces/brackets for diagnostics or non-executable uses only.
+ * Executable plans must never be repaired from a truncated response.
  */
 function repairTruncatedJSON(text) {
   let raw = String(text || '').trim();
@@ -117,12 +117,16 @@ function normalizePlan(parsed) {
     ? parsed.actions
     : (parsed.action ? [parsed.action] : []);
 
+  // Never silently execute a valid prefix of a malformed action list.
+  if (parsed.actions !== undefined && !Array.isArray(parsed.actions)) return null;
+  const actions = rawActions.map(normalizeAction);
+  if (actions.some(action => !action)) return null;
   const plan = {
     ...parsed,
     thought: typeof parsed.thought === 'string' && parsed.thought.trim()
       ? parsed.thought
       : 'Executing browser command',
-    actions: rawActions.map(normalizeAction).filter(Boolean)
+    actions
   };
 
   if (Array.isArray(parsed.tasks)) {
@@ -149,7 +153,9 @@ function normalizePlan(parsed) {
     plan.next_goal = parsed.next_goal.trim();
   }
 
-  plan.goalAccomplished = parsed.goalAccomplished === true || parsed.accomplished === true;
+  if (typeof parsed.goalAccomplished === 'boolean') plan.goalAccomplished = parsed.goalAccomplished;
+  else if (typeof parsed.accomplished === 'boolean') plan.goalAccomplished = parsed.accomplished;
+  else delete plan.goalAccomplished;
   plan.extendCapBy = Number.isFinite(Number(parsed.extendCapBy)) ? Number(parsed.extendCapBy) : 0;
 
   return plan;
@@ -174,12 +180,9 @@ function parsePlanResponse(raw) {
       parsed = JSON.parse(candidate);
       break;
     } catch (_) {
-      try {
-        parsed = JSON.parse(repairTruncatedJSON(candidate));
-        break;
-      } catch (__) {
-        // try the next candidate
-      }
+      // A repaired/truncated model response is not authorization to dispatch
+      // its partial actions: the missing suffix may change their meaning.
+      // Try another complete candidate, but do not invent a JSON ending.
     }
   }
 

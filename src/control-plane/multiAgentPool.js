@@ -43,71 +43,15 @@ class MultiAgentPool extends EventEmitter {
   }
 
   /**
-   * Execute a parallel Comparative Shopping task across multiple URLs
+   * The former pool returned simulated prices and canned research. Do not
+   * present fabricated results as live data through either the UI or IPC.
    */
-  async executeComparativeShopping(productName, targets = []) {
-    const agent = this.spawnAgent('SHOPPING', { product: productName, targets });
-    agent.status = 'SCANNING_TARGETS';
-    this.emit('agent-updated', agent);
-
-    const priceMatrix = [];
-
-    for (let i = 0; i < targets.length; i++) {
-      const target = targets[i];
-      agent.progress = Math.round(((i + 1) / targets.length) * 100);
-      this.emit('agent-updated', agent);
-
-      // Simulate local extraction for candidate targets
-      priceMatrix.push({
-        vendor: target.name || `Store ${i + 1}`,
-        price: target.basePrice || Math.floor(40 + Math.random() * 60),
-        inStock: true,
-        shippingDays: Math.floor(1 + Math.random() * 4),
-        rating: (4.2 + Math.random() * 0.7).toFixed(1)
-      });
-
-      await new Promise(r => setTimeout(r, 300));
-    }
-
-    // Sort to find best value
-    priceMatrix.sort((a, b) => a.price - b.price);
-
-    agent.status = 'COMPLETED';
-    agent.results = {
-      bestOption: priceMatrix[0],
-      comparisons: priceMatrix,
-      savings: priceMatrix.length > 1 ? (priceMatrix[priceMatrix.length - 1].price - priceMatrix[0].price) : 0
-    };
-
-    this.emit('agent-completed', agent);
-    return agent.results;
+  async executeComparativeShopping() {
+    return { success: false, verified: false, reason: 'Live price comparison is not available. Open and share product pages to review their prices manually.' };
   }
 
-  /**
-   * Execute a Deep Research synthesis task across current active research tabs
-   */
-  async executeDeepResearch(topic) {
-    const agent = this.spawnAgent('RESEARCH', { topic });
-    agent.status = 'SYNTHESIZING_SOURCES';
-    this.emit('agent-updated', agent);
-
-    await new Promise(r => setTimeout(r, 600));
-
-    agent.status = 'COMPLETED';
-    agent.progress = 100;
-    agent.results = {
-      topic,
-      summary: `Synthesized research findings for "${topic}". Found key technical consensus points across active documentation tabs.`,
-      keyPoints: [
-        'Decoupled Chromium architecture isolates rendering from inference.',
-        'Local VAD and Whisper.cpp eliminate cloud audio latency and data leakage.',
-        'Differential Privacy enables corporate analytics compliance without PII exposure.'
-      ],
-      timestamp: Date.now()
-    };
-
-    this.emit('agent-completed', agent);
-    return agent.results;
+  async executeDeepResearch() {
+    return { success: false, verified: false, reason: 'The multi-agent research service is not available. Ask Adion can summarize pages you open and share.' };
   }
 
   /**

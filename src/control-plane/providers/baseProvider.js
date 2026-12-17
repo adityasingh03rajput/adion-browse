@@ -156,7 +156,7 @@ class BaseProvider {
   }
 
   /**
-   * Robust JSON response parser with repair and plan normalization.
+   * Parse complete JSON responses and normalize plans; never repair executable actions.
    */
   parseJSONResponse(rawContent) {
     return parsePlanResponse(rawContent);
