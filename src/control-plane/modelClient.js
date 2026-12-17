@@ -348,6 +348,7 @@ ${openTabsSection}${computerUseSection}${completedPrefixSection}${entityContextS
 User Command: "${userInput}"
 
 Conversational & Goal Execution Instructions:
+${pageContext.voiceInput ? '- For a spoken question, answer conversationally in one or two short sentences first; offer more detail if asked. Do not recite a long inventory of every visible control. Be accurate about what is actually present in the shared page context.' : ''}
 - When a name could refer to either a desktop app or a website and the user's intent and current context do not resolve it, ask which they mean rather than guessing. A request to search within the current site should use that site, not a new web search.
 - Maintain conversational memory across turns. When the user says "it", "this", "that", "them", "open it", "click it", or asks a follow-up, resolve the reference using the Recent Conversation History and Current Active Page.
 - Never output generic search queries for pronouns like "it". Instead, target the specific item, search result, link, or entity discussed.

@@ -279,7 +279,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     // Log audio frame telemetry to stdout with exact Speech: true / Speech: false from git history
-    if (this.audioSession.chunkCount % 5 === 1 || isSpeechActive) {
+    if (this.verboseAudioLogging && (this.audioSession.chunkCount % 60 === 1 || isSpeechActive)) {
       console.log(`[AgentRuntime Audio] Frame #${this.audioSession.chunkCount} | Size: ${buffer.length}B | RMS: ${rms.toFixed(4)} | NormRMS: ${rmsNormalized.toFixed(1)} | Speech: ${isSpeechActive}`);
     }
 
@@ -645,13 +645,14 @@ class AgentRuntime extends EventEmitter {
 
     console.log(`[AgentRuntime Audio] Stream closed. Duration: ${durationMs}ms, Chunks: ${chunkCount}, Total Bytes: ${totalBytes}, Peak Energy: ${peakEnergy.toFixed(4)}`);
 
+    const speechDetected = this.audioSession.speechDetected;
     const fullPcm = this.audioSession.chunks.length > 0 ? Buffer.concat(this.audioSession.chunks) : Buffer.alloc(0);
     this.audioSession.active = false;
 
     let finalTranscript = (providedTranscript || '').trim();
 
     // If no external transcript was provided, run local STT engine on accumulated PCM
-    if (!finalTranscript && fullPcm.length > 0) {
+    if (!finalTranscript && speechDetected && fullPcm.length > 0) {
       console.log(`[AgentRuntime Audio] Transmitting ${fullPcm.length} bytes of audio data to Local STT engine`);
       if (peakEnergy < 0.005) {
         this.emit('feedback', { message: 'Silence detected (no vocal speech audio recorded)', level: 'warning' });
@@ -982,6 +983,7 @@ class AgentRuntime extends EventEmitter {
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
       pageContext = activeTab ? { url: activeTab.url, title: activeTab.title } : {};
+      pageContext.voiceInput = source === 'voice';
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
       }

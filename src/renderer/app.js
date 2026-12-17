@@ -2596,7 +2596,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnStopListening = document.getElementById('btnStopListening');
 
   let isListening = false;
-  let recognition = null;
   let hudHideTimeout = null;
   let audioStream = null;
   let audioContext = null;
@@ -2604,11 +2603,9 @@ document.addEventListener('DOMContentLoaded', () => {
   let micSourceNode = null;
   let voiceWorkletNode = null; // AudioWorklet capture node (preferred path)
   let voiceSeqExpected = 0; // next expected worklet chunk seq (gap detection)
-  let latestTranscript = '';
   let voiceSubtitleHideTimer = null; // auto-hide timer for the voice subtitle bar
   let voiceSubtitleFinalAt = 0; // timestamp of last final caption (LISTENING guard)
   let zeroLevelFrames = 0;
-  const triedMicDeviceIds = new Set();
   let adionWakeModeEnabled = false;
   let adionConvoModeEnabled = false;
   let adionJarvisModeEnabled = false;
@@ -2627,91 +2624,8 @@ document.addEventListener('DOMContentLoaded', () => {
     return navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
   }
 
-  /**
-   * Failover: the default input device can be muted or a silent virtual device.
-   * When the PCM watchdog detects sustained digital silence, cycle to the next
-   * enumerated audioinput instead of streaming dead air forever.
-   */
-  async function switchToAlternateMicrophone() {
-    if (!isListening) return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const mics = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
-      const currentTrack = audioStream ? audioStream.getAudioTracks()[0] : null;
-      const currentId = currentTrack && currentTrack.getSettings ? currentTrack.getSettings().deviceId : null;
-      const candidates = mics.filter(d => d.deviceId !== currentId && !triedMicDeviceIds.has(d.deviceId));
-
-      if (!candidates.length) {
-        try { window.adionAPI.log('[Voice UI] [WARN] All available microphones are delivering silence. Check Windows Settings > Privacy > Microphone and the default input device.'); } catch(_) {}
-        showAdionToast('No mic audio detected. Check Windows mic privacy & default input device.', 'error');
-        showAgentHud('WARNING', 'Microphone is delivering silence. Check system input device.');
-        return;
-      }
-
-      const next = candidates[0];
-      triedMicDeviceIds.add(next.deviceId);
-      const newStream = await openMicrophoneStream(next.deviceId);
-      if (!isListening) {
-        newStream.getTracks().forEach(t => t.stop());
-        return;
-      }
-
-      const oldStream = audioStream;
-      audioStream = newStream;
-      if (oldStream) oldStream.getTracks().forEach(t => t.stop());
-
-      if (micSourceNode && audioContext) {
-        try { micSourceNode.disconnect(); } catch (_) {}
-        micSourceNode = audioContext.createMediaStreamSource(audioStream);
-        micSourceNode.connect(scriptProcessor);
-      }
-
-      zeroLevelFrames = 0;
-      const newTrack = audioStream.getAudioTracks()[0];
-      try { window.adionAPI.log(`[Voice UI] [SWITCH] Switched microphone to "${newTrack ? newTrack.label : next.label}" — retrying capture`); } catch(_) {}
-      showAdionToast(`Switched to microphone: ${newTrack ? newTrack.label : 'alternate device'}`, 'info');
-    } catch (err) {
-      try { window.adionAPI.log('[Voice UI] [ERROR] Microphone failover failed: ' + (err && err.message ? err.message : String(err))); } catch(_) {}
-    }
-  }
-
-  // Initialize Web Speech Recognition as complementary STT if available
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (SpeechRecognition) {
-    try {
-      recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      recognition.onresult = (event) => {
-        let transcript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          transcript += event.results[i][0].transcript;
-        }
-        latestTranscript = transcript;
-        agentTranscriptPreview.innerText = `"${transcript}"`;
-        agentTranscriptPreview.classList.add('has-text');
-        // Voice subtitles: live interim captions while speaking, solid final after
-        try {
-          const __lastRes = event.results[event.results.length - 1];
-          const __isFinal = !!(__lastRes && __lastRes.isFinal);
-          showVoiceSubtitle(transcript, __isFinal ? { label: 'YOU', dwellMs: 6000 } : { interim: true, label: 'YOU' });
-        } catch (_) {}
-
-        if (event.results[0].isFinal) {
-          showAgentHud('PROCESSING', `Heard: "${transcript}"`);
-          latestTranscript = transcript;
-        }
-      };
-
-      recognition.onerror = (event) => {
-        console.warn('[Speech Recognition Info]', event.error);
-      };
-    } catch (e) {
-      console.warn('Speech recognition fallback enabled:', e);
-    }
-  }
+  // The Whisper pipeline below owns the microphone. Do not start a second
+  // Web Speech recognition session: some devices/drivers cannot capture both.
 
   /**
    * Voice subtitles: persistent bottom captions of the INPUT voice.
@@ -2827,7 +2741,6 @@ document.addEventListener('DOMContentLoaded', () => {
     isStartingMicrophone = true;
 
     // Clean up any stale audio stream or context before launching
-    triedMicDeviceIds.clear();
     zeroLevelFrames = 0;
     if (typeof voiceWorkletNode !== 'undefined' && voiceWorkletNode) {
       try { voiceWorkletNode.disconnect(); } catch (_) {}
@@ -2881,7 +2794,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     try {
-      latestTranscript = '';
       try { window.adionAPI.log('[Voice UI] Requesting getUserMedia (microphone)...'); } catch(_) {}
       audioStream = await openMicrophoneStream();
 
@@ -2903,7 +2815,6 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           const s = micTrack.getSettings ? micTrack.getSettings() : {};
           micInfo += ` deviceId=${s.deviceId || 'n/a'} rate=${s.sampleRate || 'n/a'}`;
-          if (s.deviceId) triedMicDeviceIds.add(s.deviceId);
         } catch (_) {}
         try { window.adionAPI.log(`[Voice UI] [MIC] Active microphone: ${micInfo}`); } catch(_) {}
       }
@@ -2961,14 +2872,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const rms = Math.sqrt(sumSquares / downsampledData.length);
 
-        // Silence watchdog: ~60 consecutive near-zero frames (~5s) means the OS
-        // is feeding digital silence (muted/wrong/virtual device). Fail over to
-        // the next enumerated microphone instead of streaming dead air.
+        // Silence is normal between turns; never replace the user's chosen
+        // microphone merely because they paused. Diagnose sustained digital
+        // silence without disconnecting the active audio graph.
         if (rms < 0.0008) {
           zeroLevelFrames++;
-          if (zeroLevelFrames === 60) {
-            try { window.adionAPI.log('[Voice UI] [WARN] Microphone delivering digital silence (RMS ~0). Trying alternate input device...'); } catch(_) {}
-            switchToAlternateMicrophone();
+          if (zeroLevelFrames === 100) {
+            try { window.adionAPI.log('[Voice UI] [WARN] Microphone input is silent. If you are speaking, check the selected input and Windows microphone settings.'); } catch (_) {}
+            showAdionToast('No microphone signal. If you are speaking, check your input device and microphone settings.', 'info');
           }
         } else {
           zeroLevelFrames = 0;
@@ -3032,9 +2943,6 @@ document.addEventListener('DOMContentLoaded', () => {
       }
       micMuteGain.connect(audioContext.destination);
 
-      if (recognition) {
-        try { recognition.start(); } catch(e){}
-      }
     } catch (err) {
       const errMsg = err && err.message ? err.message : String(err);
       try { window.adionAPI.log('[Voice UI] [ERROR] getUserMedia() FAILED: ' + errMsg); } catch(_) {}
@@ -3103,12 +3011,10 @@ document.addEventListener('DOMContentLoaded', () => {
       audioStream = null;
     }
 
-    if (recognition) {
-      try { recognition.stop(); } catch(e){}
-    }
-
-    const finalCmd = transcript || latestTranscript;
-    window.adionAPI.agent.stopVoice(finalCmd);
+    window.adionAPI.agent.stopVoice(transcript).catch(err => {
+      console.error('[Voice UI] Could not stop voice session:', err);
+      showAdionToast('Voice session failed to stop cleanly.', 'error');
+    });
   }
 
   function toggleVoiceAgent() {
