@@ -57,6 +57,7 @@ class AgentRuntime extends EventEmitter {
     this.wakeArmedUntil = 0;
     this.persistentGoal = false;
     this.goalRunId = 0;
+    this.commandRunning = false;
     this.lastDOMSelector = null;
     this.lastDOMAction = null;
     this.lastReferencedFile = null;
@@ -279,7 +280,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     // Log audio frame telemetry to stdout with exact Speech: true / Speech: false from git history
-    if (this.audioSession.chunkCount % 5 === 1 || isSpeechActive) {
+    if (this.verboseAudioLogging && (this.audioSession.chunkCount % 60 === 1 || isSpeechActive)) {
       console.log(`[AgentRuntime Audio] Frame #${this.audioSession.chunkCount} | Size: ${buffer.length}B | RMS: ${rms.toFixed(4)} | NormRMS: ${rmsNormalized.toFixed(1)} | Speech: ${isSpeechActive}`);
     }
 
@@ -645,13 +646,14 @@ class AgentRuntime extends EventEmitter {
 
     console.log(`[AgentRuntime Audio] Stream closed. Duration: ${durationMs}ms, Chunks: ${chunkCount}, Total Bytes: ${totalBytes}, Peak Energy: ${peakEnergy.toFixed(4)}`);
 
+    const speechDetected = this.audioSession.speechDetected;
     const fullPcm = this.audioSession.chunks.length > 0 ? Buffer.concat(this.audioSession.chunks) : Buffer.alloc(0);
     this.audioSession.active = false;
 
     let finalTranscript = (providedTranscript || '').trim();
 
     // If no external transcript was provided, run local STT engine on accumulated PCM
-    if (!finalTranscript && fullPcm.length > 0) {
+    if (!finalTranscript && speechDetected && fullPcm.length > 0) {
       console.log(`[AgentRuntime Audio] Transmitting ${fullPcm.length} bytes of audio data to Local STT engine`);
       if (peakEnergy < 0.005) {
         this.emit('feedback', { message: 'Silence detected (no vocal speech audio recorded)', level: 'warning' });
@@ -731,6 +733,26 @@ class AgentRuntime extends EventEmitter {
    * Every command is planned by the AI model; there is no local fast path.
    */
   async processCommand(rawInput, source = 'voice') {
+    if (!rawInput) return { success: false, reason: 'Empty command' };
+    if (this.commandRunning) {
+      if (typeof rawInput === 'string' && /^(?:stop|cancel|never mind|stop the task)[.!\s]*$/i.test(rawInput.trim())) {
+        this.cancelCurrentTask();
+        this.emit('feedback', { message: 'Cancellation requested. An in-flight action may still be finishing.', level: 'warning' });
+        return { success: false, reason: 'Cancellation requested' };
+      }
+      const reason = 'Another request is still running. Wait for it to finish or cancel it before starting another.';
+      this.emit('feedback', { message: reason, level: 'warning' });
+      return { success: false, reason };
+    }
+    this.commandRunning = true;
+    try {
+      return await this._processCommand(rawInput, source);
+    } finally {
+      this.commandRunning = false;
+    }
+  }
+
+  async _processCommand(rawInput, source = 'voice') {
     if (!rawInput) return;
 
     // Support direct structured action objects or JSON strings
@@ -812,8 +834,9 @@ class AgentRuntime extends EventEmitter {
 
     // Detect ongoing/sustained activities (games, monitoring, "until X") so the
     // goal loop keeps acting across many turns instead of ending after one step.
-    this.persistentGoal = /\b(?:chess|game|gaming|match|until|monitor|survive|compete|battle|ongoing|continuous|practice)\b/i.test(exactPrompt) ||
-                          /\bplay\b[\s\S]*\b(?:game|chess|match|online)\b/i.test(exactPrompt);
+    // Mentioning a game or site is not consent for a long-running agent loop.
+    this.persistentGoal = /\b(?:monitor|keep watching|continuously|keep playing)\b/i.test(exactPrompt) ||
+      /\bplay\b[\s\S]*\b(?:game|chess|match)\b/i.test(exactPrompt);
     const runId = ++this.goalRunId;
 
     // Hands-free voice stop command
@@ -982,6 +1005,7 @@ class AgentRuntime extends EventEmitter {
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
       pageContext = activeTab ? { url: activeTab.url, title: activeTab.title } : {};
+      pageContext.voiceInput = source === 'voice';
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
       }
@@ -1063,7 +1087,7 @@ class AgentRuntime extends EventEmitter {
         const recentInteractions = (this.sessionManager.getHistory().interactions || []).slice(-40);
         conversationHistory = recentInteractions.map(item => ({
           user: item.prompt?.raw || item.prompt?.transcription || item.rawPrompt || item.transcription || '',
-          agent: item.response?.thought || item.response?.feedback || item.feedback || (item.modelResponse && item.modelResponse.thought) || '',
+          agent: item.feedback || item.response?.feedback || item.response?.response || '',
           status: item.response?.status || item.status || 'success'
         })).filter(h => h.user && h.user.trim().length > 0);
       }
@@ -1080,7 +1104,7 @@ class AgentRuntime extends EventEmitter {
       // Sense -> Plan -> Act -> Verify. The agent senses live state after each action,
       // reports execution results back to the model, tracks subtask breakdown, and iteratively replans until the goal is accomplished.
       let maxGoalIterations = this.persistentGoal ? 60 : (this.maxGoalIterations || 15);
-      const absoluteSafetyCap = this.persistentGoal ? 300 : 30;
+
       let replanRetries = 0; // sustained activities survive transient model outages (429/503)
       let iteration = 0;
       let goalAccomplished = false;
@@ -1139,16 +1163,9 @@ class AgentRuntime extends EventEmitter {
           if (runId !== this.goalRunId) return;
           if (!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) {
             feedbackMsg = 'I could not generate a response. Please check your model connection and try again.';
-            this.emit('feedback', { message: feedbackMsg, level: 'warning' });
+            this.emit('feedback', { message: feedbackMsg, level: 'warning', isCompletion: true });
             this.sessionManager.recordInteraction({ source, rawPrompt: exactPrompt, transcription: text, pageContext, modelResponse: initialPlan, status: 'failed', feedback: feedbackMsg });
             return;
-          }
-
-          if (this.currentTask) {
-            this.currentTask.status = 'COMPLETED';
-            this.currentTask.finalOutcome = feedbackMsg;
-            this.emitTaskModeUpdate();
-            this.emit('task-mode:completed', this.currentTask);
           }
 
           this.emit('feedback', { message: feedbackMsg, level: 'info', isCompletion: true });
@@ -1170,7 +1187,7 @@ class AgentRuntime extends EventEmitter {
 
         // Synthesize or extract structured subtasks for user visibility
         let activeTasks = (Array.isArray(initialPlan.tasks) && initialPlan.tasks.length > 0)
-          ? initialPlan.tasks
+          ? initialPlan.tasks.map(task => ({ ...task, status: 'pending' }))
           : this.synthesizeTasksFromPrompt(exactPrompt, initialPlan.actions);
 
         // Emit initial task breakdown to Adion Copilot
@@ -1235,30 +1252,7 @@ class AgentRuntime extends EventEmitter {
             this.emitTaskModeUpdate();
           }
 
-          // Dynamic Iteration Cap Extension requested by AI:
-          // Strictly protect against runway inflation on simple commands (hotkeys, tab actions, simple navigation)
-          // or when previous steps made zero progress or repeated actions.
-          const isSimpleCommand = /\b(close|switch|alt\s*\+?\s*f4|press|shortcut|theme|dark\s*mode|light\s*mode|volume|unmute|mute)\b/i.test(exactPrompt);
-          if (!isSimpleCommand && typeof currentPlan.extendCapBy === 'number' && currentPlan.extendCapBy > 0 && stalledIterations === 0) {
-            const ext = Math.min(Math.round(currentPlan.extendCapBy), 5);
-            const prevCap = maxGoalIterations;
-            maxGoalIterations = Math.min(maxGoalIterations + ext, absoluteSafetyCap);
-            if (maxGoalIterations > prevCap) {
-              console.log(`[AgentRuntime GoalLoop] ⚡ Dynamic cap extended by +${maxGoalIterations - prevCap} turns (new cap: ${maxGoalIterations}, safety max: ${absoluteSafetyCap})`);
-              this.emit('feedback', {
-                message: `⚡ Autonomous runway extended to ${maxGoalIterations} iterations to ensure goal verification.`,
-                level: 'info'
-              });
-            }
-          }
-
-          const planThought = currentPlan.thought || `Executing autonomous step ${iteration}`;
-          console.log(`[AgentRuntime GoalLoop Iteration #${iteration}]`, planThought);
-          this.emit('feedback', { 
-            message: `Step ${iteration}: ${planThought}`, 
-            level: 'success',
-            isStep: true
-          });
+          // Planner output cannot raise the runtime's fixed safety limit.
 
           let actionsInTurn = Array.isArray(currentPlan.actions) ? currentPlan.actions : [];
           let allSubActionsSucceeded = true;
@@ -1329,6 +1323,9 @@ class AgentRuntime extends EventEmitter {
                 fingerprint
               });
               this.emit('feedback', { message: turnOutcomeMsg, level: 'warning' });
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = turnOutcomeMsg;
               break;
             }
 
@@ -1346,7 +1343,10 @@ class AgentRuntime extends EventEmitter {
               });
               console.warn(`[AgentRuntime Action] Rejected ${act.type}: ${invalidReason}`);
               this.emit('feedback', { message: `Planner action rejected: ${invalidReason}`, level: 'warning' });
-              continue;
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = invalidReason;
+              break;
             }
             const priorAttempt = stepHistory.find(s => s.fingerprint === fingerprint &&
               (s.status === 'SUCCESS' || s.status === 'FAILED'));
@@ -1368,7 +1368,10 @@ class AgentRuntime extends EventEmitter {
                 summary: `${act.type} ${intent.target || intent.url || intent.text || ''} (${why})`,
                 fingerprint
               });
-              continue;
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = `Stopped to avoid repeating ${act.type}; please clarify the next step.`;
+              break;
             }
 
             // Anti-Loop Guard: If we already navigated to the target site/domain in a previous step,
@@ -1469,7 +1472,8 @@ class AgentRuntime extends EventEmitter {
             }
             console.log(`[AgentRuntime Action] Dispatching ${act.type} (step ${i + 1}/${actionsInTurn.length})`);
             const execRes = await this.executeIntent(intent);
-            const isSuccess = execRes ? execRes.success !== false : true;
+            if (runId !== this.goalRunId) return;
+            const isSuccess = Boolean(execRes && execRes.success === true);
 
             // Gemini Task Mode: Post-Action State Observation & Delta Verification
             if (this.taskModeEnabled && this.currentTask) {
@@ -1529,33 +1533,33 @@ class AgentRuntime extends EventEmitter {
               fingerprint
             });
 
-            // Update subtask progress
+            // A successful individual action is not proof that an arbitrary
+            // planner-generated subtask (or the overall goal) is complete.
             if (activeTasks && activeTasks.length > 0) {
               const currentTask = activeTasks.find(t => t.status === 'in_progress') || activeTasks.find(t => t.status === 'pending');
-              if (currentTask) {
-                if (isSuccess) {
-                  actionRepeats.delete(actionKey);
-                  sameScreenCount = 0;
-                  currentTask.status = 'completed';
-                  const nextTask = activeTasks.find(t => t.status === 'pending');
-                  if (nextTask) nextTask.status = 'in_progress';
-                } else {
-                  currentTask.status = 'pending';
-                }
-                this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
-              }
+              if (currentTask) currentTask.status = 'in_progress';
+              this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
             }
 
             if (!isSuccess) {
               allSubActionsSucceeded = false;
-              turnOutcomeMsg = execRes?.crossQuestion || execRes?.message || execRes?.reason || 'Action could not be executed';
-              // If cross-question or target missing entirely, stop and report truthfully instead of blind retries
-              if (execRes?.crossQuestion || execRes?.reason === 'TARGET_NOT_FOUND') {
-                goalAccomplished = true;
-                goalAborted = true;
-                finalFeedback = execRes?.message || execRes?.crossQuestion || execRes?.reason || turnOutcomeMsg;
-                break;
-              }
+              turnOutcomeMsg = execRes?.crossQuestion || execRes?.message || execRes?.reason || 'Action did not return a verified result';
+              // Do not let a later action run against the wrong tab or page,
+              // and do not ask the planner to blindly replay a failed step.
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = `Stopped after ${act.type}: ${turnOutcomeMsg}`;
+              break;
+            } else if (act.type === 'PAGE_ANALYSIS_OR_QA' && i === actionsInTurn.length - 1) {
+              // An answer is the result, not another action to re-plan or replay.
+              goalAccomplished = true;
+              finalFeedback = execRes.answer;
+              break;
+            } else if (execRes.redirected) {
+              goalAccomplished = true;
+              goalAborted = i < actionsInTurn.length - 1 || /\b(?:and|then|find|search|click|type|fill|send|submit)\b/i.test(exactPrompt);
+              finalFeedback = `${execRes.message}${goalAborted ? ' Please confirm the destination before further actions.' : ''}`;
+              break;
             } else if (act.type === ActionType.CLICK_SELECTOR && !execRes?.visualGrounding) {
               // No click-based goal inference: a click that opens a dialog or a
               // panel is not proof the user's goal is complete. Only the planner
@@ -1573,7 +1577,7 @@ class AgentRuntime extends EventEmitter {
               const isPureNav = /^(?:(?:kill\s+this\s+tab\s+and\s+)?(?:open|go\s+to|navigate\s+to|visit)\s+[\w\s\-\.\/:#?&=]+(?:please)?[\.\!]?)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
               if (currentPlan.goalAccomplished || isPureNav || (allTasksDone && !hasSubsequentAction)) {
                 goalAccomplished = true;
-                finalFeedback = `Navigated to ${intent.url || 'target page'}.`;
+                finalFeedback = execRes.message || `Navigation completed for ${intent.url || 'target page'}.`;
               }
             } else if (act.type === ActionType.NEW_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
@@ -1598,7 +1602,7 @@ class AgentRuntime extends EventEmitter {
               }
             } else if (currentPlan.goalAccomplished === true && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               goalAccomplished = true;
-              finalFeedback = currentPlan.thought || 'Goal accomplished.';
+              finalFeedback = currentPlan.response || execRes?.message || 'The planned action completed.';
             }
 
             if (i < actionsInTurn.length - 1) {
@@ -1722,7 +1726,7 @@ class AgentRuntime extends EventEmitter {
                        (Array.isArray(livePageContext.openTabs) && livePageContext.openTabs.length > 1
                          ? `Open Tabs (${livePageContext.openTabs.length}): ` + livePageContext.openTabs.map(t => { const bg = (livePageContext.backgroundTabs || []).find(b => b.id === t.id); return `[Tab #${t.index}${t.isActive ? ' *ACTIVE*' : ''}: "${t.title}" (${t.url})]` + (bg && bg.headings && bg.headings.length ? ` (Headings: ${bg.headings.slice(0, 3).join(', ')})` : ''); }).join(' | ') + '\n'
                          : '') +
-                       `CRITICAL INSTRUCTION: If you already reached the site or clicked the requested button, DO NOT navigate back or repeat actions. If more turns are needed, specify "extendCapBy". If goal is satisfied, return "goalAccomplished": true, "actions": [].` +
+                       `CRITICAL INSTRUCTION: If you already reached the site or clicked the requested button, DO NOT navigate back or repeat actions. If goal is satisfied, return "goalAccomplished": true, "actions": [].` +
                        (this.persistentGoal
                          ? `\nONGOING ACTIVITY MODE: The goal is a sustained activity (e.g., a game or monitor). Keep executing the NEXT step of the activity on every turn. Set "goalAccomplished": true ONLY when the activity has verifiably ENDED (game over, victory, defeat, task complete) — completing a single move/step is NOT completion.`
                          : '')
@@ -1779,7 +1783,7 @@ class AgentRuntime extends EventEmitter {
                 goalAborted = nextPlan.goalAccomplished !== true || (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
                 finalFeedback = goalAborted
                   ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
-                  : (nextPlan.response || nextPlan.thought || finalFeedback);
+                  : (nextPlan.response || finalFeedback || 'The planned steps completed.');
                 if (!goalAborted && activeTasks && activeTasks.length > 0) {
                   activeTasks.forEach(t => { t.status = 'completed'; });
                   this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
@@ -1886,7 +1890,7 @@ class AgentRuntime extends EventEmitter {
       this.setState(AgentState.IDLE);
       const noPlanMsg = 'The AI planner produced no plan for this command, so nothing was executed.';
       console.warn('[AgentRuntime] No plan from model; command not executed:', exactPrompt);
-      this.emit('feedback', { message: noPlanMsg, level: 'warning' });
+      this.emit('feedback', { message: noPlanMsg, level: 'warning', isCompletion: true });
       this.emit('adion-notification', { type: 'alert', message: noPlanMsg });
       this.sessionManager.recordInteraction({
         source: source,
@@ -1901,7 +1905,7 @@ class AgentRuntime extends EventEmitter {
       console.warn('[AgentRuntime] Handled fault:', err.message);
       const generalizedMsg = this.getGeneralizedErrorMessage(err);
       this.setState(AgentState.ERROR, { error: generalizedMsg });
-      this.emit('feedback', { message: generalizedMsg, level: 'warning' });
+      this.emit('feedback', { message: generalizedMsg, level: 'warning', isCompletion: true });
       this.emit('adion-notification', { type: 'alert', message: generalizedMsg });
 
       this.sessionManager.recordInteraction({
@@ -2043,14 +2047,13 @@ class AgentRuntime extends EventEmitter {
         this.emit('feedback', { message: `Answering: ${intent.query || 'analyzing page...'}`, level: 'info' });
         
         // If we have a query, use the model client to synthesize a response
-        if (intent.query && this.modelClient) {
+        if (intent.query && this.model) {
           try {
-            const pageContext = await this.getGeneralPageContext();
+            const pageContext = await this.getActivePageContext();
             const history = this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : [];
             
-            const response = await this.modelClient.synthesizeAnswer(intent.query, pageContext, history);
+            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history);
             
-            this.emit('feedback', { message: response, level: 'success' });
             executionResult = { success: true, answer: response, verified: true };
           } catch (err) {
             console.warn('[AgentRuntime PAGE_ANALYSIS_OR_QA] Error synthesizing answer:', err);
@@ -2058,8 +2061,7 @@ class AgentRuntime extends EventEmitter {
             executionResult = { success: false, reason: 'ANSWER_SYNTHESIS_FAILED', verified: false };
           }
         } else {
-          // No query, just acknowledge
-          executionResult = { success: true, answer: 'I can see the page content. How can I help?', verified: true };
+          executionResult = { success: false, reason: 'ANSWER_QUERY_OR_MODEL_UNAVAILABLE', verified: false };
         }
         break;
       }
@@ -2378,12 +2380,23 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.NEW_TAB: {
         const tabCountBefore = this.tabManager ? this.tabManager.tabs.size : 0;
-        this.tabManager.createTab(intent.url || 'adion://newtab');
+        if (!this.tabManager) {
+          executionResult = { success: false, reason: 'TAB_MANAGER_UNAVAILABLE', verified: false };
+          break;
+        }
+        this.tabManager.createTab('adion://newtab');
         // State-driven tab count verification
         const tabCountRes = await waitForTabCountChange(this.tabManager, tabCountBefore, { direction: 'increase', timeoutMs: 2500 });
         if (tabCountRes.ok) {
-          this.emit('feedback', { message: `Opened new tab: ${intent.url}`, level: 'success', isStep: true });
-          executionResult = { success: true, verified: true };
+          if (intent.url && intent.url !== 'adion://newtab') {
+            const navResult = await this.executeIntent({ type: ActionType.NAVIGATE, url: intent.url, raw: intent.raw });
+            executionResult = navResult && navResult.success
+              ? { ...navResult, message: `Opened a new tab. ${navResult.message || ''}`.trim() }
+              : { success: false, verified: false, reason: `New tab opened, but navigation failed: ${navResult?.reason || 'unknown error'}` };
+          } else {
+            this.emit('feedback', { message: 'Opened a new tab.', level: 'success', isStep: true });
+            executionResult = { success: true, verified: true, message: 'Opened a new tab.' };
+          }
         } else {
           this.emit('feedback', { message: 'New tab did not open — browser may be busy', level: 'warning', isStep: true });
           executionResult = { success: false, reason: 'NEW_TAB_NOT_VERIFIED', verified: false };
@@ -2650,9 +2663,11 @@ class AgentRuntime extends EventEmitter {
             : expected.protocol === actual.protocol && expected.pathname === actual.pathname;
         } catch (_) {}
         if (!sameDestination) {
-          const message = landed ? `Navigation redirected to ${landed}; destination not verified` : 'Final URL unavailable';
+          const message = landed ? `Page loaded at ${landed} after a redirect from ${navigation.url}; destination not independently verified.` : 'Navigation completed but the final URL is unavailable.';
           this.emit('feedback', { message, level: 'warning' });
-          executionResult = { success: false, reason: message, verified: false };
+          executionResult = landed
+            ? { success: true, verified: false, redirected: true, message }
+            : { success: false, verified: false, reason: message };
           break;
         }
         if (destination.includes('wa.me') || destination.includes('whatsapp.com')) {

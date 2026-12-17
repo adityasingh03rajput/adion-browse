@@ -29,6 +29,16 @@
         </svg>
       </button>
 
+      <!-- Kept in the browser chrome so the native page view cannot cover it. -->
+      <button type="button" class="voice-companion" id="voiceCompanion" data-state="off"
+        aria-label="Voice assistant: microphone off. Open assistant" title="Microphone off · Open assistant">
+        <span class="voice-companion-character" aria-hidden="true">
+          <span class="voice-companion-face"><i></i><i></i><b></b></span>
+          <span class="voice-companion-dot"></span>
+        </span>
+        <span class="voice-companion-copy"><span class="voice-companion-name">ADION</span><span id="voiceCompanionLabel">Mic off</span></span>
+      </button>
+
       <!-- Gemini-Style Ask Adion Pill Button in Tab Strip -->
       <button class="btn-ask-adion" id="btnAskAdion" title="Ask Adion Copilot (Ctrl+J)">
         <svg class="sparkle-gemini-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none">

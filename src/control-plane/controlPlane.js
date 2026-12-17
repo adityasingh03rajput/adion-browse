@@ -249,8 +249,8 @@ class ControlPlane {
   registerIPCHandlers() {
     // Direct natural language command from UI input / omnibox
     ipcMain.handle(IPCChannels.AGENT_SEND_COMMAND, async (event, commandText) => {
-      await this.runtime.processCommand(commandText, 'text');
-      return { success: true, state: this.runtime.state };
+      const result = await this.runtime.processCommand(commandText, 'text');
+      return { ...(result || { success: true }), state: this.runtime.state };
     });
 
     // Voice stream initiated from microphone HUD

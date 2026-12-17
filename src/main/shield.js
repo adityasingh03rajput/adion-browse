@@ -5,33 +5,31 @@ const { URL } = require('url');
 class AdionShieldEngine {
   constructor() {
     this.blocker = null;
+    this.initPromise = null;
+    this.retryAfter = 0;
     this.tabStats = new Map(); // tabId -> { domain: string, blockedCount: number, blockedUrls: [] }
     this.onBlockedCallback = null;
   }
 
   async init(session) {
-    try {
-      if (this.blocker) {
-        // Blocker already loaded — just attach this session (e.g. profile partitions)
-        this.attachSession(session);
-        return;
-      }
-      console.log('[Adion Shields] Initializing tracker & ad blocking engine...');
-      this.blocker = await ElectronBlocker.fromPrebuiltAdsAndTracking(fetch);
-
-      // Enable in the provided session
-      this.attachSession(session);
-
-      // Listen for blocked requests
-      this.blocker.on('request-blocked', (request) => {
-        this.handleBlockedRequest(request);
-      });
-
-      console.log('[Adion Shields] Shields engine active with EasyList & Ghostery databases.');
-    } catch (err) {
-      console.error('[Adion Shields] Failed to initialize blocker:', err);
-      this.setupCustomRules(session);
+    // Install custom protections even while filter-list downloads are unavailable.
+    this.attachSession(session);
+    if (this.blocker || Date.now() < this.retryAfter) return;
+    if (!this.initPromise) {
+      this.initPromise = (async () => {
+        try {
+          console.log('[Adion Shields] Initializing tracker & ad blocking engine...');
+          const blocker = await ElectronBlocker.fromPrebuiltAdsAndTracking(fetch);
+          blocker.on('request-blocked', request => this.handleBlockedRequest(request));
+          this.blocker = blocker;
+          console.log('[Adion Shields] Shields engine active with EasyList & Ghostery databases.');
+        } catch (err) {
+          this.retryAfter = Date.now() + 60000;
+          console.error('[Adion Shields] Filter lists unavailable; custom rules remain active. A later initialization may retry:', err.message);
+        }
+      })();
     }
+    try { await this.initPromise; } finally { this.initPromise = null; }
   }
 
   /** Attach blocking + custom rules to an additional session (profile partition). */

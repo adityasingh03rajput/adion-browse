@@ -348,7 +348,9 @@ ${openTabsSection}${computerUseSection}${completedPrefixSection}${entityContextS
 User Command: "${userInput}"
 
 Conversational & Goal Execution Instructions:
+${pageContext.voiceInput ? '- For a spoken question, answer conversationally in one or two short sentences first; offer more detail if asked. Do not recite a long inventory of every visible control. Be accurate about what is actually present in the shared page context.' : ''}
 - When a name could refer to either a desktop app or a website and the user's intent and current context do not resolve it, ask which they mean rather than guessing. A request to search within the current site should use that site, not a new web search.
+- The current Open Browser Tabs list is authoritative for which tabs exist now. Conversation history describes earlier states; never assume a tab is still open because it appeared in a previous turn. If the list is unavailable, say you cannot verify.
 - Maintain conversational memory across turns. When the user says "it", "this", "that", "them", "open it", "click it", or asks a follow-up, resolve the reference using the Recent Conversation History and Current Active Page.
 - Never output generic search queries for pronouns like "it". Instead, target the specific item, search result, link, or entity discussed.
 - Do NOT Brave-search a follow-up section (messages/inbox/DMs/profile/settings/history). If Current Active Page is a site, stay on that site: CLICK_SELECTOR the matching button or NAVIGATE to that site's section URL.
@@ -1080,7 +1082,7 @@ JSON Action Plan:
       }
     }
 
-    if (this.groqKey) {
+    if (this.groqKey && (!activeProvider || activeProvider.name !== 'groq')) {
       try {
         const groqProv = this.registry ? this.registry.getProvider('groq') : null;
         if (groqProv && typeof groqProv.chat === 'function') {
@@ -1133,7 +1135,7 @@ Do NOT output JSON. Do NOT speak about the user in the third person. Address the
     const prompt = `${contextSnippet}${activeSkillSection}User: "${query}"\n\nDirect response to the user:`;
 
     const chatResponse = await this.chat(prompt, systemPrompt, {
-      history: conversationHistory,
+      history: buildConversationMessages(conversationHistory, { maxChars: 4000, maxTurns: 12 }),
       maxTokens: 500
     });
 
@@ -1141,7 +1143,7 @@ Do NOT output JSON. Do NOT speak about the user in the third person. Address the
       return chatResponse.trim();
     }
 
-    return `Hello! How can I help you today? I'm ready to search the web, open tabs, navigate websites, or help you with your browser.`;
+    throw new Error('No conversational response was returned by the configured model providers');
   }
 
   normalizeActionParams(action) {

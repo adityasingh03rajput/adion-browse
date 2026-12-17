@@ -1418,6 +1418,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!sidePanelTimeline || !text) return;
     if (sidePanelEmptyState) sidePanelEmptyState.style.display = 'none';
 
+    // Identical replies to different user turns are still distinct messages.
+    lastAssistantMsgText = '';
+    lastAssistantMsgTime = 0;
     const msgEl = document.createElement('div');
     msgEl.className = 'copilot-msg-user';
     msgEl.textContent = text;
@@ -1520,6 +1523,8 @@ document.addEventListener('DOMContentLoaded', () => {
           }
           // Clear and rebuild timeline
           timeline.innerHTML = '';
+          lastAssistantMsgText = '';
+          lastAssistantMsgTime = 0;
           
           // Add conversation entries
           recent.forEach((entry) => {
@@ -2636,8 +2641,65 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnCancelAgent = document.getElementById('btnCancelAgent');
   const btnStopListening = document.getElementById('btnStopListening');
 
+  const voiceCompanion = document.getElementById('voiceCompanion');
+  const voiceCompanionLabel = document.getElementById('voiceCompanionLabel');
+  let companionPipelineState = 'IDLE';
+  let companionCaptureReady = false;
+  let companionNoticeTimer = null;
+  let companionNoticeActive = false;
+
+  function setCompanionState(state, label, detail) {
+    if (!voiceCompanion || !voiceCompanionLabel) return;
+    voiceCompanion.dataset.state = state;
+    if (voiceCompanionLabel.textContent !== label) voiceCompanionLabel.textContent = label;
+    const description = `Voice assistant: ${detail || label}. Open assistant`;
+    voiceCompanion.title = description;
+    voiceCompanion.setAttribute('aria-label', description);
+  }
+
+  function clearCompanionNotice() {
+    if (companionNoticeTimer) clearTimeout(companionNoticeTimer);
+    companionNoticeTimer = null;
+    companionNoticeActive = false;
+  }
+
+  function refreshCompanion() {
+    if (companionNoticeActive) return;
+    switch (companionPipelineState) {
+      case 'LISTENING':
+        if (companionCaptureReady) setCompanionState('listening', 'Listening', 'Microphone on, listening');
+        else if (isListening) setCompanionState('starting', 'Starting mic', 'Starting microphone');
+        else setCompanionState('off', 'Mic off', 'Microphone off');
+        break;
+      case 'PARSING_INTENT': setCompanionState('working', 'Thinking', 'Transcribing or planning'); break;
+      case 'GROUNDING_UI': case 'PLANNING_NEXT': setCompanionState('working', 'Thinking', 'Planning the next step'); break;
+      case 'EXECUTING_ACTION': case 'EXECUTING': setCompanionState('working', 'Working', 'Working on your request'); break;
+      case 'VERIFYING': setCompanionState('working', 'Checking', 'Checking the result'); break;
+      case 'PAUSED_FOR_USER': case 'AWAITING_DISAMBIGUATION': case 'AWAITING_BIOMETRICS':
+        setCompanionState('error', 'Your turn', 'Waiting for your input'); break;
+      case 'ERROR': setCompanionState('error', 'Check status', 'There was a problem'); break;
+      default:
+        if (companionCaptureReady && isListening) setCompanionState('listening', 'Listening', 'Microphone on, listening');
+        else setCompanionState('off', 'Mic off', 'Microphone off');
+    }
+  }
+
+  function showCompanionNotice(state, label, detail) {
+    clearCompanionNotice();
+    companionNoticeActive = true;
+    setCompanionState(state, label, detail);
+    companionNoticeTimer = setTimeout(() => {
+      companionNoticeTimer = null;
+      companionNoticeActive = false;
+      refreshCompanion();
+    }, 3500);
+  }
+
+  if (voiceCompanion) voiceCompanion.addEventListener('click', () => {
+    if (btnAskAdion) btnAskAdion.click();
+  });
+
   let isListening = false;
-  let recognition = null;
   let hudHideTimeout = null;
   let audioStream = null;
   let audioContext = null;
@@ -2645,13 +2707,10 @@ document.addEventListener('DOMContentLoaded', () => {
   let micSourceNode = null;
   let voiceWorkletNode = null; // AudioWorklet capture node (preferred path)
   let voiceSeqExpected = 0; // next expected worklet chunk seq (gap detection)
-  let latestTranscript = '';
   let voiceSubtitleHideTimer = null; // auto-hide timer for the voice subtitle bar
   let voiceSubtitleFinalAt = 0; // timestamp of last final caption (LISTENING guard)
   let zeroLevelFrames = 0;
-  let hasHeardSpeech = false;
   let ttsEchoGateUntil = 0;
-  let recognitionPausedByTts = false;
   // Full-duplex barge-in state: tracks how loud the speaker echo is while TTS
   // plays, and only opens the mic for sustained speech above that echo level.
   let bargeInActive = false;
@@ -2659,7 +2718,6 @@ document.addEventListener('DOMContentLoaded', () => {
   let ttsLeakRms = 0;
   let bargeInHeardVoice = false;
   let bargeInWatchdog = null;
-  const triedMicDeviceIds = new Set();
 
   /**
    * True while Adion is speaking (plus a short tail for room echo).
@@ -2692,10 +2750,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     try { window.adionAPI.log('[Voice UI] Barge-in: user speech heard over reply — reply paused'); } catch (_) {}
     showAgentHud('LISTENING', 'Listening — go ahead...', true);
-    if (recognition && recognitionPausedByTts) {
-      try { recognition.start(); } catch (_) {}
-      recognitionPausedByTts = false;
-    }
     if (bargeInWatchdog) clearTimeout(bargeInWatchdog);
     bargeInWatchdog = setTimeout(() => {
       bargeInWatchdog = null;
@@ -2732,104 +2786,8 @@ document.addEventListener('DOMContentLoaded', () => {
     return navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
   }
 
-  /**
-   * Failover: the default input device can be muted or a silent virtual device.
-   * When the PCM watchdog detects sustained digital silence, cycle to the next
-   * enumerated audioinput instead of streaming dead air forever.
-   */
-  async function switchToAlternateMicrophone() {
-    if (!isListening) return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const mics = devices.filter(d => d.kind === 'audioinput' && d.deviceId);
-      const currentTrack = audioStream ? audioStream.getAudioTracks()[0] : null;
-      const currentId = currentTrack && currentTrack.getSettings ? currentTrack.getSettings().deviceId : null;
-      const candidates = mics.filter(d => d.deviceId !== currentId && !triedMicDeviceIds.has(d.deviceId));
-
-      if (!candidates.length) {
-        try { window.adionAPI.log('[Voice UI] [WARN] All available microphones are delivering silence. Check Windows Settings > Privacy > Microphone and the default input device.'); } catch(_) {}
-        showAdionToast('No mic audio detected. Check Windows mic privacy & default input device.', 'error');
-        showAgentHud('WARNING', 'Microphone is delivering silence. Check system input device.');
-        return;
-      }
-
-      const next = candidates[0];
-      triedMicDeviceIds.add(next.deviceId);
-      const newStream = await openMicrophoneStream(next.deviceId);
-      if (!isListening) {
-        newStream.getTracks().forEach(t => t.stop());
-        return;
-      }
-
-      const oldStream = audioStream;
-      const oldSource = micSourceNode;
-      const newSource = audioContext ? audioContext.createMediaStreamSource(newStream) : null;
-      const captureTarget = voiceWorkletNode || scriptProcessor;
-      if (newSource && captureTarget) {
-        newSource.connect(captureTarget);
-      } else if (newSource) {
-        newStream.getTracks().forEach(t => t.stop());
-        throw new Error('No audio capture node is connected');
-      }
-
-      // Only replace the old stream after the new mic is wired to the pipeline.
-      audioStream = newStream;
-      micSourceNode = newSource;
-      if (oldSource) { try { oldSource.disconnect(); } catch (_) {} }
-      if (oldStream) oldStream.getTracks().forEach(t => t.stop());
-
-      zeroLevelFrames = 0;
-      hasHeardSpeech = false;
-      const newTrack = audioStream.getAudioTracks()[0];
-      try { window.adionAPI.log(`[Voice UI] [SWITCH] Switched microphone to "${newTrack ? newTrack.label : next.label}" — retrying capture`); } catch(_) {}
-      showAdionToast(`Switched to microphone: ${newTrack ? newTrack.label : 'alternate device'}`, 'info');
-    } catch (err) {
-      try { window.adionAPI.log('[Voice UI] [ERROR] Microphone failover failed: ' + (err && err.message ? err.message : String(err))); } catch(_) {}
-    }
-  }
-
-  // Initialize Web Speech Recognition as complementary STT if available
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (SpeechRecognition) {
-    try {
-      recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      recognition.onresult = (event) => {
-        // Ignore browser STT while Adion's own spoken reply is playing (echo).
-        if (isTtsEchoGateActive()) return;
-        let transcript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          transcript += event.results[i][0].transcript;
-        }
-        latestTranscript = transcript;
-        agentTranscriptPreview.innerText = `"${transcript}"`;
-        agentTranscriptPreview.classList.add('has-text');
-        // Voice subtitles: live interim captions while speaking, solid final after
-        try {
-          const __lastRes = event.results[event.results.length - 1];
-          const __isFinal = !!(__lastRes && __lastRes.isFinal);
-          showVoiceSubtitle(transcript, __isFinal ? { label: 'YOU', dwellMs: 6000 } : { interim: true, label: 'YOU' });
-          if (!__isFinal && isListening && transcript && typeof window.adionAPI.agent.sendVoicePartial === 'function') {
-            window.adionAPI.agent.sendVoicePartial(transcript);
-          }
-        } catch (_) {}
-
-        if (event.results[0].isFinal) {
-          showAgentHud('PROCESSING', `Heard: "${transcript}"`);
-          latestTranscript = transcript;
-        }
-      };
-
-      recognition.onerror = (event) => {
-        console.warn('[Speech Recognition Info]', event.error);
-      };
-    } catch (e) {
-      console.warn('Speech recognition fallback enabled:', e);
-    }
-  }
+  // The Whisper pipeline below owns the microphone. Do not start a second
+  // Web Speech recognition session: some devices/drivers cannot capture both.
 
   /**
    * Voice subtitles: persistent bottom captions of the INPUT voice.
@@ -2943,11 +2901,12 @@ document.addEventListener('DOMContentLoaded', () => {
   async function startMicrophoneStream() {
     if (isStartingMicrophone) return;
     isStartingMicrophone = true;
+    clearCompanionNotice();
+    companionCaptureReady = false;
+    setCompanionState('starting', 'Starting mic', 'Starting microphone');
 
     // Clean up any stale audio stream or context before launching
-    triedMicDeviceIds.clear();
     zeroLevelFrames = 0;
-    hasHeardSpeech = false;
     resetBargeInState();
     if (typeof voiceWorkletNode !== 'undefined' && voiceWorkletNode) {
       try { voiceWorkletNode.disconnect(); } catch (_) {}
@@ -3001,7 +2960,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     try {
-      latestTranscript = '';
       try { window.adionAPI.log('[Voice UI] Requesting getUserMedia (microphone)...'); } catch(_) {}
       audioStream = await openMicrophoneStream();
 
@@ -3023,7 +2981,6 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
           const s = micTrack.getSettings ? micTrack.getSettings() : {};
           micInfo += ` deviceId=${s.deviceId || 'n/a'} rate=${s.sampleRate || 'n/a'}`;
-          if (s.deviceId) triedMicDeviceIds.add(s.deviceId);
         } catch (_) {}
         try { window.adionAPI.log(`[Voice UI] [MIC] Active microphone: ${micInfo}`); } catch(_) {}
       }
@@ -3095,10 +3052,6 @@ document.addEventListener('DOMContentLoaded', () => {
             // Fall through: stream this frame so the user's speech is captured.
           } else {
             ttsEchoGateUntil = Date.now() + 300;
-            if (recognition && !recognitionPausedByTts) {
-              try { recognition.stop(); } catch (_) {}
-              recognitionPausedByTts = true;
-            }
             adionAudioLevel = 0;
             pcmBuffer.fill(0);
             window.adionAPI.agent.sendVoiceChunk(pcmBuffer.buffer);
@@ -3106,33 +3059,22 @@ document.addEventListener('DOMContentLoaded', () => {
           }
         }
         if (isTtsEchoGateActive()) {
-          ttsEchoGateUntil = Date.now() + 300;
-          if (recognition && !recognitionPausedByTts) {
-            try { recognition.stop(); } catch (_) {}
-            recognitionPausedByTts = true;
-          }
           adionAudioLevel = 0;
           pcmBuffer.fill(0);
           window.adionAPI.agent.sendVoiceChunk(pcmBuffer.buffer);
           return;
         }
         if (bargeInActive && rms > 0.03) bargeInHeardVoice = true;
-        if (recognition && recognitionPausedByTts) {
-          try { recognition.start(); } catch (_) {}
-          recognitionPausedByTts = false;
-        }
 
-        if (rms > 0.02) hasHeardSpeech = true;
 
-        // Silence watchdog: ~60 consecutive near-zero frames (~5s) with no
-        // speech ever heard means the OS is feeding digital silence (muted/
-        // wrong/virtual device). Fail over only then, so normal quiet pauses
-        // after the user speaks never switch the mic.
+        // Silence is normal between turns; never replace the user's chosen
+        // microphone merely because they paused. Diagnose sustained digital
+        // silence without disconnecting the active audio graph.
         if (rms < 0.0008) {
           zeroLevelFrames++;
-          if (zeroLevelFrames === 60 && !hasHeardSpeech) {
-            try { window.adionAPI.log('[Voice UI] [WARN] Microphone delivering digital silence (RMS ~0). Trying alternate input device...'); } catch(_) {}
-            switchToAlternateMicrophone();
+          if (zeroLevelFrames === 100) {
+            try { window.adionAPI.log('[Voice UI] [WARN] Microphone input is silent. If you are speaking, check the selected input and Windows microphone settings.'); } catch (_) {}
+            showAdionToast('No microphone signal. If you are speaking, check your input device and microphone settings.', 'info');
           }
         } else {
           zeroLevelFrames = 0;
@@ -3195,10 +3137,9 @@ document.addEventListener('DOMContentLoaded', () => {
         scriptProcessor.connect(micMuteGain);
       }
       micMuteGain.connect(audioContext.destination);
+      companionCaptureReady = true;
+      refreshCompanion();
 
-      if (recognition) {
-        try { recognition.start(); } catch(e){}
-      }
     } catch (err) {
       const errMsg = err && err.message ? err.message : String(err);
       try { window.adionAPI.log('[Voice UI] [ERROR] getUserMedia() FAILED: ' + errMsg); } catch(_) {}
@@ -3208,6 +3149,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); audioStream = null; }
       if (audioContext && audioContext.state !== 'closed') { audioContext.close().catch(() => {}); audioContext = null; }
       isListening = false;
+      companionCaptureReady = false;
+      showCompanionNotice('error', 'Mic error', 'Microphone unavailable; check permissions or device');
       if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
       const omnibox = document.querySelector('.omnibox-wrapper');
       if (omnibox) omnibox.classList.remove('voice-active');
@@ -3227,7 +3170,8 @@ document.addEventListener('DOMContentLoaded', () => {
   function stopMicrophoneStream(transcript = '') {
     if (!isListening) return;
     isListening = false;
-    recognitionPausedByTts = false;
+    companionCaptureReady = false;
+    refreshCompanion();
     resetBargeInState();
     if (btnStopListening) btnStopListening.classList.remove('visible');
     if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
@@ -3269,12 +3213,10 @@ document.addEventListener('DOMContentLoaded', () => {
       audioStream = null;
     }
 
-    if (recognition) {
-      try { recognition.stop(); } catch(e){}
-    }
-
-    const finalCmd = transcript || latestTranscript;
-    window.adionAPI.agent.stopVoice(finalCmd);
+    window.adionAPI.agent.stopVoice(transcript).catch(err => {
+      console.error('[Voice UI] Could not stop voice session:', err);
+      showAdionToast('Voice session failed to stop cleanly.', 'error');
+    });
   }
 
   function toggleVoiceAgent() {
@@ -3356,6 +3298,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.adionAPI.agent.onStateChange((data) => {
+      companionPipelineState = data.state;
+      if (data.state === 'COMPLETED') {
+        showCompanionNotice('done', 'Done', 'Request complete');
+      } else if (data.state === 'ERROR') {
+        clearCompanionNotice();
+        refreshCompanion();
+      } else if (!['IDLE', 'LISTENING'].includes(data.state)) {
+        clearCompanionNotice();
+        refreshCompanion();
+      } else {
+        refreshCompanion();
+      }
       if (data.state === 'LISTENING') {
         showAgentHud('LISTENING', isListening ? 'Ready for next voice command... (listening)' : 'Listening...', true);
         showListeningSubtitle();
@@ -3380,11 +3334,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.adionAPI.agent.onFeedback((feedback) => {
+      if (feedback.isCompletion) {
+        const failed = feedback.level === 'warning' || feedback.level === 'error';
+        showCompanionNotice(failed ? 'error' : 'done', failed ? 'Check status' : 'Done', failed ? 'Request needs attention' : 'Response complete');
+      } else if (feedback.level === 'error' || (feedback.level === 'warning' && /no clear voice|transcri|microphone/i.test(feedback.message || ''))) {
+        showCompanionNotice('error', 'Check status', 'Voice request needs attention');
+      }
       showAgentHud(feedback.level.toUpperCase(), feedback.message, isListening);
     });
 
     window.adionAPI.agent.onAudioLevel((data) => {
       if (!isListening) return;
+      if (companionCaptureReady && companionPipelineState === 'LISTENING') {
+        if (data.isSpeechActive) {
+          clearCompanionNotice();
+          setCompanionState('speech', 'Hearing you', 'Speech detected');
+        } else if (!companionNoticeActive) {
+          refreshCompanion();
+        }
+      }
       if (agentHudState) {
         if (data.isSpeechActive) {
           agentHudState.innerText = `SPEECH (${(data.rms * 100).toFixed(0)}%)`;
