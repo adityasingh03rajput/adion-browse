@@ -761,7 +761,27 @@ JSON Action Plan:
    * Dynamically configure credentials for a provider
    */
   configureProvider(name, config) {
-    return this.registry.configureProvider(name, config);
+    const result = this.registry.configureProvider(name, config);
+    // Keep local key caches in sync so legacy fallback paths stay consistent
+    if (name === 'groq' && config.apiKey !== undefined) {
+      this.groqKey = String(config.apiKey || '').trim();
+    }
+    if (name === 'groq' && config.model !== undefined) {
+      this.groqModel = String(config.model || '').trim();
+    }
+    if (name === 'groq' && config.apiUrl !== undefined) {
+      this.groqUrl = String(config.apiUrl || '').trim();
+    }
+    if (name === 'mercury' && config.apiKey !== undefined) {
+      this.mercuryKey = String(config.apiKey || '').trim();
+    }
+    if (name === 'mercury' && config.model !== undefined) {
+      this.mercuryModel = String(config.model || '').trim();
+    }
+    if (name === 'mercury' && config.apiUrl !== undefined) {
+      this.mercuryUrl = String(config.apiUrl || '').trim();
+    }
+    return result;
   }
 
   /**
