@@ -789,7 +789,7 @@ class AgentRuntime extends EventEmitter {
    * Process incoming voice or natural language text command
    * Every command is planned by the AI model; there is no local fast path.
    */
-  async processCommand(rawInput, source = 'voice') {
+  async processCommand(rawInput, source = 'voice', owner = null) {
     if (!rawInput) return { success: false, reason: 'Empty command' };
     if (this.commandRunning) {
       if (typeof rawInput === 'string' && /^(?:stop|cancel|never mind|stop the task)[.!\s]*$/i.test(rawInput.trim())) {
@@ -802,10 +802,21 @@ class AgentRuntime extends EventEmitter {
       return { success: false, reason };
     }
     this.commandRunning = true;
+    this.currentTask = null;
+    this.emit('task-mode:update', null);
+    const controller = new AbortController();
+    this.commandAbortController = controller;
+    this.commandOwner = owner;
     try {
       return await this._processCommand(rawInput, source);
     } finally {
+      this.approvedCheckpointIntent = null;
+      if (this.commandAbortController === controller) {
+        this.commandAbortController = null;
+        this.commandOwner = null;
+      }
       this.commandRunning = false;
+      if (controller.signal.aborted && !this.continuousVoice) this.setState(AgentState.IDLE);
     }
   }
 
@@ -1061,8 +1072,8 @@ class AgentRuntime extends EventEmitter {
 
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
-      pageContext = activeTab ? { url: activeTab.url, title: activeTab.title } : {};
-      pageContext.voiceInput = source === 'voice';
+      // Never seed model context from the active tab before checking sharing.
+      pageContext = { voiceInput: source === 'voice', isShared: false };
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
       }
@@ -1120,7 +1131,7 @@ class AgentRuntime extends EventEmitter {
       }
 
       // 1. Gather Active Page Context (including simultaneous multi-tab context if page sharing is enabled)
-      if (!isComputerUse && activeTab && this.isPageShared !== false) {
+      if (!isComputerUse && activeTab) {
         try {
           const sharedCtx = await this.getActivePageContext(activeTab);
           if (sharedCtx) {
@@ -1186,7 +1197,7 @@ class AgentRuntime extends EventEmitter {
 
       if (this.model) {
         try {
-          initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory);
+          initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory, { signal: this.commandAbortController?.signal });
         } catch (err) {
           console.warn('[AgentRuntime] Initial AI Model planning error:', err.message);
           throw err;
@@ -1208,7 +1219,7 @@ class AgentRuntime extends EventEmitter {
           if (!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) {
             if (this.model && typeof this.model.synthesizeAnswer === 'function') {
               try {
-                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory);
+                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory, { signal: this.commandAbortController?.signal });
               } catch (synthErr) {
                 console.warn('[AgentRuntime] Conversational synthesis notice:', synthErr.message);
               }
@@ -1223,19 +1234,20 @@ class AgentRuntime extends EventEmitter {
             return;
           }
 
-          this.emit('feedback', { message: feedbackMsg, level: 'info', isCompletion: true });
-          this.emit('adion-notification', { type: 'info', message: feedbackMsg });
+          const needsAttention = initialPlan.goalAccomplished === false;
+          this.emit('feedback', { message: feedbackMsg, level: needsAttention ? 'warning' : 'info', isCompletion: true });
+          this.emit('adion-notification', { type: needsAttention ? 'alert' : 'info', message: feedbackMsg });
           this.sessionManager.recordInteraction({
             source: source,
             rawPrompt: exactPrompt,
             transcription: text,
             pageContext: pageContext,
             modelResponse: initialPlan,
-            status: 'success',
+            status: needsAttention ? 'aborted' : 'success',
             feedback: feedbackMsg
           });
           if (this.jarvisSession) {
-            this.jarvisSession.addTurn(exactPrompt, feedbackMsg, pageContext);
+            this.jarvisSession.addTurn(exactPrompt, feedbackMsg, pageContext, needsAttention ? 'failed' : 'success');
           }
           return;
         }
@@ -1259,9 +1271,10 @@ class AgentRuntime extends EventEmitter {
 
         // Initialize Gemini Task Mode stateful model & Work Panel
         if (this.taskModeEnabled) {
-          const taskId = 'task_' + Date.now();
+          const taskId = `task_${Date.now()}_${Math.random().toString(36).slice(2)}`;
           this.currentTask = {
             id: taskId,
+            requestId: this.commandOwner?.requestId || null,
             goal: exactPrompt,
             status: 'PLANNING_NEXT',
             mode: 'task',
@@ -1313,6 +1326,7 @@ class AgentRuntime extends EventEmitter {
           let allSubActionsSucceeded = true;
           let skippedDuplicates = 0;
           let turnOutcomeMsg = '';
+          let manualReplanRequested = false;
 
           for (let i = 0; i < actionsInTurn.length; i++) {
             if (runId !== this.goalRunId) {
@@ -1454,46 +1468,58 @@ class AgentRuntime extends EventEmitter {
               }
             }
 
-            // Fill multi-field forms without submitting after every field:
-            // only the final INPUT_TEXT in a plan may auto-submit.
-            if (intent.type === ActionType.INPUT_TEXT && intent.submit === undefined &&
-                actionsInTurn.slice(i + 1).some(a => a && a.type === ActionType.INPUT_TEXT)) {
-              intent.submit = false;
+            // Text entry never implies pressing Enter. Submission must be an
+            // explicit boolean in the proposed action.
+            if (intent.type === ActionType.INPUT_TEXT && intent.submit === undefined) {
+              intent.submit = intent.enter === true;
             }
 
-            // Gemini Task Mode: Human-in-the-Loop Checkpoint & Takeover Guard
+            // Checkpoints are scoped to a single pending action. If the user
+            // takes over or the observed page changes, discard this plan and
+            // re-observe rather than dispatching a stale action.
             if (this.taskModeEnabled) {
               const sensitiveCheck = this.isSensitiveActionForTaskMode(act, intent);
-              if (sensitiveCheck) {
+              if (sensitiveCheck && this.currentTask) {
+                const checkpointTab = this.tabManager?.getActiveTab();
+                const checkpointHash = checkpointTab ? await this.computePageStateHash(checkpointTab) : '';
+                if (runId !== this.goalRunId) return;
+                const checkpointId = `${this.currentTask.id}:${iteration}:${i}:${Date.now()}`;
                 this.setState(AgentState.PAUSED_FOR_USER);
-                if (this.currentTask) {
-                  this.currentTask.status = 'PAUSED_FOR_USER';
-                  this.currentTask.pauseReason = sensitiveCheck.reason;
-                  this.currentTask.sensitiveAction = { type: act.type, ...intent };
-                  this.emitTaskModeUpdate();
-                }
+                this.currentTask.status = 'PAUSED_FOR_USER';
+                this.currentTask.pauseReason = sensitiveCheck.reason;
+                this.currentTask.checkpointId = checkpointId;
+                this.currentTask.approvable = sensitiveCheck.approvable !== false;
+                this.currentTask.takeoverActive = false;
+                this.currentTask.sensitiveAction = { type: act.type, target: act.type === 'CLICK_COORDINATE' ? `Coordinates: ${intent.x}, ${intent.y}` : String(act.type).startsWith('WHATSAPP') ? (intent.contact || intent.target || intent.phone || '') : (intent.target || intent.selector || intent.contact || intent.phone || ''), text: this.currentTask.approvable ? (intent.message || intent.text || '') : '', command: this.currentTask.approvable ? (intent.command || '') : '' };
+                // Install the resolver before notifying the renderer.
+                const pendingDecision = new Promise(resolve => { this.taskPauseResolver = resolve; });
+                this.emitTaskModeUpdate();
                 this.emit('task-mode:paused', this.currentTask);
-                this.emit('feedback', { message: `⏸️ [Task Mode Checkpoint] ${sensitiveCheck.reason}. Waiting for user confirmation or takeover...`, level: 'warning' });
-
-                const userDecision = await new Promise(resolve => {
-                  this.taskPauseResolver = resolve;
-                });
+                this.emit('feedback', { message: `⏸️ [Task Mode Checkpoint] ${sensitiveCheck.reason}. Review the proposed action before continuing.`, level: 'warning' });
+                const userDecision = await pendingDecision;
                 this.taskPauseResolver = null;
-
-                if (userDecision && userDecision.stop) {
+                if (runId !== this.goalRunId) return;
+                if (!userDecision || userDecision.stop) {
                   goalAccomplished = true;
                   goalAborted = true;
                   finalFeedback = 'Task stopped by user at checkpoint.';
                   break;
                 }
-                this.setState(AgentState.EXECUTING);
-                if (this.currentTask) {
-                  this.currentTask.status = 'EXECUTING';
-                  this.currentTask.pauseReason = null;
-                  this.currentTask.sensitiveAction = null;
-                  this.emitTaskModeUpdate();
+                const currentTab = this.tabManager?.getActiveTab();
+                const currentHash = currentTab ? await this.computePageStateHash(currentTab) : '';
+                if (runId !== this.goalRunId) return;
+                const pageChanged = !checkpointTab || !currentTab || checkpointTab.id !== currentTab.id ||
+                  !checkpointHash || !currentHash || checkpointHash !== currentHash;
+                if (userDecision.replan || pageChanged || !userDecision.approved) {
+                  // An undispatched proposal must not count as a repeated action.
+                  actionRepeats.delete(actionKey);
+                  lastActionTime.delete(actionKey);
+                  manualReplanRequested = true;
+                  this.emit('feedback', { message: 'The page may have changed. Discarding the pending action and reviewing the current state.', level: 'info' });
+                  break;
                 }
-                this.emit('task-mode:resumed', this.currentTask);
+                this.approvedCheckpointIntent = intent;
+                this.setState(AgentState.EXECUTING);
               }
             }
 
@@ -1529,6 +1555,7 @@ class AgentRuntime extends EventEmitter {
             const execRes = await this.executeIntent(intent);
             if (runId !== this.goalRunId) return;
             const isSuccess = Boolean(execRes && execRes.success === true);
+            const stepStatus = !isSuccess ? 'FAILED' : execRes.verified === false ? 'UNVERIFIED' : 'SUCCESS';
 
             // Gemini Task Mode: Post-Action State Observation & Delta Verification
             if (this.taskModeEnabled && this.currentTask) {
@@ -1551,7 +1578,7 @@ class AgentRuntime extends EventEmitter {
               if (this.currentTask.currentStep) {
                 this.currentTask.completedSteps.push({
                   ...this.currentTask.currentStep,
-                  status: isSuccess ? 'completed' : 'failed',
+                  status: stepStatus === 'SUCCESS' ? 'completed' : stepStatus === 'UNVERIFIED' ? 'unverified' : 'failed',
                   durationMs: Date.now() - this.currentTask.currentStep.startTime,
                   summary: isSuccess ? `${act.type} ${intent.target || intent.url || ''}`.trim() : (execRes?.reason || 'unfulfilled')
                 });
@@ -1576,14 +1603,13 @@ class AgentRuntime extends EventEmitter {
 
             console.log(`[AgentRuntime Action] ${act.type}` +
               (intent.target ? ` target="${intent.target}"` : '') +
-              (intent.text ? ` text="${String(intent.text).slice(0, 40)}"` : '') +
               ` -> ${isSuccess ? 'SUCCESS' : 'FAILED'}` +
               (isSuccess ? '' : ` (${execRes?.reason || execRes?.error || 'no reason reported'})`));
 
             stepHistory.push({
               iteration,
               action: act.type,
-              status: isSuccess ? 'SUCCESS' : 'FAILED',
+              status: stepStatus,
               summary: subSummary,
               fingerprint
             });
@@ -1605,6 +1631,16 @@ class AgentRuntime extends EventEmitter {
               goalAborted = true;
               finalFeedback = `Stopped after ${act.type}: ${turnOutcomeMsg}`;
               break;
+            } else if (act.type === 'RESEARCH_TOPIC' && execRes.report) {
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = execRes.report;
+              break;
+            } else if (execRes.verified === false && !execRes.redirected) {
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = execRes.message || `${act.type} was dispatched, but its outcome could not be verified.`;
+              break;
             } else if (act.type === 'PAGE_ANALYSIS_OR_QA' && i === actionsInTurn.length - 1) {
               // An answer is the result, not another action to re-plan or replay.
               goalAccomplished = true;
@@ -1612,52 +1648,40 @@ class AgentRuntime extends EventEmitter {
               break;
             } else if (execRes.redirected) {
               goalAccomplished = true;
-              goalAborted = i < actionsInTurn.length - 1 || /\b(?:and|then|find|search|click|type|fill|send|submit)\b/i.test(exactPrompt);
-              finalFeedback = `${execRes.message}${goalAborted ? ' Please confirm the destination before further actions.' : ''}`;
+              goalAborted = true;
+              finalFeedback = `${execRes.message} Please confirm the destination before further actions.`;
               break;
             } else if (act.type === ActionType.CLICK_SELECTOR && !execRes?.visualGrounding) {
               // No click-based goal inference: a click that opens a dialog or a
               // panel is not proof the user's goal is complete. Only the planner
               // may set goalAccomplished, based on the observed page state.
               console.log(`[AgentRuntime GoalLoop] Click succeeded on "${intent.target}"; waiting for planner verification before completing the goal.`);
-            } else if (act.type === ActionType.CLOSE_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1 && (currentPlan.goalAccomplished || /close/i.test(exactPrompt))) {
+            } else if (act.type === ActionType.CLOSE_TAB && isSuccess && execRes.verified === true && allSubActionsSucceeded && i === actionsInTurn.length - 1 && (/^(?:please\s+)?close\s+(?:the\s+)?(?:current|active|this)\s+tab[.!\s]*$/i.test(exactPrompt))) {
               goalAccomplished = true;
               finalFeedback = execRes?.message || `Closed requested tabs.`;
-            } else if (act.type === ActionType.SWITCH_TAB && isSuccess && allSubActionsSucceeded && (currentPlan.goalAccomplished || (i === actionsInTurn.length - 1 && /\b(switch|go\s*to|focus)\b/i.test(exactPrompt)))) {
+            } else if (act.type === ActionType.SWITCH_TAB && isSuccess && execRes.verified === true && allSubActionsSucceeded && (i === actionsInTurn.length - 1 && /^(?:please\s+)?(?:switch|go\s*to|focus)\s+(?:to\s+)?(?:the\s+)?(?:tab\b|[^,]+\s+tab[.!\s]*$)/i.test(exactPrompt) && !/\b(?:and|then|after)\b/i.test(exactPrompt))) {
               goalAccomplished = true;
               finalFeedback = execRes?.message || `Switched to requested tab.`;
             } else if (act.type === ActionType.NAVIGATE && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
-              const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNav = /^(?:(?:kill\s+this\s+tab\s+and\s+)?(?:open|go\s+to|navigate\s+to|visit)\s+[\w\s\-\.\/:#?&=]+(?:please)?[\.\!]?)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
-              if (currentPlan.goalAccomplished || isPureNav || (allTasksDone && !hasSubsequentAction)) {
+              if (isPureNav && execRes.verified === true) {
                 goalAccomplished = true;
                 finalFeedback = execRes.message || `Navigation completed for ${intent.url || 'target page'}.`;
               }
             } else if (act.type === ActionType.NEW_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
-              const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNewTab = /^(?:(?:open|create|launch|new)\s+(?:a\s+)?tab(?:\s+for|\s+with|\s+to)?\s*[\w\s\-\.\/:#?&=]*)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
-              if (currentPlan.goalAccomplished || isPureNewTab || (allTasksDone && !hasSubsequentAction)) {
+              if (isPureNewTab && execRes.verified === true) {
                 goalAccomplished = true;
                 finalFeedback = `Opened new tab: ${intent.url || 'target page'}.`;
               }
-            } else if (act.type === ActionType.TERMINAL_EXEC && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
-              const hasSubsequentAction = /\b(and|then|after|verify|check|run|exec)\b/i.test(exactPrompt);
-              const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
-              if (currentPlan.goalAccomplished || (allTasksDone && !hasSubsequentAction)) {
-                goalAccomplished = true;
-                finalFeedback = execRes?.stdout || execRes?.message || `Executed terminal command successfully.`;
-              }
             } else if ((act.type === ActionType.PC_PRESS || act.type === 'PC_PRESS') && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const isStandaloneShortcut = /^(?:(?:press|hit|type\s+key|shortcut)\s+[a-zA-Z0-9+_\-\s]+|enter|escape|tab|space)$/i.test(exactPrompt.trim());
-              if (isStandaloneShortcut || currentPlan.goalAccomplished === true) {
+              if (isStandaloneShortcut && execRes.verified === true) {
                 goalAccomplished = true;
                 finalFeedback = execRes?.report || `Dispatched keyboard shortcut.`;
               }
-            } else if (currentPlan.goalAccomplished === true && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
-              goalAccomplished = true;
-              finalFeedback = currentPlan.response || execRes?.message || 'The planned action completed.';
             }
 
             if (i < actionsInTurn.length - 1) {
@@ -1673,7 +1697,7 @@ class AgentRuntime extends EventEmitter {
 
           // Every action was a repeat of an earlier success: stop instead of
           // re-planning into the same click again.
-          if (actionsInTurn.length > 0 && skippedDuplicates === actionsInTurn.length) {
+          if (!manualReplanRequested && actionsInTurn.length > 0 && skippedDuplicates === actionsInTurn.length) {
             goalAccomplished = true;
             goalAborted = true;
             finalFeedback = 'Stopped: the planner repeated an action that had already run (success or failure). No duplicate action was dispatched.';
@@ -1686,7 +1710,7 @@ class AgentRuntime extends EventEmitter {
           // Stall detection: consecutive steps that execute nothing are a dead
           // end, not a reason to keep spending model calls and iterations.
           const turnHadSuccess = stepHistory.some(s => s.iteration === iteration && s.status === 'SUCCESS');
-          if (!goalAccomplished && !turnHadSuccess) stalledIterations += 1;
+          if (!goalAccomplished && !turnHadSuccess && !manualReplanRequested) stalledIterations += 1;
           else stalledIterations = 0;
           if (stalledIterations >= 3) {
             goalAccomplished = true;
@@ -1700,21 +1724,11 @@ class AgentRuntime extends EventEmitter {
 
           console.log(`[AgentRuntime GoalLoop] iter end #${iteration}: goal=${goalAccomplished}${goalAborted ? ' (aborted)' : ''} steps=${stepHistory.length} tasks=${(activeTasks||[]).map(t=>t.status).join(',')}`);
           if (!goalAborted) {
-            finalFeedback = currentPlan.thought || turnOutcomeMsg || 'Task step executed.';
+            finalFeedback = turnOutcomeMsg || 'A task step was executed; the overall result still needs verification.';
           }
 
-          // Check if the model explicitly marked the overall goal as accomplished,
-          // or if all decomposed subtasks are completed and every action succeeded without pending work
-          const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
-          const allTasksCompleted = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
-          if ((currentPlan.goalAccomplished === true || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded) {
-            goalAccomplished = true;
-            if (activeTasks && activeTasks.length > 0) {
-              activeTasks.forEach(t => { t.status = 'completed'; });
-              this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
-            }
-            break;
-          }
+          // A planner's completion flag was produced before these actions ran.
+          // Observe the result and re-plan before treating a multi-step goal as done.
 
           // If this was the last iteration, stop
           if (iteration >= maxGoalIterations) {
@@ -1763,30 +1777,15 @@ class AgentRuntime extends EventEmitter {
             livePageContext.activeSkill = this.activeSkill;
           }
 
-          // Build augmented conversational history containing live goal execution progress
-          const completedActionSummaries = Array.from(new Set(
-            stepHistory
-              .filter(s => s.status === 'SUCCESS' && s.action !== 'STAGNATION_DETECTED')
-              .map(s => s.summary || s.action)
-          )).filter(Boolean);
-
-          const augmentedHistory = [...conversationHistory];
-          augmentedHistory.push({
-            user: `Goal: "${exactPrompt}"`,
-            agent: `Progress so far:\n` + stepHistory.slice(-8).map(s => `- [Step ${s.iteration}] ${s.summary} (${s.status})`).join('\n') +
-                   (completedActionSummaries.length > 0 ? `\nALREADY COMPLETED ACTIONS (DO NOT REPEAT): [${completedActionSummaries.join('; ')}]\n` : '') +
-                   (isComputerUse
-                     ? `\n[Operating Environment: Host PC / Local Terminal (${livePageContext.terminal?.cwd || process.cwd()})]\nCRITICAL INSTRUCTION: Analyze the output of the previous step. If additional terminal commands are required to fulfill the user's PC task, output {"type": "TERMINAL_EXEC", "params": {"command": "..."}}. When the task is complete, return "goalAccomplished": true, "actions": [], and summarize results.`
-                     : `\nCurrent Active Page: "${livePageContext.title || livePageContext.url}" (URL: ${livePageContext.url}) with buttons: [${(livePageContext.buttons || []).slice(0, 25).join(', ')}]\n` +
-                       (Array.isArray(livePageContext.openTabs) && livePageContext.openTabs.length > 1
-                         ? `Open Tabs (${livePageContext.openTabs.length}): ` + livePageContext.openTabs.map(t => { const bg = (livePageContext.backgroundTabs || []).find(b => b.id === t.id); return `[Tab #${t.index}${t.isActive ? ' *ACTIVE*' : ''}: "${t.title}" (${t.url})]` + (bg && bg.headings && bg.headings.length ? ` (Headings: ${bg.headings.slice(0, 3).join(', ')})` : ''); }).join(' | ') + '\n'
-                         : '') +
-                       `CRITICAL INSTRUCTION: If you already reached the site or clicked the requested button, DO NOT navigate back or repeat actions. If goal is satisfied, return "goalAccomplished": true, "actions": [].` +
-                       (this.persistentGoal
-                         ? `\nONGOING ACTIVITY MODE: The goal is a sustained activity (e.g., a game or monitor). Keep executing the NEXT step of the activity on every turn. Set "goalAccomplished": true ONLY when the activity has verifiably ENDED (game over, victory, defeat, task complete) — completing a single move/step is NOT completion.`
-                         : '')
-                   )
-          });
+          // Tool and page results are untrusted observations, not an assistant
+          // message or a new instruction. Keep them in the planner's data block.
+          livePageContext.executionResults = stepHistory.slice(-8).map(step => ({
+            iteration: step.iteration,
+            action: step.action,
+            status: step.status,
+            summary: String(step.summary || '').slice(0, 1500)
+          }));
+          const augmentedHistory = conversationHistory;
 
           // Re-plan: Query model with observed state and step history
           try {
@@ -1808,7 +1807,7 @@ class AgentRuntime extends EventEmitter {
             if (__heartbeat.unref) __heartbeat.unref();
             let nextPlan;
             try {
-              nextPlan = await this.model.planActions(plannedText, livePageContext, augmentedHistory);
+              nextPlan = await this.model.planActions(plannedText, livePageContext, augmentedHistory, { signal: this.commandAbortController?.signal });
             } finally {
               clearInterval(__heartbeat);
             }
@@ -1832,10 +1831,10 @@ class AgentRuntime extends EventEmitter {
               
               if (nextPlan.actions.length === 0) {
                 goalAccomplished = true;
-                goalAborted = nextPlan.goalAccomplished !== true || (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
+                goalAborted = nextPlan.goalAccomplished !== true || (!isComputerUse && livePageContext.isShared === false) || (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
                 finalFeedback = goalAborted
                   ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
-                  : (nextPlan.response || finalFeedback || 'The planned steps completed.');
+                  : (nextPlan.response ? `Based on the observed state: ${nextPlan.response}` : 'The planned actions ran; review the resulting page to confirm the goal.');
                 if (!goalAborted && activeTasks && activeTasks.length > 0) {
                   activeTasks.forEach(t => { t.status = 'completed'; });
                   this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
@@ -1856,6 +1855,7 @@ class AgentRuntime extends EventEmitter {
               break;
             }
           } catch (replanErr) {
+            if (runId !== this.goalRunId) return;
             console.warn('[AgentRuntime GoalLoop] Re-planning error:', replanErr.message);
             if (['MODEL_FAILED', 'MODEL_MISSING'].includes(replanErr.code)) {
               goalAborted = true;
@@ -1879,26 +1879,6 @@ class AgentRuntime extends EventEmitter {
         let completionMsg = '';
         if (goalAborted) {
           completionMsg = finalFeedback || 'Task stopped before completion.';
-        } else if (finalFeedback) {
-          completionMsg = finalFeedback;
-        } else if (executedPlan && executedPlan.thought && executedPlan.thought.length > 15) {
-          let cleanSummary = executedPlan.thought;
-          // If thought is third-person planner reasoning monologue, convert to human-facing summary
-          if (/^(?:the\s+user\s+wants|the\s+user\s+requested|user\s+wants|user\s+requested|i\s+will\s+navigate|i\s+will|i\s+need\s+to|we\s+need\s+to)\b/i.test(cleanSummary)) {
-            const navSteps = stepHistory.filter(s => s.action === 'NAVIGATE' || s.action === 'NEW_TAB');
-            if (navSteps.length > 1) {
-              const urls = navSteps.map(s => (s.summary || '').replace(/^(?:NAVIGATE|NEW_TAB)\s*/i, '').trim()).filter(Boolean);
-              cleanSummary = `I've opened the requested sites across ${urls.length} tabs:\n` + urls.map(u => `• ${u}`).join('\n');
-            } else if (navSteps.length === 1) {
-              const url = (navSteps[0].summary || '').replace(/^(?:NAVIGATE|NEW_TAB)\s*/i, '').trim();
-              cleanSummary = `Navigated to ${url}.`;
-            } else {
-              cleanSummary = stepHistory.length > 0
-                ? `Completed ${stepHistory.length} action(s) for: "${exactPrompt}".`
-                : `Completed task: ${exactPrompt}`;
-            }
-          }
-          completionMsg = cleanSummary;
         } else if (finalFeedback) {
           completionMsg = finalFeedback;
         } else {
@@ -1959,6 +1939,7 @@ class AgentRuntime extends EventEmitter {
         feedback: noPlanMsg
       });
     } catch (err) {
+      if (runId !== this.goalRunId) return;
       console.warn('[AgentRuntime] Handled fault:', err.message);
       const generalizedMsg = ['MODEL_FAILED', 'MODEL_MISSING'].includes(err.code)
         ? err.message : this.getGeneralizedErrorMessage(err);
@@ -2041,6 +2022,10 @@ class AgentRuntime extends EventEmitter {
       case ActionType.PC_MOVE:
       case 'PC_MOVE':
         return (has(intent.x ?? intent.x1000) && has(intent.y ?? intent.y1000)) ? null : 'PC_MOVE requires x/y or x1000/y1000';
+      case 'WHATSAPP_SEND':
+      case 'WHATSAPP_CHAT_SEND':
+        return has(intent.contact || intent.target || intent.phone) && has(intent.message || intent.text)
+          ? null : 'WhatsApp messaging requires an explicit recipient and message';
       case ActionType.RESEARCH_TOPIC:
       case 'RESEARCH_TOPIC':
         return has(intent.topic || intent.query) ? null : 'RESEARCH_TOPIC requires topic';
@@ -2050,6 +2035,8 @@ class AgentRuntime extends EventEmitter {
   }
 
   async executeIntent(intent) {
+    const checkpointApproved = this.approvedCheckpointIntent === intent;
+    this.approvedCheckpointIntent = null;
     this.setState(AgentState.EXECUTING_ACTION, { action: intent });
     this.emit('action-started', intent);
 
@@ -2079,7 +2066,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     // Ensure CDP is attached to active tab if needed for DOM actions
-    if (activeTab && activeTab.view && [
+    if (activeTab && activeTab.view && this.cdp && typeof this.cdp.attach === 'function' && [
       ActionType.SCROLL,
       ActionType.CLICK_SELECTOR,
       ActionType.CLICK_COORDINATE,
@@ -2110,12 +2097,14 @@ class AgentRuntime extends EventEmitter {
             const pageContext = await this.getActivePageContext();
             const history = this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : [];
             
-            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history);
+            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history, { signal: this.commandAbortController?.signal });
             
             executionResult = { success: true, answer: response, verified: true };
           } catch (err) {
             console.warn('[AgentRuntime PAGE_ANALYSIS_OR_QA] Error synthesizing answer:', err);
-            this.emit('feedback', { message: 'Could not synthesize answer', level: 'warning' });
+            if (!this.commandAbortController?.signal.aborted) {
+              this.emit('feedback', { message: 'Could not synthesize answer', level: 'warning' });
+            }
             executionResult = { success: false, reason: 'ANSWER_SYNTHESIS_FAILED', verified: false };
           }
         } else {
@@ -2324,48 +2313,24 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.RESEARCH_TOPIC:
       case 'RESEARCH_TOPIC': {
-        const topic = intent.topic || intent.query || 'web research';
-        this.emit('feedback', { message: `🔬 Launching Deep Research Agent for: "${topic}"...`, level: 'info' });
-        if (this.multiAgents && typeof this.multiAgents.executeDeepResearch === 'function') {
-          try {
-            const res = await this.multiAgents.executeDeepResearch(topic);
-            const summary = res.summary || `Synthesized research for ${topic}`;
-            const bullets = (res.keyPoints || []).map(p => `• ${p}`).join('\n');
-            const fullOutput = `${summary}\n\n${bullets}`.trim();
-            this.emit('feedback', { message: fullOutput, level: 'success' });
-            executionResult = { success: true, verified: true, results: res };
-          } catch (e) {
-            this.emit('feedback', { message: `Research agent error: ${e.message}`, level: 'warning' });
-            executionResult = { success: false, reason: e.message };
-          }
-        } else {
-          executionResult = await this.executeIntent({ type: ActionType.NAVIGATE, query: topic });
+        const topic = intent.topic || intent.query || intent.raw || 'this topic';
+        this.emit('feedback', { message: 'Reviewing the shared page excerpts…', level: 'info' });
+        try {
+          executionResult = await this.summarizeSharedPages(topic);
+        } catch (err) {
+          executionResult = { success: false, verified: false, reason: err.message || 'Could not summarize the shared pages.' };
         }
         break;
       }
 
       case ActionType.COMPARE_PRICES:
       case 'COMPARE_PRICES': {
-        const prod = intent.product || intent.query || 'product';
-        this.emit('feedback', { message: `🛍️ Comparative Shopping Agent scanning prices for "${prod}"...`, level: 'info' });
-        if (this.multiAgents && typeof this.multiAgents.executeComparativeShopping === 'function') {
-          try {
-            const res = await this.multiAgents.executeComparativeShopping(prod, intent.targets || [
-              { name: 'Store 1', basePrice: 59 },
-              { name: 'Store 2', basePrice: 49 },
-              { name: 'Store 3', basePrice: 65 }
-            ]);
-            const best = res.bestOption || {};
-            const msg = `Best deal found for "${prod}": ${best.vendor} at $${best.price} (Potential savings: $${res.savings || 0})`;
-            this.emit('feedback', { message: msg, level: 'success' });
-            executionResult = { success: true, verified: true, results: res };
-          } catch (e) {
-            this.emit('feedback', { message: `Shopping agent error: ${e.message}`, level: 'warning' });
-            executionResult = { success: false, reason: e.message };
-          }
-        } else {
-          executionResult = await this.executeIntent({ type: ActionType.NAVIGATE, query: `buy ${prod} best price` });
-        }
+        // The previous comparative-shopping service generated random prices.
+        // A page title or snippet alone is not a verified, current offer.
+        executionResult = {
+          success: false, verified: false,
+          reason: 'Live price comparison is not available. Open and share product pages to review prices manually; I cannot verify prices, stock, shipping, or the best deal yet.'
+        };
         break;
       }
 
@@ -2488,9 +2453,15 @@ class AgentRuntime extends EventEmitter {
               closedCount++;
             }
             this.tabManager.switchTab(keepTab.id);
-            const msg = `Closed ${closedCount} tab(s), kept "${keepTab.title || exceptTarget}"`;
-            this.emit('feedback', { message: msg, level: 'success' });
-            executionResult = { success: true, verified: true, closedCount, message: msg };
+            const remaining = allTabs.filter(t => t.id !== keepTab.id && this.tabManager.tabs.has(t.id));
+            closedCount -= remaining.length;
+            const msg = remaining.length
+              ? `Closed ${closedCount} tab(s); ${remaining.length} could not be confirmed closed. Kept "${keepTab.title || exceptTarget}".`
+              : `Closed ${closedCount} tab(s), kept "${keepTab.title || exceptTarget}"`;
+            this.emit('feedback', { message: msg, level: remaining.length ? 'warning' : 'success' });
+            executionResult = remaining.length
+              ? { success: false, verified: false, closedCount, reason: msg }
+              : { success: true, verified: true, closedCount, message: msg };
             break;
           }
 
@@ -2510,14 +2481,31 @@ class AgentRuntime extends EventEmitter {
             (t.title || '').toLowerCase().includes(qLower) ||
             (t.url || '').toLowerCase().includes(qLower)
           );
+          if (matching.length > 1 && !/\b(?:all|every|each)\b/i.test(String(intent.raw || ''))) {
+            const msg = `More than one tab matches "${specificTarget}". No tab was closed; please specify which one.`;
+            this.emit('feedback', { message: msg, level: 'warning' });
+            executionResult = { success: false, verified: true, reason: 'AMBIGUOUS_TARGET', message: msg };
+            break;
+          }
           if (matching.length > 0) {
             for (const t of matching) {
               this.tabManager.closeTab(t.id);
             }
-            this.emit('feedback', { message: `Closed ${matching.length} matching tab(s)`, level: 'success' });
-            executionResult = { success: true, verified: true, closedCount: matching.length };
+            const remaining = matching.filter(t => this.tabManager.tabs.has(t.id));
+            const closedCount = matching.length - remaining.length;
+            const msg = remaining.length
+              ? `Closed ${closedCount} matching tab(s); ${remaining.length} could not be confirmed closed.`
+              : `Closed ${closedCount} matching tab(s)`;
+            this.emit('feedback', { message: msg, level: remaining.length ? 'warning' : 'success' });
+            executionResult = remaining.length
+              ? { success: false, verified: false, closedCount, reason: msg }
+              : { success: true, verified: true, closedCount, message: msg };
             break;
           }
+          const msg = `No open tab matches "${specificTarget}". No tab was closed.`;
+          this.emit('feedback', { message: msg, level: 'warning' });
+          executionResult = { success: false, verified: true, reason: 'TARGET_NOT_FOUND', message: msg };
+          break;
         }
 
         if (activeTab) {
@@ -2580,93 +2568,30 @@ class AgentRuntime extends EventEmitter {
         break;
       }
 
-      case 'WHATSAPP_SEND': {
-        const phone = intent.phone || '';
-        const message = intent.message || '';
-        const url = intent.url || `https://web.whatsapp.com/send/?phone=${phone}&text=${encodeURIComponent(message)}`;
-        
-        let targetTab = activeTab;
-        if (activeTab && activeTab.url && !activeTab.url.startsWith('adion://newtab') && !activeTab.url.includes('whatsapp')) {
-          targetTab = this.tabManager.createTab(url);
-          this.emit('feedback', { message: `Opened WhatsApp Web in new tab for +${phone}`, level: 'info' });
-        } else {
-          this.tabManager.navigateActiveTab(url);
-          this.emit('feedback', { message: `Navigating to WhatsApp Web for +${phone}`, level: 'info' });
-        }
-
-        const waSendRes = await this.observeAndDispatchWhatsApp(targetTab, phone, message);
-        executionResult = waSendRes && waSendRes.success === false
-          ? { success: false, reason: waSendRes.reason || 'WHATSAPP_SEND_NOT_VERIFIED', verified: false }
-          : { success: true, verified: waSendRes ? waSendRes.verified !== false : false, message: waSendRes?.message };
-        break;
-      }
-
+      case 'WHATSAPP_SEND':
       case 'WHATSAPP_CHAT_SEND': {
-        let contact = intent.contact || intent.target || intent.phone || intent.params?.contact || '';
-        let message = intent.message || intent.text || intent.params?.message || '';
-        let secretCode = intent.secretCode || intent.passcode || intent.pin || intent.params?.secretCode || intent.params?.passcode || null;
-
-        // Multi-turn conversational memory: if secretCode, contact, or message not in current turn, check recent session interactions
-        if (this.sessionManager) {
-          try {
-            const history = (this.sessionManager.getHistory().interactions || []).slice(-10);
-            for (let i = history.length - 1; i >= 0; i--) {
-              const entry = history[i];
-              const raw = entry.prompt?.raw || entry.prompt?.transcription || entry.rawPrompt || '';
-              const actions = entry.response?.actions || entry.modelResponse?.actions || [];
-              const pastWa = actions.find(a => a.type === 'WHATSAPP_CHAT_SEND' || a.type === 'WHATSAPP_SEND');
-
-              if (!contact && pastWa) {
-                contact = pastWa.contact || pastWa.params?.contact || '';
-              }
-              if (!message && pastWa) {
-                message = pastWa.message || pastWa.params?.message || '';
-              }
-              if (!secretCode) {
-                const m = raw.match(/(?:secret\s+code|passcode|pin|lock\s+code|hidden\s+(?:chat\s+)?code|locked\s+(?:chat\s+)?code|password|code)(?:\s+(?:of|for)\s+(?:the\s+)?(?:hidden|locked)?\s*(?:chat|folder|conversation))?\s*(?:is|:|=)?\s*([a-zA-Z0-9_\-]+)/i);
-                if (m) {
-                  secretCode = m[1].trim();
-                }
-              }
-            }
-          } catch (_) {}
+        const contact = String(intent.contact || intent.target || intent.phone || '').trim();
+        const message = String(intent.message ?? intent.text ?? '');
+        if (intent.secretCode || intent.passcode || intent.pin) {
+          executionResult = { success: false, verified: false, refused: true, reason: 'Unlock private chats manually. Do not provide secret codes to Adion.' };
+          break;
         }
-
-        const cleanPhone = (intent.phone || contact).replace(/[^0-9]/g, '');
-        const isNumericPhone = cleanPhone.length >= 7 && cleanPhone.length <= 15 && !/[a-zA-Z]/.test(contact);
-        
-        let targetTab = activeTab;
-        if (!targetTab || !targetTab.url || !targetTab.url.includes('whatsapp.com')) {
-          // Check if ANY existing tab is already on WhatsApp Web
-          const existingWaTab = this.tabManager ? Array.from(this.tabManager.tabs.values()).find(t => t.url && t.url.includes('whatsapp.com')) : null;
-          if (existingWaTab) {
-            console.log(`[AgentRuntime WhatsApp] Found existing WhatsApp Web tab (${existingWaTab.id}), switching to it...`);
-            this.tabManager.switchTab(existingWaTab.id);
-            targetTab = existingWaTab;
-            this.emit('feedback', { message: `Switched to active WhatsApp Web tab for "${contact}"`, level: 'info' });
-          } else {
-            const waUrl = (isNumericPhone && !secretCode)
-              ? `https://web.whatsapp.com/send/?phone=${cleanPhone}&text=${encodeURIComponent(message)}`
-              : 'https://web.whatsapp.com/';
-            if (activeTab && activeTab.url && !activeTab.url.startsWith('adion://newtab')) {
-              targetTab = this.tabManager.createTab(waUrl);
-              console.log(`[AgentRuntime WhatsApp] Created new tab for WhatsApp Web: ${waUrl}`);
-              this.emit('feedback', { message: `Opened WhatsApp Web in new tab for "${contact}"`, level: 'info' });
-            } else {
-              this.tabManager.navigateActiveTab(waUrl);
-              console.log(`[AgentRuntime WhatsApp] Navigating active tab to WhatsApp Web: ${waUrl}`);
-              this.emit('feedback', { message: `Navigating to WhatsApp Web for "${contact}"`, level: 'info' });
-            }
-          }
+        if (intent.file || intent.filePath || intent.files || intent.isDocument) {
+          executionResult = { success: false, verified: false, reason: 'Automatic WhatsApp attachments are not supported safely. Attach and send the file yourself.' };
+          break;
         }
-
-        const targetFile = intent.file || (intent.isDocument ? intent.message : null);
-        const waRes = await this.sendWhatsAppChat(targetTab, contact, message, isNumericPhone ? cleanPhone : null, secretCode, { file: targetFile });
-        // Honest outcome: sendWhatsAppChat verifies delivery in the live DOM.
-        // Its failure must reach the planner, not default to blind SUCCESS.
-        executionResult = waRes && waRes.success === false
-          ? { success: false, reason: waRes.reason || 'WHATSAPP_SEND_NOT_VERIFIED', verified: false }
-          : { success: true, verified: waRes ? waRes.verified !== false : false, message: waRes?.message };
+        if (!contact || !message.trim()) {
+          executionResult = { success: false, verified: false, reason: 'An explicit recipient and message are required. No message was sent.' };
+          break;
+        }
+        const authorization = this.actionAuthorized({ kind: 'page', label: 'Send message' }, intent);
+        if (!authorization.allowed || !checkpointApproved) {
+          executionResult = { success: false, verified: false, reason: 'Sending requires an explicit request and approval at a Task Mode checkpoint. No message was sent.' };
+          break;
+        }
+        executionResult = await this.sendWhatsAppChat(activeTab, contact, message, null, null, {
+          checkpointApproved, signal: this.commandAbortController?.signal
+        });
         break;
       }
 
@@ -2727,19 +2652,6 @@ class AgentRuntime extends EventEmitter {
             ? { success: true, verified: false, redirected: true, message }
             : { success: false, verified: false, reason: message };
           break;
-        }
-        if (destination.includes('wa.me') || destination.includes('whatsapp.com')) {
-          let phone = intent.phone || '';
-          let message = intent.message || '';
-          try {
-            const parsed = new URL(destination.startsWith('http') ? destination : `https://${destination}`);
-            phone = phone || parsed.searchParams.get('phone') || parsed.pathname.replace(/[^0-9]/g, '');
-            message = message || parsed.searchParams.get('text') || '';
-          } catch (_) {}
-          const waNavRes = await this.observeAndDispatchWhatsApp(activeTab, phone, message);
-          if (waNavRes && waNavRes.success === false) {
-            executionResult = { success: false, reason: waNavRes.reason || 'WHATSAPP_SEND_NOT_VERIFIED', verified: false };
-          }
         }
         if (!executionResult || executionResult.success !== false) {
           executionResult = { success: true, verified: Boolean(landed), message: landed ? `Loaded ${landed}` : 'Navigation completed; final URL unavailable' };
@@ -2955,7 +2867,7 @@ class AgentRuntime extends EventEmitter {
         const contents = activeTab?.view?.webContents;
         if (!contents) { executionResult = { success: false, reason: 'No active tab for coordinate click' }; break; }
         let cx = Number(intent.x), cy = Number(intent.y);
-        if (!Number.isFinite(cx) || !Number.isFinite(cy)) {
+        if (intent.x == null || intent.y == null || !Number.isFinite(cx) || !Number.isFinite(cy)) {
           executionResult = { success: false, reason: 'CLICK_COORDINATE requires numeric x and y' };
           break;
         }
@@ -2963,68 +2875,17 @@ class AgentRuntime extends EventEmitter {
         if (!vp) { executionResult = { success: false, reason: 'Could not read viewport size' }; break; }
         const px = (cx <= 1 && cy <= 1) ? Math.round(cx * vp.w) : Math.round(cx);
         const py = (cx <= 1 && cy <= 1) ? Math.round(cy * vp.h) : Math.round(cy);
-        if (px < 0 || py < 0 || px > vp.w || py > vp.h) {
+        if (px < 0 || py < 0 || px >= vp.w || py >= vp.h) {
           executionResult = { success: false, reason: `Coordinates (${px},${py}) outside viewport ${vp.w}x${vp.h}` };
           break;
         }
-        const before = await this.captureInteractionState({ visual: false });
-        try {
-          contents.sendInputEvent({ type: 'mouseMove', x: px, y: py });
-          await new Promise(r => setTimeout(r, 20));
-          contents.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 });
-          await new Promise(r => setTimeout(r, 40));
-          contents.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 });
-        } catch (_) {}
-        if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(px, py); } catch (_) {} }
-        // Tier 3: in-page DOM event sequence at the point (React/SPAs register
-        // handlers on synthetic dispatched events too — same triple-tier as
-        // autonomousInspectAndClick).
-        await contents.executeJavaScript(`
-          (() => {
-            const el = document.elementFromPoint(${px}, ${py});
-            // Animated AI pointer & ripple feedback
-            let p = document.getElementById('__adion_web_cursor__');
-            if (!p) {
-              p = document.createElement('div');
-              p.id = '__adion_web_cursor__';
-              p.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;transition:transform 0.22s cubic-bezier(0.2,0.8,0.2,1);';
-              p.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3 3L10.5 21L14 13.5L21.5 10L3 3Z" fill="#00f2fe" stroke="#fff" stroke-width="1.5"/></svg>';
-              document.body.appendChild(p);
-            }
-            p.style.transform = 'translate3d(' + ${px} + 'px,' + ${py} + 'px,0)';
-            const r = document.createElement('div');
-            r.style.cssText = 'position:fixed;left:' + ${px} + 'px;top:' + ${py} + 'px;width:10px;height:10px;margin-left:-5px;margin-top:-5px;border-radius:50%;border:2px solid #00f2fe;box-shadow:0 0 12px #00f2fe;pointer-events:none;z-index:2147483647;transition:all 0.5s ease-out;';
-            document.body.appendChild(r);
-            requestAnimationFrame(() => {
-              r.style.transform = 'scale(4.5)';
-              r.style.opacity = '0';
-            });
-            setTimeout(() => r.remove(), 550);
-            if (!el) return;
-            const opts = { bubbles: true, cancelable: true, clientX: ${px}, clientY: ${py}, button: 0, buttons: 1, view: window };
-            el.dispatchEvent(new PointerEvent('pointerdown', opts));
-            el.dispatchEvent(new MouseEvent('mousedown', opts));
-            el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-            el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-            el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-          })()
-        `).catch(() => null);
-        let coordChanged = !before;
-        if (before) {
-          const coordDeadline = Date.now() + 1400;
-          while (Date.now() < coordDeadline) {
-            await new Promise(r => setTimeout(r, 120));
-            const now = await this.captureInteractionState({ visual: false });
-            if (now && this.interactionStateChanged(before, now)) { coordChanged = true; break; }
-          }
+        if (!checkpointApproved) {
+          executionResult = { success: false, verified: false, reason: 'Coordinate clicks require a Task Mode checkpoint. Review the page before clicking.' };
+          break;
         }
-        if (coordChanged) {
-          this.emit('feedback', { message: `Clicked at (${px}, ${py})`, level: 'success' });
-          executionResult = { success: true, verified: true, x: px, y: py };
-        } else {
-          this.emit('feedback', { message: `Click at (${px}, ${py}) produced no visible change`, level: 'warning' });
-          executionResult = { success: false, reason: 'CLICK_NO_EFFECT', verified: false, x: px, y: py };
-        }
+        executionResult = await this.dispatchGroundedClick(activeTab, px, py, {
+          intent, checkpointApproved, query: '', signal: this.commandAbortController?.signal
+        });
         break;
       }
 
@@ -3062,75 +2923,29 @@ class AgentRuntime extends EventEmitter {
         this.setState(AgentState.GROUNDING_UI, { target: intent.target });
         this.emit('feedback', { message: `Grounding target: "${intent.target}"...`, level: 'info' });
 
-        // Always capture pre-click state — DOM sampling does not require the
-        // vision module. Gating this on `this.vision` made every click report
-        // blind SUCCESS when vision was unavailable (WhatsApp loop bug).
-        const preClickState = await this.captureInteractionState();
-        // Primary path: AXTree grounding — D:\help's UIA screen-map equivalent.
-        // One CDP call returns every semantic control; ~100ms vs seconds of
-        // DOM-grounding retries. Falls through to DOM grounding on no-match.
-        let clickRes = await this.groundClickAX(activeTab, intent.target);
-        if (!clickRes?.success && clickRes?.reason && clickRes.reason !== 'CLICK_NO_EFFECT') {
-          console.log(`[AgentRuntime Click] AXTree could not ground "${intent.target}" (${clickRes.reason}); falling back to DOM grounding`);
-          clickRes = await this.autonomousInspectAndClick(activeTab, intent.target);
-        } else if (clickRes?.success) {
-          clickRes = { success: true, x: clickRes.x, y: clickRes.y, label: clickRes.label, tag: clickRes.role || 'ax' };
+        const target = intent.target || intent.selector || '';
+        const clickOptions = { intent, checkpointApproved, signal: this.commandAbortController?.signal };
+        if (clickGate.class !== 'safe' && !checkpointApproved) {
+          executionResult = { success: false, verified: false, reason: 'This click requires approval at a Task Mode checkpoint.' };
+          break;
         }
-        // Asynchronously rendered UI (panels, menus, result grids) often needs
-        // a beat after the click that opened it. Re-ground before failing.
-        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND') {
-          for (let attempt = 1; attempt <= 4 && !clickRes?.success; attempt++) {
-            await new Promise((r) => setTimeout(r, 1000));
-            console.log(`[AgentRuntime Click] Re-grounding "${intent.target}" after async render (attempt ${attempt})`);
-            clickRes = await this.autonomousInspectAndClick(activeTab, intent.target);
-          }
+        let clickRes = await this.groundClickAX(activeTab, target, clickOptions);
+        const noAxMatch = ['AXTREE_EMPTY', 'AXTREE_NO_MATCH', 'AXTREE_NO_BOX', 'AXTREE_TOKEN_MISMATCH', 'no-tab-or-query'].includes(clickRes?.reason);
+        if (!clickRes?.dispatched && !clickRes?.success && noAxMatch && !clickOptions.signal?.aborted) {
+          clickRes = await this.autonomousInspectAndClick(activeTab, target, clickOptions);
         }
-        // D:\help coordinate fallback: grounding found nothing after retries —
-        // resolve the target loosely in-page and click its center coordinates
-        // with real mouse events, bypassing whatever blocked DOM grounding.
-        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && activeTab?.view?.webContents) {
-          const coordRes = await this.attemptCoordinateFallback(activeTab, intent.target);
-          if (coordRes && coordRes.success) {
-            clickRes = { success: true, x: coordRes.x, y: coordRes.y, label: coordRes.label, tag: 'coord' };
-          }
+        // A click with uncertain effects must never be followed by another
+        // click, even when no visible change was observed.
+        if (!clickRes?.dispatched && !clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && !clickOptions.signal?.aborted) {
+          clickRes = await this.attemptVisionClick(target, false, clickOptions);
         }
-        if (clickRes && clickRes.success) {
-          const domChanged = preClickState
-            ? await this.waitForPageChange(preClickState, { timeoutMs: 1600, giveUpMs: 800 })
-            : true;
-
-          if (domChanged) {
-            this.emit('feedback', { message: `Clicked "${clickRes.label || intent.target}" at (${clickRes.x}, ${clickRes.y})`, level: 'success' });
-            executionResult = { success: true, verified: true, label: clickRes.label || intent.target, x: clickRes.x, y: clickRes.y };
-          } else {
-            // The DOM element was clicked but nothing changed: escalate to the
-            // vision model and only accept it if the page visibly responds.
-            this.emit('feedback', {
-              message: `Click on "${clickRes.label || intent.target}" produced no visible change; switching to vision grounding...`,
-              level: 'warning'
-            });
-            const visionRes = await this.attemptVisionClick(intent.target, false);
-            if (visionRes.success) {
-              executionResult = visionRes;
-            } else {
-              this.emit('feedback', { message: `Vision grounding could not land a change for "${intent.target}".`, level: 'warning' });
-              executionResult = { success: false, reason: visionRes.reason || 'CLICK_NO_VISIBLE_CHANGE' };
-            }
-          }
+        if (clickRes?.reason === 'AXTREE_AMBIGUOUS') {
+          executionResult = { success: false, verified: false, reason: 'Multiple controls match. Please specify the target more precisely.' };
         } else {
-          // If cross-questioning is recommended (e.g. Sign Up vs Sign In conflict, or multiple candidates)
-          if (clickRes && clickRes.crossQuestion) {
-            this.emit('feedback', { message: clickRes.crossQuestion, level: 'warning', isCrossQuestion: true });
-            executionResult = { success: false, crossQuestion: clickRes.crossQuestion };
-            break;
-          }
-          const visionRes = await this.attemptVisionClick(intent.target, clickRes?.reason === 'NON_INTERACTIVE_TARGET');
-          if (visionRes.success) {
-            executionResult = visionRes;
-          } else {
-            this.emit('feedback', { message: `Could not locate element matching: "${intent.target}"`, level: 'warning' });
-            executionResult = { success: false, reason: visionRes.reason || clickRes?.reason || `Could not locate element matching: "${intent.target}"` };
-          }
+          executionResult = clickRes || { success: false, verified: false, reason: 'No matching control was found.' };
+        }
+        if (executionResult.success === false) {
+          this.emit('feedback', { message: executionResult.crossQuestion || executionResult.reason || 'Could not click the requested target.', level: 'warning' });
         }
         break;
       }
@@ -3243,24 +3058,18 @@ class AgentRuntime extends EventEmitter {
         }
 
         const selector = intent.selector || intent.target || '';
-        const submitGate = this.actionAuthorized({
-          kind: 'page',
-          fieldName: selector,
-          submit: intent.submit !== false
-        }, intent);
-        if (!submitGate.allowed) {
-          this.emit('feedback', { message: submitGate.message, level: 'warning' });
-          executionResult = { success: false, refused: true, reason: submitGate.reason };
-          break;
-        }
-
         const typeRes = await this.autonomousTypeIntoElement(activeTab, selector, textVal, {
-          submit: intent.submit !== false,
-          rawPrompt
+          submit: intent.submit === true || (intent.submit === undefined && intent.enter === true),
+          rawPrompt,
+          intent,
+          checkpointApproved,
+          signal: this.commandAbortController?.signal
         });
         executionResult = {
-          success: typeRes ? typeRes.success !== false : true,
-          reason: typeRes && typeRes.success === false ? typeRes.reason : undefined,
+          success: typeRes?.success === true,
+          verified: typeRes?.verified === true,
+          reason: typeRes?.reason || (typeRes ? undefined : 'Text entry returned no result'),
+          message: typeRes?.message,
           typeRes
         };
         break;
@@ -3526,10 +3335,78 @@ class AgentRuntime extends EventEmitter {
   }
 
   /**
+   * Inspect and authorize the element at the resolved point, then dispatch one
+   * native click. A missing page reaction is uncertain, not permission to retry.
+   */
+  async dispatchGroundedClick(tab, x, y, options = {}) {
+    const contents = tab?.view?.webContents;
+    if (!contents || !Number.isFinite(x) || !Number.isFinite(y)) return { success: false, verified: false, reason: 'Click target is unavailable.' };
+    const intent = options.intent || {};
+    const signal = options.signal;
+    const startUrl = typeof contents.getURL === 'function' ? contents.getURL() : '';
+    const inspect = async () => contents.executeJavaScript(`(() => {
+      const hit = document.elementFromPoint(${JSON.stringify(x)}, ${JSON.stringify(y)});
+      if (!hit) return null;
+      const el = hit.closest('button, a, input, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"]') || hit;
+      const label = (el.getAttribute('aria-label') || el.getAttribute('title') || el.innerText || el.textContent || '').trim().slice(0, 240);
+      return { label, tag: el.tagName, type: el.getAttribute('type') || '', id: el.id || '', role: el.getAttribute('role') || '', href: el.getAttribute('href') || '', disabled: Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true') };
+    })()`).catch(() => null);
+    if (signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before clicking.' };
+    const actual = await inspect();
+    if (!actual || !actual.label || actual.disabled) return { success: false, verified: false, reason: 'The resolved control could not be safely identified or is disabled.' };
+    const { isSensitiveField } = require('./sensitiveGuard');
+    if (isSensitiveField({ label: actual.label, type: actual.type, id: actual.id })) return { success: false, verified: false, reason: 'Sensitive fields must be handled manually.' };
+    if (options.query) {
+      const query = String(options.query).trim();
+      const match = scoreTokenOverlap(query, actual.label);
+      const queryCluster = detectSemanticCluster(query);
+      const sameCluster = queryCluster && queryCluster === detectSemanticCluster(actual.label);
+      if (match < 0.5 && !sameCluster && !actual.label.toLowerCase().includes(query.toLowerCase())) {
+        return { success: false, verified: false, reason: 'The control at the selected position does not match the requested target.' };
+      }
+    }
+    const verdict = this.actionAuthorized({ kind: 'page', label: actual.label }, intent);
+    if (!verdict.allowed || (verdict.class !== 'safe' && !options.checkpointApproved)) {
+      return { success: false, verified: false, reason: 'The resolved control requires an explicit request and checkpoint approval.' };
+    }
+    // A generic coordinate preview or approximate match does not identify an
+    // irreversible action for consent purposes. Require an exact label match.
+    if (verdict.class !== 'safe' && (!options.query ||
+        String(options.query).trim().toLowerCase() !== actual.label.toLowerCase())) {
+      return { success: false, verified: false, reason: 'The approved target does not exactly identify this consequential control. Please act manually.' };
+    }
+    const before = await this.captureInteractionState({ visual: false }).catch(() => null);
+    const again = await inspect();
+    const activeTab = this.tabManager?.getActiveTab();
+    if (signal?.aborted || (activeTab && activeTab.id !== tab.id) ||
+        (startUrl && typeof contents.getURL === 'function' && contents.getURL() !== startUrl) ||
+        !again || again.disabled || again.label !== actual.label || again.tag !== actual.tag || again.type !== actual.type || again.id !== actual.id || again.role !== actual.role || again.href !== actual.href) {
+      return { success: false, verified: false, reason: 'The page or target changed before the click. No click was dispatched.' };
+    }
+    let dispatched = false;
+    try {
+      contents.sendInputEvent({ type: 'mouseMove', x, y });
+      if (signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before clicking.' };
+      // Mark the attempt before mouseDown: an exception can be inconclusive.
+      dispatched = true;
+      contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+      contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    } catch (_) {
+      if (!dispatched) return { success: false, verified: false, reason: 'Could not dispatch the click.' };
+      return { success: true, verified: false, dispatched: true, message: 'A click may have occurred. Check the page before trying again.' };
+    }
+    const changed = before ? await this.waitForPageChange(before, { timeoutMs: 1600, giveUpMs: 800 }).catch(() => false) : false;
+    const message = changed ? `Clicked "${actual.label}"; the page changed. Confirm the requested outcome.` : `A click was dispatched on "${actual.label}", but its effect was not verified. Check the page before retrying.`;
+    this.emit('feedback', { message, level: changed ? 'info' : 'warning' });
+    // A page mutation can be unrelated; it never proves the requested outcome.
+    return { success: true, verified: false, dispatched: true, label: actual.label, x, y, message };
+  }
+
+  /**
    * Vision-model click with mandatory visible-change verification.
    * Returns a result shaped like executeIntent's executionResult.
    */
-  async attemptVisionClick(targetQuery, isNonInteractive = false) {
+  async attemptVisionClick(targetQuery, isNonInteractive = false, options = {}) {
     if (!this.vision) return { success: false, reason: 'vision-unavailable' };
 
     const shot = await this.capturePageBase64();
@@ -3568,43 +3445,8 @@ class AgentRuntime extends EventEmitter {
     const contents = tab && tab.view ? tab.view.webContents : null;
     if (!contents) return { success: false, reason: 'no-active-tab' };
 
-    const beforeState = await this.captureInteractionState();
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: match.x, y: match.y });
-      await new Promise((r) => setTimeout(r, 25));
-      contents.sendInputEvent({ type: 'mouseDown', x: match.x, y: match.y, button: 'left', clickCount: 1 });
-      await new Promise((r) => setTimeout(r, 50));
-      contents.sendInputEvent({ type: 'mouseUp', x: match.x, y: match.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-    if (this.cdp && this.cdp.isAttached) {
-      try {
-        await this.cdp.highlightElement(match.x, match.y, match.width || 40, match.height || 40, `Target: ${targetQuery}`);
-      } catch (_) {}
-    }
-
-    const landed = await this.waitForPageChange(beforeState, { timeoutMs: 1800, giveUpMs: 900 });
-    if (!landed) {
-      this.emit('feedback', {
-        message: `Visual click at (${match.x}, ${match.y}) produced no visible page change; not reporting success.`,
-        level: 'warning'
-      });
-      return { success: false, reason: 'VISUAL_CLICK_NO_EFFECT', label: match.label, x: match.x, y: match.y };
-    }
-
-    this.emit('feedback', {
-      message: `Visually grounded "${match.label || targetQuery}" via ${match.model || 'vision model'} at (${match.x}, ${match.y}) (page changed)`,
-      level: 'success'
-    });
-    return {
-      success: true,
-      label: match.label || targetQuery,
-      x: match.x,
-      y: match.y,
-      visualGrounding: true,
-      visionModel: match.model,
-      confidence: match.confidence,
-      verifiedChange: true
-    };
+    const result = await this.dispatchGroundedClick(tab, match.x, match.y, { ...options, query: targetQuery });
+    return { ...result, visualGrounding: Boolean(result.dispatched), visionModel: match.model, confidence: match.confidence };
   }
 
   /**
@@ -3743,7 +3585,10 @@ class AgentRuntime extends EventEmitter {
     const contents = tab.view.webContents;
     if (!contents) return { success: false, reason: 'No webContents' };
 
-    const shouldSubmit = options.submit !== false;
+    const shouldSubmit = options.submit === true;
+    const { SENSITIVE_NAME_RE, PRIVACY_REFUSAL } = require('./sensitiveGuard');
+    const marker = `adion_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before text entry.' };
 
     // Step 1: Locate target element and type via DOM
     const pageScript = `
@@ -3883,6 +3728,22 @@ class AgentRuntime extends EventEmitter {
           return { found: false, reason: 'NO_EDITABLE_TARGET', editablesSeen: allEditables.length };
         }
 
+        // Check the resolved element, not just the planner's selector. A
+        // generic selector must not land on a password, card, or OTP field.
+        const fieldType = String(targetEl.getAttribute('type') || '').toLowerCase();
+        const autocomplete = String(targetEl.getAttribute('autocomplete') || '').toLowerCase();
+        const labels = targetEl.labels ? Array.from(targetEl.labels).map(el => el.innerText || '').join(' ') : '';
+        const fieldMeta = [targetEl.getAttribute('aria-label'), targetEl.getAttribute('placeholder'), targetEl.getAttribute('title'), targetEl.name, targetEl.id, autocomplete, labels].filter(Boolean).join(' ');
+        const sensitive = new RegExp(${JSON.stringify(SENSITIVE_NAME_RE.source)}, 'i');
+        const normalizedMeta = fieldMeta.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+        if (fieldType === 'password' || /^(?:cc-|one-time-code|current-password|new-password)/.test(autocomplete) || sensitive.test(normalizedMeta)) {
+          return { found: false, reason: 'SENSITIVE_TARGET' };
+        }
+        if (targetEl.disabled || targetEl.readOnly || !isVisible(targetEl)) {
+          return { found: false, reason: 'FIELD_NOT_EDITABLE' };
+        }
+        targetEl.setAttribute('data-adion-input-token', ${JSON.stringify(marker)});
+
         // Focus & select
         try { targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch(_) {}
         targetEl.focus();
@@ -3929,10 +3790,11 @@ class AgentRuntime extends EventEmitter {
         return {
           found: true,
           tag: targetEl.tagName,
-          field: (targetEl.getAttribute('aria-label') || targetEl.getAttribute('placeholder') || targetEl.name || targetEl.id || '').slice(0, 60),
+          field: (targetEl.getAttribute('aria-label') || targetEl.getAttribute('placeholder') || labels || targetEl.name || targetEl.id || '').slice(0, 160),
+          fieldMeta: fieldMeta.slice(0, 300), fieldType,
           isContentEditable,
           typedValue: (isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')),
-          verified: String(isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')).includes(String(txt).trim()),
+          verified: String(isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')) === String(txt),
           hasSubmitBtn: Boolean(submitBtn && !submitBtn.disabled)
         };
         } catch (err) {
@@ -3951,69 +3813,82 @@ class AgentRuntime extends EventEmitter {
     const lookupDeadline = Date.now() + 8000;
     do {
       domResult = await runDomLookup();
-      if (domResult && domResult.found) break;
+      if (domResult && (domResult.found || domResult.reason === 'SENSITIVE_TARGET' || domResult.reason === 'FIELD_NOT_EDITABLE')) break;
+      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before text entry.' };
       await waitForDOMSettled(contents, { timeoutMs: 400, quietMs: 50 });
     } while (Date.now() < lookupDeadline);
     if (!domResult || !domResult.found) {
-      const why = domResult?.error ? `page error: ${domResult.error}` : `reason: ${domResult?.reason || 'not found'}`;
+      const why = domResult?.error ? 'page execution error' : `reason: ${domResult?.reason || 'not found'}`;
       console.log(`[AgentRuntime Type] Field never appeared for "${targetSelectorOrQuery}" after 8s (${why})`);
     }
 
+    if (domResult?.reason === 'SENSITIVE_TARGET') {
+      this.emit('feedback', { message: PRIVACY_REFUSAL, level: 'warning' });
+      return { success: false, verified: false, refused: true, reason: PRIVACY_REFUSAL };
+    }
     if (!domResult || !domResult.found) {
       const warnMsg = `Could not locate an active text input matching: "${targetSelectorOrQuery || 'input'}"`;
       this.emit('feedback', { message: warnMsg, level: 'warning' });
       return { success: false, reason: warnMsg };
     }
 
+    try {
     // Verified text entry: if the field did not accept the value (controlled React
     // input, read-only field, wrong element), report the truth instead of success.
     if (domResult.verified === false) {
-      const warnMsg = `Text entry into "${targetSelectorOrQuery || 'input'}" was not accepted by the field (value is still "${domResult.typedValue || ''}").`;
+      const warnMsg = `Text entry into "${targetSelectorOrQuery || 'input'}" was not verified.`;
       this.emit('feedback', { message: warnMsg, level: 'warning' });
-      return { success: false, verified: false, reason: warnMsg, typedValue: domResult.typedValue || '' };
+      return { success: false, verified: false, reason: warnMsg };
     }
 
     // Active Dual Tracking: Render Chrome Inspect Overlay on target input
     await this.renderChromeInspectOverlay(tab, targetSelectorOrQuery, 'TYPE', 2200);
 
-    // Step 2: Dispatch Chromium native hardware Enter if submission requested
-    let submitVerified = null; // null = no submit attempted
+    // Step 2: authorize the actual resolved field and submit only once.
+    let submitVerified = null;
     if (shouldSubmit) {
-      // Capture pre-submit state so we can verify the submit actually did
-      // something (message sent, search executed, form advanced) — typing
-      // being verified does NOT prove submission worked (D:\help done-check).
+      const actualField = `${domResult.fieldType === 'search' ? 'search ' : ''}${domResult.fieldMeta || domResult.field || ''}`;
+      const submission = evaluateAction({ kind: 'page', fieldName: actualField, fieldType: domResult.fieldType, text, submit: true }, options.rawPrompt || '', options.intent || {});
+      if (!submission.allowed || (submission.class !== 'safe' && !options.checkpointApproved)) {
+        const reason = 'Text was entered, but submission was not authorized for the resolved field. Review and submit it yourself.';
+        this.emit('feedback', { message: reason, level: 'warning' });
+        return { success: false, verified: false, reason };
+      }
+      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Text was entered; submission was cancelled.' };
       const preSubmitState = await this.captureInteractionState({ visual: false });
-      await new Promise(r => setTimeout(r, 120));
+      const focused = await contents.executeJavaScript(`(() => {
+        const active = document.activeElement;
+        return Boolean(active && active.getAttribute('data-adion-input-token') === ${JSON.stringify(marker)});
+      })()`).catch(() => false);
+      if (!focused || options.signal?.aborted) {
+        return { success: false, verified: false, reason: 'Text was entered, but the target lost focus or submission was cancelled.' };
+      }
       contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
       contents.sendInputEvent({ type: 'char', keyCode: '\r' });
       contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
 
-      if (domResult.hasSubmitBtn) {
-        await contents.executeJavaScript(`
-          (() => {
-            const btn = document.querySelector('button[aria-label*="send" i], button[title*="send" i], span[data-icon="send"], button[type="submit"]')?.closest('button');
-            if (btn && !btn.disabled) btn.click();
-          })()
-        `).catch(() => null);
-      }
-
-      // Poll briefly for a real page reaction to the submit.
+      // A page reaction is weak evidence of a submission, not proof of the
+      // remote outcome; never click a second unrelated submit button.
       if (preSubmitState) {
         const submitDeadline = Date.now() + 1600;
         submitVerified = false;
-        while (Date.now() < submitDeadline) {
+        while (Date.now() < submitDeadline && !options.signal?.aborted) {
           await new Promise(r => setTimeout(r, 140));
           const now = await this.captureInteractionState({ visual: false });
           if (now && this.interactionStateChanged(preSubmitState, now)) { submitVerified = true; break; }
         }
       }
     }
-
     const fieldLabel = domResult.field ? ` into "${domResult.field}"` : '';
-    const submitNote = submitVerified === false ? ' (submit not confirmed — page did not visibly react)' : '';
-    const feedbackMsg = shouldSubmit ? `Typed "${text}"${fieldLabel} and submitted${submitNote}` : `Typed "${text}"${fieldLabel}`;
-    this.emit('feedback', { message: feedbackMsg, level: submitVerified === false ? 'warning' : 'success' });
-    return { success: true, verified: domResult.verified !== false, submitVerified, typedValue: domResult.typedValue, field: domResult.field };
+    const feedbackMsg = shouldSubmit ? `Entered text${fieldLabel} and pressed Enter; check the page to confirm the result.` : `Entered text${fieldLabel}.`;
+    this.emit('feedback', { message: feedbackMsg, level: 'info' });
+    return { success: true, verified: shouldSubmit ? submitVerified === true : domResult.verified === true, submitVerified, field: domResult.field, message: feedbackMsg };
+    } finally {
+      await contents.executeJavaScript(`(() => {
+        const el = document.querySelector('[data-adion-input-token="' + ${JSON.stringify(marker)} + '"]');
+        if (el) el.removeAttribute('data-adion-input-token');
+      })()`).catch(() => null);
+    }
   }
 
   /**
@@ -4218,9 +4093,7 @@ class AgentRuntime extends EventEmitter {
    * - Traverses live DOM (standard DOM & Shadow DOM) with cognitive semantic and token matching
    * - Strips emojis/symbols and computes leaf-level specificity bonus (pinpoints exact text element)
    * - Generates live DevTools-style inspect overlay HUD (cyan bounding box, tag name, dimensions)
-   * - Dispatches in-page pointer & mouse event sequence (pointerdown, mousedown, pointerup, mouseup, click)
-   * - Dispatches real OS-level Chromium hardware mouse events via webContents.sendInputEvent
-   * - Dispatches CDP Input.dispatchMouseEvent for absolute framework/React 18+ event registration
+   * - Dispatches one native Chromium click after target and consent checks
    */
   /**
    * AXTree scene — D:\help's UIA screen-map equivalent. One CDP call returns
@@ -4265,10 +4138,10 @@ class AgentRuntime extends EventEmitter {
 
   /**
    * Ground a click through the AXTree: score node names against the query,
-   * resolve the winner's backend node to viewport coords, click all three
-   * tiers, verify effect. D:\help's resolvePoint→mouse.click flow.
+   * resolve the winner's backend node to viewport coords, then dispatch one
+   * checked click and observe whether the page changes.
    */
-  async groundClickAX(tab, query) {
+  async groundClickAX(tab, query, options = {}) {
     const contents = tab?.view?.webContents;
     if (!contents || !query) return { success: false, reason: 'no-tab-or-query' };
     const scene = await this.captureAXScene(tab);
@@ -4346,42 +4219,12 @@ class AgentRuntime extends EventEmitter {
       return { success: false, reason: 'AXTREE_AMBIGUOUS', candidates: [best.name, scored[1].name] };
     }
 
+    if (!this.cdp || typeof this.cdp.getNodeCenter !== 'function') return { success: false, reason: 'AXTREE_NO_BOX', label: best.name };
     const center = await this.cdp.getNodeCenter(best.backendNodeId);
     if (!center) return { success: false, reason: 'AXTREE_NO_BOX', label: best.name };
 
-    const before = await this.captureInteractionState({ visual: false });
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: center.x, y: center.y });
-      await new Promise(r => setTimeout(r, 20));
-      contents.sendInputEvent({ type: 'mouseDown', x: center.x, y: center.y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 40));
-      contents.sendInputEvent({ type: 'mouseUp', x: center.x, y: center.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-    if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(center.x, center.y); } catch (_) {} }
-    await contents.executeJavaScript(`
-      (() => {
-        const el = document.elementFromPoint(${center.x}, ${center.y});
-        if (!el) return;
-        const opts = { bubbles: true, cancelable: true, clientX: ${center.x}, clientY: ${center.y}, button: 0, buttons: 1, view: window };
-        el.dispatchEvent(new PointerEvent('pointerdown', opts));
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
-        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-      })()
-    `).catch(() => null);
-
-    let changed = !before;
-    if (before) {
-      const dl = Date.now() + 1400;
-      while (Date.now() < dl) {
-        await new Promise(r => setTimeout(r, 120));
-        const now = await this.captureInteractionState({ visual: false });
-        if (now && this.interactionStateChanged(before, now)) { changed = true; break; }
-      }
-    }
-    console.log(`[AgentRuntime AXClick] "${best.name}" (${best.role}) @${center.x},${center.y} score=${best.score?.toFixed?.(2)} changed=${changed}`);
-    return { success: changed, x: center.x, y: center.y, label: best.name, role: best.role, score: best.score, verified: changed };
+    const result = await this.dispatchGroundedClick(tab, center.x, center.y, { ...options, query });
+    return { ...result, role: best.role, score: best.score };
   }
 
   /**
@@ -4390,7 +4233,7 @@ class AgentRuntime extends EventEmitter {
    * mouse events. Looser than autonomousInspectAndClick — token overlap on
    * label/aria/text plus clickable-ancestor climb, no strict selector needed.
    */
-  async attemptCoordinateFallback(tab, targetQuery) {
+  async attemptCoordinateFallback(tab, targetQuery, options = {}) {
     const contents = tab?.view?.webContents;
     if (!contents || !targetQuery) return { success: false, reason: 'no-tab-or-query' };
     const query = String(targetQuery);
@@ -4451,41 +4294,7 @@ class AgentRuntime extends EventEmitter {
       return { success: false, reason: found?.error || 'NO_COORD_MATCH' };
     }
 
-    // Real OS-level mouse click at resolved coordinates + effect verification
-    const before = await this.captureInteractionState({ visual: false });
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: found.x, y: found.y });
-      await new Promise(r => setTimeout(r, 20));
-      contents.sendInputEvent({ type: 'mouseDown', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 40));
-      contents.sendInputEvent({ type: 'mouseUp', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-    if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(found.x, found.y); } catch (_) {} }
-    // Tier 3: in-page DOM event sequence at the resolved point.
-    await contents.executeJavaScript(`
-      (() => {
-        const el = document.elementFromPoint(${found.x}, ${found.y});
-        if (!el) return;
-        const opts = { bubbles: true, cancelable: true, clientX: ${found.x}, clientY: ${found.y}, button: 0, buttons: 1, view: window };
-        el.dispatchEvent(new PointerEvent('pointerdown', opts));
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
-        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-      })()
-    `).catch(() => null);
-
-    let changed = !before;
-    if (before) {
-      const dl = Date.now() + 1400;
-      while (Date.now() < dl) {
-        await new Promise(r => setTimeout(r, 120));
-        const now = await this.captureInteractionState({ visual: false });
-        if (now && this.interactionStateChanged(before, now)) { changed = true; break; }
-      }
-    }
-    console.log(`[AgentRuntime CoordFallback] Clicked "${found.label}" at (${found.x},${found.y}) score=${found.score?.toFixed?.(2)} changed=${changed}`);
-    return { success: changed, x: found.x, y: found.y, label: found.label, verified: changed };
+    return this.dispatchGroundedClick(tab, found.x, found.y, { ...options, query: targetQuery });
   }
 
   /**
@@ -4514,19 +4323,10 @@ class AgentRuntime extends EventEmitter {
     const own = String(
       intent.raw || intent.rawPrompt || intent.prompt || intent.originalPrompt || ''
     );
-    // Goal-loop continuations ("go", "next", "yes") re-plan sub-actions whose
-    // authorization lives in the ORIGINAL request ("reply to him"). Keep the
-    // last few authorizing prompts so the person's own words — not just the
-    // latest filler utterance — decide whether a send/buy/delete class was asked.
-    this.recentAuthPrompts = this.recentAuthPrompts || [];
-    if (own && !this.recentAuthPrompts.includes(own)) {
-      this.recentAuthPrompts.push(own);
-      if (this.recentAuthPrompts.length > 4) this.recentAuthPrompts.shift();
-    }
-    const prompt = this.recentAuthPrompts.length
-      ? this.recentAuthPrompts.join(' ')
-      : String(this.lastAuthorizingPrompt || '');
-    if (prompt) this.lastAuthorizingPrompt = prompt;
+    // Permission is tied to this request, never accumulated across unrelated
+    // turns. A bare "yes" or "go" must use an explicit checkpoint approval,
+    // not reuse a past request's permission to send, delete, or buy.
+    const prompt = own;
     const verdict = evaluateAction(spec, prompt, intent);
     if (!verdict.allowed) {
       console.warn(`[AgentRuntime Consent] Refused ${spec.kind || 'action'}: ${verdict.reason}`);
@@ -4578,11 +4378,8 @@ class AgentRuntime extends EventEmitter {
       try { await this.cdp.attach(contents); } catch (_) {}
     }
 
-    // Capture pre-click state for effect verification.
-    const before = await this.captureInteractionState({ visual: false }).catch(() => null);
-
     // Step 1: In-page Live DOM Inspection & Coordinate Discovery via Universal Grounder
-    const groundingScript = buildDOMGroundingScript(query, options);
+    const groundingScript = buildDOMGroundingScript(query, options.grounding || {});
     const maxAttempts = options.attempts || 5;
     let inspectResult = null;
 
@@ -4632,345 +4429,12 @@ class AgentRuntime extends EventEmitter {
       action: 'CLICK'
     });
 
-    // Step 2: Dispatch Native Chromium OS-Level Hardware Mouse Events
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x, y });
-      await new Promise(r => setTimeout(r, 25));
-      contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 50));
-      contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-
-    // Step 3: Dispatch CDP Mouse Events (if attached)
-    if (this.cdp && this.cdp.isAttached) {
-      try {
-        await this.cdp.dispatchClick(x, y);
-      } catch (_) {}
-    }
-
-    // Step 4: Verify the click actually changed the page before claiming success.
-    // A dispatched click is not proof of effect — React handlers may ignore it.
-    const changed = before ? await this.waitForPageChange(before, { timeoutMs: 1200, giveUpMs: 500 }) : true;
-    if (before && !changed) {
-      return {
-        success: false,
-        reason: 'CLICK_NO_EFFECT',
-        x, y, width, height, tag, label
-      };
-    }
-
-    const successMsg = `Inspected & Clicked <${tag.toLowerCase()}> "${label}" at (${x}, ${y})`;
-    console.log(`[AgentRuntime InspectClick] 🎯 ${successMsg}`);
-    this.emit('feedback', { message: successMsg, level: 'success' });
-
-    return {
-      success: true,
-      x,
-      y,
-      width,
-      height,
-      tag,
-      label
-    };
+    return this.dispatchGroundedClick(tab, x, y, { ...options, query });
   }
 
-  /**
-   * Autonomous observer for WhatsApp & web messaging workflows.
-   * Automatically bypasses intermediate landing gateways (e.g. "Continue to chat", "use WhatsApp Web"),
-   * detects authentication states (QR code vs ready chat), and auto-dispatches the Send button
-   * so the entire task completes end-to-end before concluding the plan.
-   */
-  async observeAndDispatchWhatsApp(tab, phone = '', message = '') {
-    if (!tab || !tab.view) return { success: false, reason: 'No active tab view' };
-    const contents = tab.view.webContents;
-    if (!contents) return { success: false, reason: 'No webContents' };
-
-    this.emit('feedback', { message: `Autonomous Workflow: Connecting to WhatsApp Web for +${phone || 'recipient'}...`, level: 'info' });
-
-    let handledContinuation = false;
-    let qrPromptEmitted = false;
-    let messageSent = false;
-    const startTime = Date.now();
-    const timeoutMs = 35000; // 35-second budget for network, hydration & sending
-
-    while (!messageSent && (Date.now() - startTime < timeoutMs)) {
-      try {
-        const currentUrl = typeof contents.getURL === 'function' ? contents.getURL() : '';
-
-        // 1. Gateway Screen (api.whatsapp.com or wa.me)
-        if (currentUrl.includes('api.whatsapp.com') || currentUrl.includes('wa.me')) {
-          const res = await contents.executeJavaScript(`
-            (() => {
-              const webLink = Array.from(document.querySelectorAll('a, button')).find(el => 
-                /use WhatsApp Web/i.test(el.textContent) || (el.href && el.href.includes('web.whatsapp.com'))
-              );
-              if (webLink) { webLink.click(); return 'webLink'; }
-              const actionBtn = document.getElementById('action-button') || Array.from(document.querySelectorAll('a, button')).find(el => /continue to chat/i.test(el.textContent));
-              if (actionBtn) { actionBtn.click(); return 'actionBtn'; }
-              return null;
-            })()
-          `).catch(() => null);
-
-          if (res && !handledContinuation) {
-            handledContinuation = true;
-            this.emit('feedback', { message: 'Gateway detected: automatically tapped "use WhatsApp Web"', level: 'info' });
-          }
-        }
-
-        // 2. Web Client (web.whatsapp.com)
-        if (currentUrl.includes('web.whatsapp.com')) {
-          const pageStatus = await contents.executeJavaScript(`
-            (() => {
-              // Check for QR code screen
-              const hasQr = Boolean(
-                document.querySelector('canvas[aria-label*="Scan"], div[data-ref], [data-testid="qrcode"]') ||
-                /scan this qr code|link with phone number/i.test(document.body.innerText)
-              );
-              if (hasQr) {
-                return { status: 'qr_code_required' };
-              }
-
-              // Robust Universal Composer Resolver
-              const mainPane = document.getElementById('main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"]');
-              const findComposer = () => {
-                if (mainPane) {
-                  const comp = mainPane.querySelector(
-                    'div[contenteditable="true"], div[role="textbox"][contenteditable="true"], [data-lexical-editor="true"], p.selectable-text'
-                  );
-                  if (comp) return comp.closest('div[contenteditable="true"]') || comp;
-                }
-                const byAttr = document.querySelector(
-                  '#main div[contenteditable="true"], ' +
-                  'div[contenteditable="true"][title*="message" i], ' +
-                  'div[contenteditable="true"][aria-label*="message" i], ' +
-                  'div[contenteditable="true"][data-tab="10"], ' +
-                  'footer div[contenteditable="true"], ' +
-                  '[data-testid="conversation-compose-box-input"]'
-                );
-                if (byAttr) return byAttr;
-                const allEditables = Array.from(document.querySelectorAll('div[contenteditable="true"], [role="textbox"]'));
-                return allEditables.find(el => !el.closest('#side') && !el.closest('#pane-side') && !el.closest('header')) || null;
-              };
-
-              // Check for Send Button
-              const sendBtn = (document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"], [data-testid="compose-btn-send"], [data-testid="send"]'))?.closest('button');
-              if (sendBtn && !sendBtn.disabled) {
-                sendBtn.click();
-                return { status: 'sent_clicked' };
-              }
-
-              // Check for input composer box
-              const composer = findComposer();
-              if (composer) {
-                const currentText = (composer.innerText || composer.textContent || '').trim();
-                const targetMsg = ${JSON.stringify(message || '')};
-                if (currentText.length === 0 && targetMsg) {
-                  composer.focus();
-                  composer.click();
-                  document.execCommand('selectAll', false, null);
-                  document.execCommand('insertText', false, targetMsg);
-                  composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: targetMsg }));
-                  composer.dispatchEvent(new Event('input', { bubbles: true }));
-                  composer.dispatchEvent(new Event('change', { bubbles: true }));
-                }
-                return { status: 'sent_entered' };
-              }
-
-              // Check for loading progress
-              const isLoading = Boolean(document.querySelector('progress, [role="progressbar"]') || /connecting|loading/i.test(document.body.innerText));
-              if (isLoading) {
-                return { status: 'loading' };
-              }
-
-              return { status: 'initializing' };
-            })()
-          `).catch(() => ({ status: 'error' }));
-
-          if (pageStatus && (pageStatus.status === 'sent_clicked' || pageStatus.status === 'sent_entered')) {
-            // Dispatch hardware enter keystroke & send button click for absolute delivery
-            try {
-              contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-              contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-              contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-              await contents.executeJavaScript(`
-                (() => {
-                  const btn = (document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"]'))?.closest('button');
-                  if (btn && !btn.disabled) btn.click();
-                })()
-              `).catch(() => null);
-            } catch (_) {}
-
-            messageSent = true;
-            const successMsg = `Message "${message}" successfully sent to +${phone || 'recipient'} on WhatsApp!`;
-            this.emit('feedback', { message: successMsg, level: 'success' });
-            this.emit('adion-notification', { type: 'success', message: successMsg });
-            console.log(`[AgentRuntime] ✅ ${successMsg}`);
-            return { success: true, message: successMsg };
-          }
-
-          if (pageStatus && pageStatus.status === 'qr_code_required' && !qrPromptEmitted) {
-            qrPromptEmitted = true;
-            const qrNotice = `WhatsApp Web requires authentication. Please scan the QR code on screen; I will send "${message}" as soon as connected.`;
-            this.emit('feedback', { message: qrNotice, level: 'warning' });
-            this.emit('adion-notification', { type: 'info', message: qrNotice });
-          }
-        }
-      } catch (_) {}
-
-      // Wait 1 second before next inspection cycle
-      await new Promise(r => setTimeout(r, 1000));
-    }
-
-    if (!messageSent) {
-      const failureNotice = qrPromptEmitted
-        ? `WhatsApp Web requires QR scan. Please link phone to complete delivery.`
-        : `Could not verify message delivery to +${phone || 'recipient'}. Action timed out.`;
-      console.warn(`[AgentRuntime WhatsApp Handled]: ${failureNotice}`);
-      this.emit('feedback', { message: failureNotice, level: 'warning' });
-      this.emit('adion-notification', { type: 'alert', message: failureNotice });
-      return { success: false, reason: failureNotice };
-    }
-  }
-
-  /**
-   * Generalized Autonomous Secret Code / Passcode Unlocker.
-   * Unlocks protected, hidden, or locked sections across web applications (such as WhatsApp Web locked chats).
-   * 1. Detects any active passcode/PIN/password input fields or unlock modals on the page and submits secretCode.
-   * 2. For WhatsApp Web (and search-based unlock systems):
-   *    Types the secret code into the search box to reveal the "Locked chats" entry, then clicks it using autonomousInspectAndClick.
-   * 3. Handles unlock prompts and transitions into the unlocked view.
-   */
-  async autonomousUnlockWithSecret(tab, secretCode) {
-    if (!tab || !tab.view) tab = this.tabManager ? this.tabManager.getActiveTab() : null;
-    if (!tab || !tab.view) return { success: false, reason: 'No active tab view' };
-    const contents = tab.view.webContents;
-    if (!contents) return { success: false, reason: 'No webContents' };
-    const code = (secretCode || '').trim();
-    if (!code) return { success: false, reason: 'No secret code provided' };
-
-    console.log(`[AgentRuntime Unlock] 🔐 Initiating autonomous unlock sequence with code "${code}"...`);
-    this.emit('feedback', { message: `Step 1/4: Unlocking protected chats with secret code...`, level: 'info' });
-
-    // Step 1: Check if an unlock prompt, PIN modal, or password field is already visible on screen
-    const modalCheck = await contents.executeJavaScript(`
-      (() => {
-        const input = document.querySelector(
-          'input[type="password"], input[type="number"][placeholder*="code" i], input[placeholder*="code" i], input[placeholder*="pin" i], input[aria-label*="code" i], input[aria-label*="secret" i], [data-testid*="secret-code"], [data-testid*="lock-code"]'
-        );
-        if (input && input.offsetParent !== null) {
-          input.focus();
-          return { foundInput: true };
-        }
-        return { foundInput: false };
-      })()
-    `).catch(() => ({ foundInput: false }));
-
-    if (modalCheck && modalCheck.foundInput) {
-      console.log(`[AgentRuntime Unlock] Found visible passcode input modal. Typing secret code...`);
-      await this.autonomousTypeIntoElement(tab, 'input[type="password"], input[placeholder*="code" i], input[placeholder*="pin" i]', code, { submit: true });
-      await new Promise(r => setTimeout(r, 600));
-      return { success: true, method: 'modal_input' };
-    }
-
-    // Step 2: Search-based unlock (WhatsApp Web Chat Lock pattern)
-    // Typing the secret code into the main search box reveals the "Locked chats" entry
-    console.log(`[AgentRuntime Unlock] Typing secret code into search bar to reveal locked chats...`);
-    const searchResult = await contents.executeJavaScript(`
-      (() => {
-        const searchBox = document.querySelector(
-          '#side input[type="text"], #side input[role="textbox"], #side input, #side div[contenteditable="true"], [data-testid="chat-list-search"], div[title="Search or start new chat"], div[role="textbox"][data-tab="3"], #side [role="textbox"], input[type="search"]'
-        ) || Array.from(document.querySelectorAll('#side input, #side [role="textbox"], #side div[contenteditable="true"]')).find(el => {
-          const t = ((el.getAttribute('placeholder') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
-          return t.includes('search') || t.includes('start');
-        });
-        if (!searchBox) return { searchFound: false };
-        searchBox.focus();
-        if (searchBox.tagName === 'INPUT' || searchBox.tagName === 'TEXTAREA') {
-          const proto = searchBox instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-          const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-          if (setter) {
-            setter.call(searchBox, ${JSON.stringify(code)});
-          } else {
-            searchBox.value = ${JSON.stringify(code)};
-          }
-        } else {
-          document.execCommand('selectAll', false, null);
-          document.execCommand('insertText', false, ${JSON.stringify(code)});
-        }
-        searchBox.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: ${JSON.stringify(code)} }));
-        searchBox.dispatchEvent(new Event('input', { bubbles: true }));
-        searchBox.dispatchEvent(new Event('change', { bubbles: true }));
-        return { searchFound: true };
-      })()
-    `).catch(() => ({ searchFound: false }));
-
-    if (searchResult && searchResult.searchFound) {
-      await new Promise(r => setTimeout(r, 600));
-
-      // Click "Locked chats" entry that appears in the search results
-      const clickLocked = await this.autonomousInspectAndClick(tab, 'Locked chats');
-      if (clickLocked && clickLocked.success) {
-        console.log(`[AgentRuntime Unlock] 🔓 Clicked "Locked chats" item (${clickLocked.x}, ${clickLocked.y}).`);
-        await new Promise(r => setTimeout(r, 600));
-
-        // Check if an unlock PIN dialog popped up after clicking "Locked chats"
-        const postModalCheck = await contents.executeJavaScript(`
-          (() => {
-            const pinInput = document.querySelector('input[type="password"], input[placeholder*="code" i], input[placeholder*="pin" i], div[contenteditable="true"][aria-label*="code" i]');
-            return Boolean(pinInput && pinInput.offsetParent !== null);
-          })()
-        `).catch(() => false);
-
-        if (postModalCheck) {
-          console.log(`[AgentRuntime Unlock] Unlock PIN dialog appeared. Entering secret code...`);
-          await this.autonomousTypeIntoElement(tab, 'input[type="password"], input[placeholder*="code" i], input[placeholder*="pin" i]', code, { submit: true });
-          await new Promise(r => setTimeout(r, 600));
-        }
-
-        return { success: true, method: 'search_reveal_clicked' };
-      }
-
-      // Also try clicking "Locked"
-      const clickLockedShort = await this.autonomousInspectAndClick(tab, 'Locked');
-      if (clickLockedShort && clickLockedShort.success) {
-        console.log(`[AgentRuntime Unlock] 🔓 Clicked "Locked" item (${clickLockedShort.x}, ${clickLockedShort.y}).`);
-        await new Promise(r => setTimeout(r, 600));
-        return { success: true, method: 'search_reveal_clicked' };
-      }
-
-      // If "Locked chats" was not a separate folder, clear the search box cleanly so direct contact search can proceed
-      await contents.executeJavaScript(`
-        (() => {
-          const cancelBtn = document.querySelector(
-            '#side button[aria-label*="cancel" i], #side button[aria-label*="clear" i], #side button[aria-label*="end icon" i], #side span[data-icon="x-alt"], #side button[data-testid="search-cancel"]'
-          )?.closest('button');
-          if (cancelBtn) { cancelBtn.click(); return; }
-          const s = document.querySelector('#side input, #side [role="textbox"]');
-          if (s) {
-            if (s.tagName === 'INPUT' || s.tagName === 'TEXTAREA') {
-              const proto = s instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              if (setter) setter.call(s, '');
-              else s.value = '';
-            } else {
-              document.execCommand('selectAll', false, null);
-              document.execCommand('delete', false, null);
-            }
-            s.dispatchEvent(new Event('input', { bubbles: true }));
-            s.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-        })()
-      `).catch(() => null);
-    }
-
-    // Step 3: Check if "Locked chats" is already visible in the chat list without search
-    const clickDirect = await this.autonomousInspectAndClick(tab, 'Locked chats');
-    if (clickDirect && clickDirect.success) {
-      await new Promise(r => setTimeout(r, 600));
-      return { success: true, method: 'direct_locked_clicked' };
-    }
-
-    return { success: false, reason: 'Could not unlock hidden chats with secret code' };
+  /** Private chat unlocks must be completed by the user. */
+  async autonomousUnlockWithSecret() {
+    return { success: false, verified: false, refused: true, reason: 'Please unlock private chats manually; do not provide secret codes to Adion.' };
   }
 
   /**
@@ -5025,572 +4489,97 @@ class AgentRuntime extends EventEmitter {
   }
 
   /**
-   * Autonomous in-page WhatsApp contact search, chat activation, and message dispatch.
-   * Handles user intentions like "say thankyou to safal in whatsapp" directly
-   * inside the authenticated WhatsApp Web interface (including locked/hidden chats).
+   * Dispatch at most once to the conversation the user already has open.
+   * The header and composer are checked in the same page execution as the
+   * click. An attempted click is never represented as delivery confirmation.
    */
   async sendWhatsAppChat(tab, contact = '', message = '', phone = null, secretCode = null, options = {}) {
-    if (!tab || !tab.view) {
-      console.warn('[AgentRuntime WhatsApp] ⚠️ No active tab view available to dispatch WhatsApp message');
-      return { success: false, reason: 'No active tab view' };
-    }
-    const contents = tab.view.webContents;
-    if (!contents) {
-      console.warn('[AgentRuntime WhatsApp] ⚠️ No webContents found on target tab');
-      return { success: false, reason: 'No webContents' };
-    }
-
-    const docFile = (options && options.file) || (/\.(?:js|json|pdf|docx?|xlsx?|txt|png|jpe?g|webp|zip|tar|gz|py|java|c|cpp|cs|ts|html|css|md|csv)\b/i.test(message) ? message.replace(/^(?:the\s+)?(?:doc(?:ument)?|file|attachment)\s+/i, '').trim() : null);
-    const resolvedFilePath = docFile ? this.findFileOnDisk(docFile) : null;
-    const isDocMode = Boolean(resolvedFilePath && fs.existsSync(resolvedFilePath));
-
-    const stepTotal = secretCode ? '4' : '3';
-    console.log(`[AgentRuntime WhatsApp] 🚀 Initiating autonomous workflow: Send "${message}" to "${contact}"${isDocMode ? ` [DOCUMENT ATTACHMENT: ${resolvedFilePath}]` : ''}${secretCode ? ` (secretCode: ${secretCode})` : ''}`);
-    this.emit('feedback', { message: `📋 Step 1/${stepTotal} [SCAN & LOCATE]: Locating contact "${contact}" in WhatsApp...`, level: 'info' });
-    this.emit('adion-notification', { type: 'info', message: `Searching for contact "${contact}" in WhatsApp...` });
-
-    let unlocked = false;
-    let searchTyped = false;
-    let chatSelected = false;
-    let messageSent = false;
-    let qrPromptEmitted = false;
-    let attempts = 0;
-    const startTime = Date.now();
-    let lastProgressTime = Date.now();
-    const idleTimeoutMs = 35000;
-    const maxTotalTimeoutMs = 120000;
-
-    while (!messageSent && (Date.now() - lastProgressTime < idleTimeoutMs) && (Date.now() - startTime < maxTotalTimeoutMs)) {
-      attempts++;
-      try {
-        const currentUrl = typeof contents.getURL === 'function' ? contents.getURL() : '';
-
-        // If at gateway screen (api.whatsapp.com or wa.me), click "use WhatsApp Web"
-        if (currentUrl.includes('api.whatsapp.com') || currentUrl.includes('wa.me')) {
-          console.log('[AgentRuntime WhatsApp] Gateway detected, clicking through to web.whatsapp.com...');
-          await contents.executeJavaScript(`
-            (() => {
-              const webLink = Array.from(document.querySelectorAll('a, button')).find(el => 
-                /use WhatsApp Web/i.test(el.textContent) || (el.href && el.href.includes('web.whatsapp.com'))
-              );
-              if (webLink) { webLink.click(); return 'webLink'; }
-              const actionBtn = document.getElementById('action-button') || Array.from(document.querySelectorAll('a, button')).find(el => /continue to chat/i.test(el.textContent));
-              if (actionBtn) { actionBtn.click(); return 'actionBtn'; }
-              return null;
-            })()
-          `).catch(() => null);
-        }
-
-        // Check DOM state in WhatsApp Web
-        const result = await contents.executeJavaScript(`
-          (() => {
-            // Check for Secret Code / PIN / Password Modal Dialog (e.g. Chat Lock unlock dialog)
-            const dialog = document.querySelector('[role="dialog"], [aria-modal="true"], div.modal');
-            const codeInput = (dialog || document).querySelector(
-              'input[type="password"], input[placeholder*="secret" i], input[placeholder*="code" i], input[placeholder*="pin" i], input[aria-label*="code" i], input[aria-label*="secret" i]'
-            );
-            if (codeInput && ${JSON.stringify(secretCode || '')}) {
-              codeInput.focus();
-              const proto = window.HTMLInputElement.prototype;
-              const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-              if (setter) setter.call(codeInput, ${JSON.stringify(secretCode || '')});
-              else codeInput.value = ${JSON.stringify(secretCode || '')};
-              codeInput.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: ${JSON.stringify(secretCode || '')} }));
-              codeInput.dispatchEvent(new Event('input', { bubbles: true }));
-              codeInput.dispatchEvent(new Event('change', { bubbles: true }));
-
-              // Click Continue / Submit / OK
-              const continueBtn = Array.from((dialog || document).querySelectorAll('button, [role="button"]'))
-                .find(b => /continue|ok|submit|unlock/i.test(b.innerText || b.getAttribute('aria-label') || ''));
-              if (continueBtn && !continueBtn.disabled) {
-                continueBtn.click();
-              }
-              return { action: 'secret_code_submitted' };
-            }
-
-            // A. Check for QR Code
-            const hasQr = Boolean(
-              document.querySelector('canvas[aria-label*="Scan"], div[data-ref], [data-testid="qrcode"]') ||
-              /scan this qr code|link with phone number/i.test(document.body.innerText)
-            );
-            if (hasQr) return { action: 'qr_required' };
-
-            const target = ${JSON.stringify(contact)}.trim().toLowerCase();
-            const msg = ${JSON.stringify(message)};
-
-            // B. Main conversation pane detection & Composer Finder
-            const mainPane = document.getElementById('main') || document.querySelector('[data-testid="conversation-panel-wrapper"]') || document.querySelector('div[role="region"]');
-            const isMainOpen = Boolean(mainPane);
-
-            const findComposer = () => {
-              if (mainPane) {
-                const comp = mainPane.querySelector(
-                  'div[contenteditable="true"], div[role="textbox"][contenteditable="true"], [data-lexical-editor="true"], p.selectable-text'
-                );
-                if (comp) return comp.closest('div[contenteditable="true"]') || comp;
-              }
-              const byAttr = document.querySelector(
-                '#main div[contenteditable="true"], ' +
-                'div[contenteditable="true"][title*="message" i], ' +
-                'div[contenteditable="true"][aria-label*="message" i], ' +
-                'div[contenteditable="true"][data-tab="10"], ' +
-                'footer div[contenteditable="true"], ' +
-                '[data-testid="conversation-compose-box-input"]'
-              );
-              if (byAttr) return byAttr;
-              const allEditables = Array.from(document.querySelectorAll('div[contenteditable="true"], [role="textbox"]'));
-              return allEditables.find(el => !el.closest('#side') && !el.closest('#pane-side') && !el.closest('header')) || null;
-            };
-
-            const findSendBtn = () => {
-              return (
-                document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"], [data-testid="compose-btn-send"], [data-testid="send"]')
-              )?.closest('button') || null;
-            };
-
-            // Helper: Clean emojis and symbols for rigorous recipient matching
-            const cleanStr = s => (s || '')
-              .toLowerCase()
-              .replace(/[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F1E0}-\u{1F1FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{FE00}-\u{FE0F}]/gu, '')
-              .replace(/[^\p{L}\p{N}\s]/gu, ' ')
-              .replace(/\s+/g, ' ')
-              .trim();
-
-            const cleanTarget = cleanStr(target);
-
-            // Check if active open chat header strictly matches target contact
-            const headerTitleEl = (mainPane ? mainPane.querySelector('header') : document.querySelector('header'))
-              ?.querySelector('span[title], div[title], span[dir="auto"], span.x1rg5ohu, h2, [data-testid="conversation-info-header-chat-title"]');
-            const rawHeader = headerTitleEl ? (headerTitleEl.getAttribute('title') || headerTitleEl.innerText || '') : '';
-            const cleanHeader = cleanStr(rawHeader);
-
-            // Strict Recipient Verification: Header MUST match target contact
-            const isOpenChat = isMainOpen && Boolean(cleanTarget && cleanHeader && (cleanHeader.includes(cleanTarget) || cleanTarget.includes(cleanHeader)));
-
-            // C. STRICT SAFETY: Only interact with composer IF the open chat is confirmed to match target contact!
-            if (isOpenChat && ${JSON.stringify(isDocMode)}) {
-              return { action: 'doc_send_ready' };
-            }
-
-            const composer = findComposer();
-            if (composer && isOpenChat) {
-              const currentText = (composer.innerText || composer.textContent || '').trim();
-              if (!currentText.toLowerCase().includes(msg.toLowerCase())) {
-                composer.focus();
-                composer.click();
-
-                // 1. Dispatch standard beforeinput for Lexical, Draft.js, and modern React 18 editors
-                const beforeInputEv = new InputEvent('beforeinput', {
-                  bubbles: true,
-                  cancelable: true,
-                  inputType: 'insertText',
-                  data: msg
-                });
-                composer.dispatchEvent(beforeInputEv);
-
-                // 2. Fallback to DOM Selection range + execCommand ONLY if beforeinput did not insert text
-                const afterText = (composer.innerText || composer.textContent || '').trim();
-                if (!afterText.toLowerCase().includes(msg.toLowerCase())) {
-                  const p = composer.querySelector('p') || composer;
-                  const range = document.createRange();
-                  range.selectNodeContents(p);
-                  range.collapse(false);
-                  const sel = window.getSelection();
-                  sel.removeAllRanges();
-                  sel.addRange(range);
-                  document.execCommand('insertText', false, msg);
-                }
-
-                composer.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: msg }));
-                composer.dispatchEvent(new Event('input', { bubbles: true }));
-                composer.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-
-              // Click send button if ready
-              const sendBtn = findSendBtn();
-              if (sendBtn && !sendBtn.disabled) {
-                sendBtn.click();
-              }
-
-              return { action: 'composer_typed' };
-            }
-
-            // D. Guard: If target conversation pane is ALREADY open and verified, wait for composer
-            if (isOpenChat) {
-              return { action: 'waiting_for_composer' };
-            }
-
-            // If another person's chat is open (e.g. Mummy is open, but target is pidduk):
-            // We MUST NOT touch composer! We must find and switch to target contact!
-            const isUnmatchedChat = isMainOpen && !isOpenChat;
-
-            const sidePane = document.getElementById('pane-side') || document.querySelector('#side');
-            if (sidePane) {
-              const allChatItems = Array.from(sidePane.querySelectorAll('div[role="listitem"], div[role="row"], div[data-testid^="list-item"]'));
-              for (const item of allChatItems) {
-                const text = cleanStr(item.innerText || item.textContent || '');
-                if (text.includes(cleanTarget)) {
-                  item.click();
-                  return { action: 'chat_clicked', contactMatch: text.split('\n')[0] };
-                }
-              }
-
-              const spans = Array.from(sidePane.querySelectorAll('span[title], div[title], span[dir="auto"]'));
-              const matchSpan = spans.find(s => {
-                const t = cleanStr(s.getAttribute('title') || s.innerText || '');
-                return t.includes(cleanTarget);
-              });
-              if (matchSpan) {
-                const clickTarget = matchSpan.closest('div[role="listitem"], div[role="row"], div[data-testid^="list-item"]') || matchSpan;
-                clickTarget.click();
-                return { action: 'chat_clicked', contactMatch: matchSpan.getAttribute('title') || matchSpan.innerText };
-              }
-            }
-
-            // E. Search Bar: If not found in immediate list, focus and search
-            const searchBox = document.querySelector(
-              '#side input[type="text"], #side input[role="textbox"], #side input, #side div[contenteditable="true"], [data-testid="chat-list-search"], div[title="Search or start new chat"], div[role="textbox"][data-tab="3"], #side [role="textbox"], input[type="search"]'
-            ) || Array.from(document.querySelectorAll('#side input, #side [role="textbox"], #side div[contenteditable="true"]')).find(el => {
-              const t = cleanStr((el.getAttribute('title') || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('placeholder') || '') + ' ' + (el.innerText || ''));
-              return t.includes('search') || t.includes('start');
-            });
-
-            if (searchBox) {
-              if (!${JSON.stringify(searchTyped)}) {
-                searchBox.focus();
-                if (searchBox.tagName === 'INPUT' || searchBox.tagName === 'TEXTAREA') {
-                  const proto = searchBox instanceof HTMLTextAreaElement ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
-                  const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                  if (setter) {
-                    setter.call(searchBox, ${JSON.stringify(contact)});
-                  } else {
-                    searchBox.value = ${JSON.stringify(contact)};
-                  }
-                } else {
-                  document.execCommand('selectAll', false, null);
-                  document.execCommand('insertText', false, ${JSON.stringify(contact)});
-                }
-                searchBox.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: ${JSON.stringify(contact)} }));
-                searchBox.dispatchEvent(new Event('input', { bubbles: true }));
-                searchBox.dispatchEvent(new Event('change', { bubbles: true }));
-                return { action: 'search_typed', currentHeader: rawHeader };
-              }
-            }
-
-            return { action: isUnmatchedChat ? 'unmatched_chat_open' : 'waiting_for_ui', currentHeader: rawHeader };
-          })()
-        `).catch(err => ({ action: 'eval_error', error: err.message }));
-
-        if (result && result.action === 'secret_code_submitted') {
-          lastProgressTime = Date.now();
-          console.log(`[AgentRuntime WhatsApp] 🔐 Secret code dialog detected and submitted. Awaiting chat unlock...`);
-          await this.renderChromeInspectOverlay(tab, 'input[type="password"], [role="dialog"]', 'UNLOCK', 2000, { name: 'Chat Lock' });
-          this.emit('feedback', { message: `📋 Step 2/${stepTotal} [AUTH & UNLOCK]: Submitted secret code "${secretCode}". Awaiting chat unlock...`, level: 'info' });
-          contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-          contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-          contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-          await new Promise(r => setTimeout(r, 800));
-          continue;
-        }
-
-        if (result && result.action === 'qr_required' && !qrPromptEmitted) {
-          qrPromptEmitted = true;
-          const qrMsg = `WhatsApp Web requires QR scan. Please link phone; will send "${message}" to "${contact}" automatically once linked.`;
-          console.log(`[AgentRuntime WhatsApp] ⚠️ ${qrMsg}`);
-          this.emit('feedback', { message: qrMsg, level: 'warning' });
-          this.emit('adion-notification', { type: 'info', message: qrMsg });
-        }
-
-        if (result && result.action === 'unmatched_chat_open') {
-          const current = result.currentHeader ? `"${result.currentHeader}"` : 'another chat';
-          console.log(`[AgentRuntime WhatsApp] ⚠️ Active conversation is ${current}, but requested target is "${contact}". Switching to "${contact}"...`);
-          this.emit('feedback', { message: `Active conversation is ${current}. Switching to "${contact}"...`, level: 'info' });
-        }
-
-        if (result && result.action === 'search_typed' && !searchTyped) {
-          searchTyped = true;
-          lastProgressTime = Date.now();
-          console.log(`[AgentRuntime WhatsApp] 🔍 Typed "${contact}" into WhatsApp search bar...`);
-          await this.renderChromeInspectOverlay(tab, '#side input, #side [role="textbox"], [data-testid="chat-list-search"]', 'SEARCH', 1500, { name: contact });
-          this.emit('feedback', { message: `📋 Step 1/${stepTotal} [SCAN & LOCATE]: Searching for "${contact}"...`, level: 'info' });
-          await new Promise(r => setTimeout(r, 450));
-        }
-
-        // Autonomous Secret Code Unlock for Hidden / Locked Chats (e.g. WhatsApp Chat Lock with PIN/secret code)
-        if (secretCode && !unlocked && !chatSelected) {
-          unlocked = true;
-          lastProgressTime = Date.now();
-          console.log(`[AgentRuntime WhatsApp] 🔐 Unlocking hidden/locked chats with secret code "${secretCode}"...`);
-          this.emit('feedback', { message: `📋 Step 2/${stepTotal} [AUTH & UNLOCK]: Unlocking hidden chats with secret code...`, level: 'info' });
-          const unlockRes = await this.autonomousUnlockWithSecret(tab, secretCode);
-          if (unlockRes && unlockRes.success) {
-            console.log(`[AgentRuntime WhatsApp] 🔓 Hidden chats unlocked successfully.`);
-            this.emit('feedback', { message: `Locked chats unlocked. Selecting "${contact}"...`, level: 'info' });
-            await new Promise(r => setTimeout(r, 600));
-          }
-        }
-
-        // If target chat is not selected yet, type contact into search box to filter results
-        if (!chatSelected && !searchTyped) {
-          const typeSearchRes = await contents.executeJavaScript(`
-            (() => {
-              const s = document.querySelector('#side input[type="text"], #side input[role="textbox"], #side input, #side [contenteditable="true"]');
-              if (!s) return false;
-              s.focus();
-              if (s.tagName === 'INPUT' || s.tagName === 'TEXTAREA') {
-                const proto = window.HTMLInputElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(s, ${JSON.stringify(contact)});
-                else s.value = ${JSON.stringify(contact)};
-              } else {
-                document.execCommand('selectAll', false, null);
-                document.execCommand('insertText', false, ${JSON.stringify(contact)});
-              }
-              s.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ${JSON.stringify(contact)} }));
-              s.dispatchEvent(new Event('input', { bubbles: true }));
-              s.dispatchEvent(new Event('change', { bubbles: true }));
-              return true;
-            })()
-          `).catch(() => false);
-
-          if (typeSearchRes) {
-            searchTyped = true;
-            lastProgressTime = Date.now();
-            console.log(`[AgentRuntime WhatsApp] 🔍 Typed "${contact}" into WhatsApp search bar...`);
-            await this.renderChromeInspectOverlay(tab, '#side input, #side [role="textbox"], [data-testid="chat-list-search"]', 'SEARCH', 1500, { name: contact });
-            this.emit('feedback', { message: `📋 Step 1/${stepTotal} [SCAN & LOCATE]: Searching for "${contact}"...`, level: 'info' });
-            await new Promise(r => setTimeout(r, 650));
-          }
-        }
-
-        // Live Inspect & Click: Select contact from live search results or chat list using real hardware mouse dispatch
-        if (!chatSelected && (searchTyped || attempts >= 2)) {
-          const inspectClick = await this.autonomousInspectAndClick(tab, contact);
-          if (inspectClick && inspectClick.success) {
-            chatSelected = true;
-            lastProgressTime = Date.now();
-            const matchLabel = `"${inspectClick.label || contact}"`;
-            console.log(`[AgentRuntime WhatsApp] 💬 Selected chat with ${matchLabel}, opening conversation...`);
-            this.emit('feedback', { message: `📋 Step 3/${stepTotal} [COMPOSE & VERIFY]: Opened chat with ${matchLabel}. Verifying recipient...`, level: 'info' });
-            await new Promise(r => setTimeout(r, 600));
-            continue;
-          }
-        }
-
-        if (result && (result.action === 'chat_clicked' || result.action === 'search_entered')) {
-          chatSelected = true;
-          lastProgressTime = Date.now();
-          const matchLabel = result.contactMatch ? `"${result.contactMatch}"` : `"${contact}"`;
-          console.log(`[AgentRuntime WhatsApp] 💬 Selected chat with ${matchLabel}, opening conversation...`);
-          this.emit('feedback', { message: `📋 Step 3/${stepTotal} [COMPOSE & VERIFY]: Opened chat with ${matchLabel}. Typing message...`, level: 'info' });
-        }
-
-        if (result && result.action === 'doc_send_ready' && isDocMode) {
-          lastProgressTime = Date.now();
-          const fileName = path.basename(resolvedFilePath);
-          console.log(`[AgentRuntime WhatsApp] 📄 Attaching and dispatching document "${fileName}" (${resolvedFilePath}) to "${contact}"...`);
-          this.emit('feedback', { message: `📋 Step 4/${stepTotal} [ATTACH & SEND]: Attaching document "${fileName}" to chat with "${contact}"...`, level: 'info' });
-
-          try {
-            if (!fs.existsSync(resolvedFilePath)) {
-              throw new Error(`Document file does not exist on disk: "${resolvedFilePath}"`);
-            }
-
-            // Ensure CDP is attached
-            if (this.cdp && !this.cdp.isAttached) {
-              await this.cdp.attach(contents);
-            }
-
-            // Step 1: Explicitly poll for attachment button
-            console.log('[AgentRuntime WhatsApp] Polling DOM for WhatsApp attachment menu trigger...');
-            const attachBtnRes = await this.cdp.waitForElement('button[title="Attach"], button[aria-label="Attach"], span[data-icon="plus"], span[data-icon="attach-menu-plus"], span[data-icon="clip"]', {
-              timeoutMs: 4000,
-              throwOnTimeout: false
-            });
-
-            if (attachBtnRes && attachBtnRes.found) {
-              console.log(`[AgentRuntime WhatsApp] Clicking attachment button at (${attachBtnRes.x}, ${attachBtnRes.y})...`);
-              await this.cdp.dispatchClick(attachBtnRes.x, attachBtnRes.y);
-              // Wait for menu options / file input to mount
-              await this.cdp.waitForElement('ul[role="menu"], div[role="application"], input[type="file"], span[data-icon="attach-document"]', {
-                timeoutMs: 2500,
-                throwOnTimeout: false
-              });
-            }
-
-            // Step 2: Upload file via CDP primitives
-            console.log(`[AgentRuntime WhatsApp] Uploading "${fileName}" via CDP uploadFile...`);
-            await this.cdp.uploadFile('span[data-icon="attach-document"], li button', resolvedFilePath, { timeoutMs: 5000 });
-
-            // Step 3: Explicitly wait for Document / Media preview modal & Send button to render in DOM
-            console.log('[AgentRuntime WhatsApp] Waiting for document preview modal & send button to render...');
-            const sendBtnRes = await this.cdp.waitForElement('span[data-icon="send"], [data-testid="send"], button[aria-label="Send"], div[aria-label="Send"]', {
-              timeoutMs: 7000,
-              throwOnTimeout: true
-            });
-
-            console.log(`[AgentRuntime WhatsApp] Send button ready at (${sendBtnRes.x}, ${sendBtnRes.y}), clicking Send...`);
-            await this.cdp.dispatchClick(sendBtnRes.x, sendBtnRes.y);
-
-            // Send Enter key as backup
-            contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-            contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-            contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-
-            // Step 4: Frame-synchronized live DOM polling for delivery
-            console.log('[AgentRuntime WhatsApp] Polling live DOM for outgoing message bubble...');
-            const pollStart = Date.now();
-            let docVerified = false;
-
-            while (Date.now() - pollStart < 8000) {
-              docVerified = await contents.executeJavaScript(`
-                (() => {
-                  const outBubbles = Array.from(document.querySelectorAll('#main div.message-out, #main [data-testid^="msg-container"]'));
-                  return outBubbles.some(el => (el.innerText || el.textContent || '').includes(${JSON.stringify(fileName)}));
-                })()
-              `).catch(() => false);
-
-              if (docVerified) break;
-              await new Promise(r => setTimeout(r, 150));
-            }
-
-            if (docVerified) {
-              messageSent = true;
-              const successMsg = `🎯 TASK COMPLETED: Document "${fileName}" (${resolvedFilePath}) successfully delivered to "${contact}" on WhatsApp and verified in live DOM!`;
-              console.log(`[AgentRuntime WhatsApp] 🎉 ${successMsg} (verified_in_dom)`);
-              this.emit('feedback', { message: successMsg, level: 'success' });
-              this.emit('adion-notification', { type: 'success', message: successMsg });
-              return {
-                success: true,
-                task: 'WHATSAPP_DOCUMENT_DELIVERY',
-                recipient: contact,
-                document: fileName,
-                filePath: resolvedFilePath,
-                verifiedInDOM: true,
-                timestamp: new Date().toLocaleTimeString(),
-                summary: successMsg
-              };
-            } else {
-              throw new Error(`Document "${fileName}" was dispatched but could not be verified in outgoing message bubbles within 8s.`);
-            }
-          } catch (uploadError) {
-            console.error(`[AgentRuntime WhatsApp] ❌ File upload step failed:`, uploadError.message);
-            this.emit('feedback', {
-              message: `⚠️ File upload error: ${uploadError.message}. Point of failure logged.`,
-              level: 'warning'
-            });
-            return {
-              success: false,
-              task: 'WHATSAPP_DOCUMENT_DELIVERY',
-              recipient: contact,
-              document: fileName,
-              error: uploadError.message,
-              pointOfFailure: uploadError.code || 'UPLOAD_DISPATCH_FAILURE'
-            };
-          }
-        }
-
-        if (result && (result.action === 'composer_typed' || result.action === 'message_sent')) {
-          lastProgressTime = Date.now();
-          await this.renderChromeInspectOverlay(tab, '#main div[contenteditable="true"]', 'COMPOSE', 2000, { name: contact });
-          this.emit('feedback', { message: `📋 Step 4/${stepTotal} [DISPATCH & CONFIRM]: Dispatched keystrokes. Verifying DOM delivery...`, level: 'info' });
-          console.log(`[AgentRuntime WhatsApp] ⌨️ Dispatching native hardware typing and Enter to WhatsApp composer for "${contact}"...`);
-          // 1. Dispatch real hardware text insertion ONLY if composer not yet populated
-          const currentCompText = await contents.executeJavaScript(`
-            (() => {
-              const comp = document.querySelector('#main div[contenteditable="true"]');
-              return comp ? (comp.innerText || comp.textContent || '').trim().toLowerCase() : '';
-            })()
-          `).catch(() => '');
-
-          if (!currentCompText.includes(message.toLowerCase())) {
-            if (this.cdp && !this.cdp.isAttached) {
-              try { await this.cdp.attach(contents); } catch (_) {}
-            }
-            if (this.cdp && this.cdp.isAttached) {
-              try {
-                await this.cdp.dispatchInsertText(message);
-              } catch (_) {}
-            }
-          }
-
-          // 2. Dispatch hardware Enter key directly via Chromium webContents
-          contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-          contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-          contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-
-          // Also attempt clicking Send button via DOM with inspector overlay
-          await this.renderChromeInspectOverlay(tab, '#main button[aria-label="Send"], #main span[data-icon="send"], [data-testid="compose-btn-send"], [data-testid="send"]', 'SEND', 1400, { name: 'Send' });
-          await contents.executeJavaScript(`
-            (() => {
-              const btn = (document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"], [data-testid="compose-btn-send"], [data-testid="send"]'))?.closest('button');
-              if (btn && !btn.disabled) btn.click();
-            })()
-          `).catch(() => null);
-
-          // 3. Frame-synchronized live DOM polling for sent message delivery
-          const verifyStart = Date.now();
-          while (Date.now() - verifyStart < 4500) {
-            const verifySent = await contents.executeJavaScript(`
-              (() => {
-                const targetMsg = ${JSON.stringify(message.toLowerCase().trim())};
-                const recentOut = Array.from(document.querySelectorAll('#main div.message-out, #main [data-testid^="msg-container"]'));
-                const hasMatchingMsg = recentOut.some(el => (el.innerText || el.textContent || '').toLowerCase().includes(targetMsg));
-                return hasMatchingMsg;
-              })()
-            `).catch(() => false);
-
-            if (verifySent) {
-              messageSent = true;
-              await this.renderChromeInspectOverlay(tab, '#main div.message-out', 'VERIFY', 2500, { name: message });
-              const successMsg = `🎯 TASK COMPLETED: Message "${message}" successfully delivered to "${contact}" on WhatsApp and verified in live DOM!`;
-              console.log(`[AgentRuntime WhatsApp] 🎉 ${successMsg} (verified_in_dom)`);
-              this.emit('feedback', { message: successMsg, level: 'success' });
-              this.emit('adion-notification', { type: 'success', message: successMsg });
-              return {
-                success: true,
-                task: 'WHATSAPP_MESSAGE_DELIVERY',
-                recipient: contact,
-                message: message,
-                verifiedInDOM: true,
-                timestamp: new Date().toLocaleTimeString(),
-                summary: successMsg
-              };
-            }
-            await new Promise(r => setTimeout(r, 120));
-          }
-        }
-
-        if (attempts % 4 === 0) {
-          const errDetail = result && result.action === 'eval_error' ? ` err="${String(result.error || '').slice(0, 120)}"` : '';
-          console.log(`[AgentRuntime WhatsApp] Coordinating WhatsApp UI (attempt ${attempts}, status: ${result ? result.action : 'unknown'}${errDetail})...`);
-        }
-      } catch (err) {
-        console.warn(`[AgentRuntime WhatsApp Exception]:`, err.message);
+    if (secretCode) return { success: false, verified: false, reason: 'Unlock private chats manually; do not provide secret codes to Adion.' };
+    if (!options.checkpointApproved) return { success: false, verified: false, reason: 'Approval is required before sending.' };
+    const recipient = String(contact || phone || '').trim();
+    const text = String(message ?? '');
+    if (!recipient || !text.trim()) return { success: false, verified: false, reason: 'An explicit recipient and message are required.' };
+    if (options.file) return { success: false, verified: false, reason: 'Please attach and send files manually.' };
+    if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before sending.' };
+    const contents = tab?.view?.webContents;
+    if (!contents || typeof contents.getURL !== 'function') return { success: false, verified: false, reason: 'Open the intended WhatsApp Web conversation first.' };
+    try {
+      const url = new URL(contents.getURL());
+      if (url.protocol !== 'https:' || url.hostname !== 'web.whatsapp.com') {
+        return { success: false, verified: false, reason: 'Open the intended conversation on WhatsApp Web before sending.' };
       }
-
-      await new Promise(r => setTimeout(r, 900));
+    } catch (_) {
+      return { success: false, verified: false, reason: 'The WhatsApp Web page could not be verified.' };
     }
 
-    if (!messageSent) {
-      const failureNotice = qrPromptEmitted
-        ? `WhatsApp Web requires QR scan. Please link your phone to enable automatic messaging.`
-        : `Could not verify delivery of "${message}" to "${contact}". Action did not complete within timeout.`;
-      console.warn(`[AgentRuntime WhatsApp Handled]: ${failureNotice}`);
-      this.emit('feedback', { message: failureNotice, level: 'warning' });
-      this.emit('adion-notification', { type: 'alert', message: failureNotice });
-      return { success: false, reason: failureNotice };
+    let result;
+    try {
+      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before sending.' };
+      result = await contents.executeJavaScript(`
+        (() => {
+          // A dispatched click might have sent even if the page later errors.
+          let dispatchAttempted = false;
+          try {
+            if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return { status: 'WRONG_SITE' };
+            const normalize = value => String(value || '').normalize('NFKC').replace(/\\s+/g, ' ').trim().toLocaleLowerCase();
+            const expected = normalize(${JSON.stringify(recipient)});
+            const message = ${JSON.stringify(text)};
+            const main = document.querySelector('#main');
+            const header = main && main.querySelector('header');
+            if (!main || !header) return { status: 'NO_OPEN_CHAT' };
+            const titles = Array.from(header.querySelectorAll('[data-testid="conversation-info-header-chat-title"], span[title], h1, h2'))
+              .map(el => normalize(el.getAttribute('title') || el.innerText || el.textContent));
+            // Do not infer that a substring, first search hit, or a different
+            // visible chat is the intended recipient.
+            if (!expected || !titles.includes(expected)) return { status: 'RECIPIENT_MISMATCH' };
+            const boxes = Array.from(main.querySelectorAll('footer [contenteditable="true"][role="textbox"], footer [contenteditable="true"][data-lexical-editor="true"], [data-testid="conversation-compose-box-input"][contenteditable="true"]'))
+              .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+            const composers = [...new Set(boxes)];
+            if (composers.length !== 1) return { status: 'COMPOSER_UNAVAILABLE' };
+            const composer = composers[0];
+            const previous = String(composer.innerText || composer.textContent || '');
+            if (previous && previous !== message) return { status: 'OTHER_DRAFT' };
+            if (!previous) {
+              composer.focus();
+              const inserted = document.execCommand('insertText', false, message);
+              composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: message }));
+              if (!inserted || String(composer.innerText || composer.textContent || '') !== message) return { status: 'DRAFT_UNVERIFIED' };
+            }
+            const currentHeader = Array.from(header.querySelectorAll('[data-testid="conversation-info-header-chat-title"], span[title], h1, h2'))
+              .map(el => normalize(el.getAttribute('title') || el.innerText || el.textContent));
+            if (!currentHeader.includes(expected) || String(composer.innerText || composer.textContent || '') !== message) return { status: 'CHAT_CHANGED' };
+            const candidates = Array.from(main.querySelectorAll('footer button[aria-label="Send"], footer [data-testid="compose-btn-send"], footer span[data-icon="send"]'))
+              .map(el => el.closest('button') || el).filter(el => !el.disabled && el.getBoundingClientRect().width > 0);
+            const buttons = [...new Set(candidates)];
+            if (buttons.length !== 1) return { status: 'DRAFT_READY' };
+            dispatchAttempted = true;
+            buttons[0].click();
+            return { status: 'DISPATCHED' };
+          } catch (_) {
+            return { status: dispatchAttempted ? 'SEND_UNKNOWN' : 'PREPARATION_FAILED' };
+          }
+        })()
+      `);
+    } catch (_) {
+      return { success: false, verified: false, reason: 'The send result is unknown. Check WhatsApp before retrying; the message may have been sent.' };
     }
-
-    const successMsg = `✅ Sent "${message}" to "${contact}" on WhatsApp!`;
-    console.log(`[AgentRuntime WhatsApp Completed]: ${successMsg}`);
-    this.emit('feedback', { message: successMsg, level: 'success' });
-    return { success: true, message: successMsg };
+    if (result?.status === 'DISPATCHED' || result?.status === 'SEND_UNKNOWN') {
+      return { success: true, verified: false, message: 'A send was attempted, but delivery is not verified. Check the conversation before retrying; do not resend blindly.' };
+    }
+    const reasons = {
+      WRONG_SITE: 'The open page is not WhatsApp Web.',
+      NO_OPEN_CHAT: 'Open the intended WhatsApp conversation first.',
+      RECIPIENT_MISMATCH: 'The open chat does not exactly match the approved recipient. Verify the recipient yourself.',
+      COMPOSER_UNAVAILABLE: 'A unique message composer could not be found.',
+      OTHER_DRAFT: 'The open chat contains a different draft. It was left unchanged.',
+      DRAFT_UNVERIFIED: 'The message draft could not be verified. Check the composer before retrying.',
+      DRAFT_READY: 'The message was drafted but no unique Send button was found. Review and send it yourself.',
+      CHAT_CHANGED: 'The chat or draft changed; no send was attempted.',
+      PREPARATION_FAILED: 'Could not prepare the message. Check the conversation before retrying.'
+    };
+    return { success: false, verified: false, reason: reasons[result?.status] || 'The message was not confirmed. Check WhatsApp before retrying.' };
   }
 
-  /**
-   * Autonomous unread message finder & opener on WhatsApp Web
-   */
   async clickWhatsAppUnreadChat(tab) {
     if (!tab || !tab.view) return { success: false, reason: 'No active tab view' };
     const contents = tab.view.webContents;
@@ -5703,12 +4692,47 @@ class AgentRuntime extends EventEmitter {
       `).catch(() => null);
     } catch (_) {}
   }
+  /** Summarize only observed, shared pages; this is not independent research. */
+  async summarizeSharedPages(topic) {
+    const context = await this.getActivePageContext();
+    if (!context || context.isShared === false) {
+      return { success: false, verified: false, reason: 'No pages are shared. Open and share relevant pages before asking for a page-based summary.' };
+    }
+    const pages = [];
+    const addPage = (url, title, evidence) => {
+      try {
+        const parsed = new URL(url);
+        if (!['http:', 'https:'].includes(parsed.protocol) || !String(evidence || '').trim()) return;
+        if (!pages.some(page => page.url === parsed.href)) pages.push({ url: parsed.href, title: String(title || parsed.hostname).replace(/[\r\n]+/g, ' ').slice(0, 120) });
+      } catch (_) {}
+    };
+    addPage(context.url, context.title, [context.pageText, ...(context.headings || [])].filter(Boolean).join(' '));
+    for (const tab of context.backgroundTabs || []) {
+      if (!(context.openTabs || []).some(shared => shared.id === tab.id)) continue;
+      addPage(tab.url, tab.title, [tab.snippet, ...(tab.headings || [])].filter(Boolean).join(' '));
+    }
+    if (!pages.length) {
+      return { success: false, verified: false, reason: 'No readable excerpts were available from shared web pages. Open relevant pages and try again.' };
+    }
+    if (!this.model || typeof this.model.synthesizeAnswer !== 'function') {
+      return { success: false, verified: false, reason: 'The configured model cannot summarize the shared pages.' };
+    }
+    const prompt = `Summarize the shared page excerpts relevant to: ${String(topic).slice(0, 500)}. Use only the provided observations, distinguish gaps and disagreements, and do not invent sources or claim independent verification. Do not output a source list; it will be provided separately.`;
+    const answer = await this.model.synthesizeAnswer(prompt, context, [], { signal: this.commandAbortController?.signal });
+    const sources = pages.slice(0, 9).map(page => `• ${page.title}: ${page.url}`).join('\n');
+    return {
+      success: true, verified: false,
+      report: `Summary of limited shared-page excerpts (not independently verified):\n\n${answer}\n\nShared pages consulted:\n${sources}`
+    };
+  }
+
   /**
    * Chrome Gemini-style Page Sharing Extractor
    * Retrieves active webpage title, headings, favicon, and clean article content
    * to provide real context for questions, summaries, and smart prompt suggestions.
    */
   async getActivePageContext(customTab = null) {
+    const sharingRevision = this.pageSharingRevision || 0;
     if (this.isPageShared === false) {
       return {
         url: '',
@@ -5731,29 +4755,24 @@ class AgentRuntime extends EventEmitter {
       ? allTabs.filter(t => this.sharedTabIds.includes(t.id))
       : allTabs;
 
-    // Determine primary focus tab: customTab -> active tab (if shared) -> first shared tab -> null
-    let activeTab = customTab;
+    // A caller-supplied tab is not permission to read an unshared tab.
+    let activeTab = customTab && sharedTabs.some(t => t.id === customTab.id) ? customTab : null;
     if (!activeTab && this.tabManager) {
       const liveActive = this.tabManager.getActiveTab();
-      if (liveActive && sharedTabs.some(t => t.id === liveActive.id)) {
-        activeTab = liveActive;
-      } else if (sharedTabs.length > 0) {
-        activeTab = sharedTabs[0];
-      } else {
-        activeTab = liveActive;
-      }
+      activeTab = liveActive && sharedTabs.some(t => t.id === liveActive.id)
+        ? liveActive : (sharedTabs[0] || null);
     }
 
     if (!activeTab) {
       return {
-        url: 'adion://newtab',
-        title: 'New Tab',
+        url: '',
+        title: 'No tabs shared',
         favicon: '',
         headings: [],
-        suggestions: ['Explore top tech news', 'Check system diagnostics', 'Open GitHub'],
+        suggestions: ['Share a tab to let Adion read its page context'],
         openTabs: [],
         backgroundTabs: [],
-        isShared: true
+        isShared: false
       };
     }
 
@@ -5955,6 +4974,11 @@ class AgentRuntime extends EventEmitter {
             ];
     }
 
+    // Sharing can change while DOM/AX extraction awaits. Discard the whole
+    // snapshot rather than passing a revoked tab's data to the planner.
+    if ((this.pageSharingRevision || 0) !== sharingRevision) {
+      return { url: '', title: 'Sharing changed', headings: [], openTabs: [], backgroundTabs: [], isShared: false };
+    }
     return basicContext;
   }
 
@@ -5963,6 +4987,7 @@ class AgentRuntime extends EventEmitter {
    */
   cancelCurrentTask() {
     this.goalRunId++;
+    if (this.commandAbortController) this.commandAbortController.abort();
     this.persistentGoal = false;
     if (this.pcEngine) this.pcEngine.stopRun('cancelled');
     if (this.terminalBridge) this.terminalBridge.terminateActiveCommands();
@@ -5984,6 +5009,7 @@ class AgentRuntime extends EventEmitter {
     if (!this.currentTask) return;
     this.emit('task-mode:update', {
       id: this.currentTask.id,
+      requestId: this.currentTask.requestId || null,
       goal: this.currentTask.goal,
       status: this.currentTask.status,
       mode: this.currentTask.mode,
@@ -5996,6 +5022,9 @@ class AgentRuntime extends EventEmitter {
       artifacts: this.currentTask.artifacts || [],
       pauseReason: this.currentTask.pauseReason || null,
       sensitiveAction: this.currentTask.sensitiveAction || null,
+      checkpointId: this.currentTask.checkpointId || null,
+      approvable: this.currentTask.approvable !== false,
+      takeoverActive: Boolean(this.currentTask.takeoverActive),
       consecutiveNoDeltaCount: this.currentTask.loopState?.consecutiveNoDeltaCount || 0
     });
   }
@@ -6005,67 +5034,46 @@ class AgentRuntime extends EventEmitter {
    * Allows user to Approve sensitive steps, Take over browser, Hand back control, or Stop.
    */
   handleTaskModeUserAction(action, data = {}) {
-    if (!this.currentTask) {
-      return { success: false, reason: 'No active task' };
-    }
-    console.log(`[AgentRuntime TaskMode] 👤 User action received: "${action}" for task ${this.currentTask.id}`);
-
-    if (action === 'approve') {
-      if (this.taskPauseResolver) {
-        const resolve = this.taskPauseResolver;
-        this.taskPauseResolver = null;
-        resolve({ approved: true });
-      }
-      this.currentTask.status = 'EXECUTING';
-      this.currentTask.pauseReason = null;
-      this.setState(AgentState.EXECUTING);
-      this.emitTaskModeUpdate();
-      this.emit('task-mode:resumed', this.currentTask);
-      this.emit('feedback', { message: '✓ Checkpoint approved by user. Proceeding with execution...', level: 'success' });
-      return { success: true, status: 'resumed' };
-    }
-
-    if (action === 'takeover') {
-      this.setState(AgentState.PAUSED_FOR_USER);
-      this.currentTask.status = 'PAUSED_FOR_USER';
-      this.currentTask.pauseReason = 'User takeover active: You have full control of the browser. Complete your interaction, then click "Hand Back Control".';
-      this.emitTaskModeUpdate();
-      this.emit('task-mode:paused', this.currentTask);
-      this.emit('feedback', { message: '🖐️ Manual Takeover Active: Browse freely. The AI is paused until you click "Hand Back Control".', level: 'info' });
-      return { success: true, status: 'paused_for_takeover' };
-    }
-
-    if (action === 'resume') {
-      if (this.taskPauseResolver) {
-        const resolve = this.taskPauseResolver;
-        this.taskPauseResolver = null;
-        resolve({ resume: true });
-      }
-      this.currentTask.status = 'PLANNING_NEXT';
-      this.currentTask.pauseReason = null;
-      this.setState(AgentState.PLANNING_NEXT);
-      this.emitTaskModeUpdate();
-      this.emit('task-mode:resumed', this.currentTask);
-      this.emit('feedback', { message: '▶️ Control handed back to AI: Re-sensing page DOM and resuming autonomous execution...', level: 'info' });
-      return { success: true, status: 'resumed' };
-    }
+    const task = this.currentTask;
+    if (!task || !this.commandRunning) return { success: false, reason: 'No active task.' };
+    if (!data || data.taskId !== task.id) return { success: false, reason: 'This task control is out of date. Refresh and try again.' };
 
     if (action === 'stop') {
-      if (this.taskPauseResolver) {
-        const resolve = this.taskPauseResolver;
-        this.taskPauseResolver = null;
-        resolve({ stop: true });
-      }
       this.cancelCurrentTask();
-      this.currentTask.status = 'STOPPED';
-      this.currentTask.pauseReason = 'Task aborted by user.';
-      this.setState(AgentState.IDLE);
+      this.emit('feedback', { message: 'Stop requested. An action already in progress may still finish.', level: 'warning' });
+      return { success: true, status: 'stopping' };
+    }
+    if (task.status !== 'PAUSED_FOR_USER' || !this.taskPauseResolver || !task.checkpointId || data.checkpointId !== task.checkpointId) {
+      return { success: false, reason: 'No matching checkpoint is awaiting this action. Live takeover is not available; stop the task first.' };
+    }
+    if (action === 'takeover') {
+      task.takeoverActive = true;
+      task.pauseReason = 'Manual control is active at this checkpoint. Hand back control to re-observe the page and create a fresh plan.';
       this.emitTaskModeUpdate();
-      this.emit('feedback', { message: '⏹️ Task stopped by user.', level: 'info' });
-      return { success: true, status: 'stopped' };
+      this.emit('task-mode:paused', task);
+      return { success: true, status: 'paused_for_takeover' };
+    }
+    if (action === 'approve') {
+      if (task.takeoverActive) return { success: false, reason: 'Hand back control to re-check the page before approving.' };
+      if (task.approvable === false) return { success: false, reason: 'This private-field action cannot be approved. Complete it yourself or stop the task.' };
+    } else if (action === 'resume') {
+      if (!task.takeoverActive) return { success: false, reason: 'Use Approve to continue, or take over first.' };
+    } else {
+      return { success: false, reason: `Unknown user action: ${action}` };
     }
 
-    return { success: false, reason: `Unknown user action: ${action}` };
+    const resolve = this.taskPauseResolver;
+    this.taskPauseResolver = null;
+    task.status = 'PLANNING_NEXT';
+    task.pauseReason = null;
+    task.sensitiveAction = null;
+    task.checkpointId = null;
+    task.takeoverActive = false;
+    this.setState(AgentState.PLANNING_NEXT);
+    this.emitTaskModeUpdate();
+    this.emit('task-mode:resumed', task);
+    resolve(action === 'approve' ? { approved: true } : { replan: true });
+    return { success: true, status: action === 'approve' ? 'checking_page' : 'replanning' };
   }
 
   /**
@@ -6074,8 +5082,11 @@ class AgentRuntime extends EventEmitter {
   isSensitiveActionForTaskMode(act, intent = {}) {
     if (!act) return null;
     const type = String(act.type || '').toUpperCase();
+    if (type === 'CLICK_COORDINATE') {
+      return { reason: `Review the page and approve the proposed coordinate click at (${intent.x}, ${intent.y}).` };
+    }
     if (type === 'WHATSAPP_CHAT_SEND' || type === 'WHATSAPP_SEND') {
-      return { reason: `Sensitive Action: Sending message to "${intent.contact || intent.target || 'recipient'}"` };
+      return { reason: `Review the open WhatsApp conversation and the exact message before sending to "${intent.contact || intent.target || intent.phone || 'recipient'}". Names may not be unique.` };
     }
     const spec = {
       kind: (type === 'TERMINAL_EXEC') ? 'shell' : 'page',
@@ -6083,7 +5094,7 @@ class AgentRuntime extends EventEmitter {
       label: act.params?.target || act.params?.label || intent.target,
       text: act.params?.text || intent.text,
       fieldName: act.params?.selector || act.params?.fieldName || intent.target,
-      submit: act.params?.enter || intent.enter || /submit|send|pay|buy/i.test(intent.target || '')
+      submit: type === 'INPUT_TEXT' ? (intent.submit === true || (intent.submit === undefined && intent.enter === true)) : Boolean(act.params?.enter || intent.enter || /submit|send|pay|buy/i.test(intent.target || ''))
     };
     try {
       const verdict = evaluateAction(spec, intent.raw || '', intent);
@@ -6091,7 +5102,7 @@ class AgentRuntime extends EventEmitter {
         return { reason: `Checkpoint: ${verdict.reason || 'This action modifies account state or transmits data.'}` };
       }
       if (verdict.class === 'refused' || verdict.family === 'private-field') {
-        return { reason: 'Checkpoint: Sensitive private data requested. Please fill in credentials/passwords manually.' };
+        return { reason: 'Sensitive private field: fill in credentials or identity details yourself.', approvable: false };
       }
     } catch (_) {}
     return null;

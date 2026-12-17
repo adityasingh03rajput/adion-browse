@@ -64,12 +64,12 @@ contextBridge.exposeInMainWorld('adionAPI', {
 
   // AI Voice & Autonomous Control Plane API
   agent: {
-    sendCommand: (commandText) => ipcRenderer.invoke('agent:send-command', commandText),
+    sendCommand: (commandText, requestId) => ipcRenderer.invoke('agent:send-command', commandText, requestId),
     startVoice: (mode) => ipcRenderer.send('agent:voice-start', mode),
     sendVoiceChunk: (audioBuffer) => ipcRenderer.send('agent:voice-data', audioBuffer),
     sendVoicePartial: (text) => ipcRenderer.send('agent:voice-partial', text),
     stopVoice: (transcript) => ipcRenderer.invoke('agent:voice-stop', transcript),
-    cancelTask: () => ipcRenderer.send('agent:cancel-task'),
+    cancelTask: (requestId) => ipcRenderer.send('agent:cancel-task', requestId),
     onStateChange: (callback) => ipcRenderer.on('agent:state-change', (e, data) => callback(data)),
     onTranscript: (callback) => ipcRenderer.on('agent:voice-transcript', (e, data) => callback(data)),
     onActionStarted: (callback) => ipcRenderer.on('agent:action-started', (e, data) => callback(data)),

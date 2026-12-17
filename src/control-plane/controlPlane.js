@@ -248,8 +248,10 @@ class ControlPlane {
    */
   registerIPCHandlers() {
     // Direct natural language command from UI input / omnibox
-    ipcMain.handle(IPCChannels.AGENT_SEND_COMMAND, async (event, commandText) => {
-      const result = await this.runtime.processCommand(commandText, 'text');
+    ipcMain.handle(IPCChannels.AGENT_SEND_COMMAND, async (event, commandText, requestId) => {
+      const owner = typeof requestId === 'string' && requestId.length <= 128 && requestId
+        ? { senderId: event.sender.id, requestId } : null;
+      const result = await this.runtime.processCommand(commandText, 'text', owner);
       return { ...(result || { success: true }), state: this.runtime.state };
     });
 
@@ -280,9 +282,14 @@ class ControlPlane {
     });
 
     // Cancel active agent task
-    ipcMain.on(IPCChannels.AGENT_CANCEL_TASK, () => {
+    ipcMain.on(IPCChannels.AGENT_CANCEL_TASK, (event, requestId) => {
+      // Scoped requests must not cancel another window's or voice's active run.
+      if (requestId != null) {
+        const owner = this.runtime.commandOwner;
+        if (typeof requestId !== 'string' || !owner || owner.senderId !== event.sender.id || owner.requestId !== requestId) return;
+      }
       this.runtime.cancelCurrentTask();
-      this.runtime.setState(AgentState.IDLE);
+      if (!this.runtime.commandRunning) this.runtime.setState(AgentState.IDLE);
       this.runtime.emit('feedback', { message: 'Cancellation requested; an in-flight action may take time to stop.', level: 'warning' });
     });
 
@@ -293,11 +300,13 @@ class ControlPlane {
 
     ipcMain.handle('agent:set-page-sharing', (event, isShared) => {
       this.runtime.isPageShared = Boolean(isShared);
+      this.runtime.pageSharingRevision = (this.runtime.pageSharingRevision || 0) + 1;
       return { success: true, isShared: this.runtime.isPageShared };
     });
 
     ipcMain.handle('agent:set-shared-tabs', (event, tabIds) => {
       this.runtime.sharedTabIds = Array.isArray(tabIds) ? tabIds : null;
+      this.runtime.pageSharingRevision = (this.runtime.pageSharingRevision || 0) + 1;
       return { success: true, sharedTabIds: this.runtime.sharedTabIds };
     });
 
@@ -444,6 +453,9 @@ class ControlPlane {
     });
 
     ipcMain.handle('task-mode:toggle', (event, requestedState) => {
+      if (this.runtime.commandRunning) {
+        return { success: false, enabled: Boolean(this.runtime.taskModeEnabled), reason: 'Wait for the current task to finish or stop it before changing task mode.' };
+      }
       const willEnable = requestedState !== undefined ? Boolean(requestedState) : !this.runtime.taskModeEnabled;
       store.setSetting('taskModeEnabled', willEnable);
       this.runtime.taskModeEnabled = willEnable;

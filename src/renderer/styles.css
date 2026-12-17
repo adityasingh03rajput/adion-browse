@@ -5338,3 +5338,35 @@ input:checked+.slider:before {
 @keyframes companion-breathe { to { box-shadow: 0 0 0 4px rgba(249, 189, 91, .28); } }
 @media (max-width: 740px) { .voice-companion { min-width: 0; padding: 2px 5px; } .voice-companion-copy { display: none; } }
 @media (prefers-reduced-motion: reduce) { .voice-companion-character { animation: none !important; } }
+
+/* Ask Adion request lifecycle */
+.btn-side-panel-stop {
+  border: 1px solid rgba(248, 113, 113, .45);
+  border-radius: 7px;
+  background: rgba(127, 29, 29, .28);
+  color: #fecaca;
+  font: inherit;
+  font-size: 11px;
+  padding: 5px 8px;
+  cursor: pointer;
+}
+.btn-side-panel-stop[hidden] { display: none; }
+.btn-side-panel-stop:disabled, .btn-side-panel-send:disabled { opacity: .55; cursor: not-allowed; }
+.antigravity-progress-card.failed { border-color: rgba(248, 113, 113, .45); }
+.antigravity-progress-card.stopped { border-color: rgba(251, 191, 36, .45); }
+.antigravity-progress-card.failed .antigravity-progress-title { color: #fecaca; }
+.antigravity-progress-card.stopped .antigravity-progress-title { color: #fde68a; }
+
+.checkpoint-action-preview {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid rgba(251, 191, 36, .25);
+  border-radius: 6px;
+  color: inherit;
+  font: inherit;
+  font-size: 11px;
+}
+.checkpoint-action-preview:empty { display: none; }

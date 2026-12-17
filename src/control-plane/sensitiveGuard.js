@@ -44,4 +44,4 @@ function looksLikeSecret(value) {
 
 const PRIVACY_REFUSAL = 'This is a sensitive or private field (e.g. password, card, or verification code). Please enter it yourself, and I will continue when you are done.';
 
-module.exports = { isSensitiveField, looksLikeSecret, PRIVACY_REFUSAL };
+module.exports = { isSensitiveField, looksLikeSecret, PRIVACY_REFUSAL, SENSITIVE_NAME_RE };

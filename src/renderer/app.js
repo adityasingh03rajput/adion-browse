@@ -67,6 +67,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const sidePanelTimeline = document.getElementById('sidePanelTimeline');
   const sidePanelInput = document.getElementById('sidePanelInput');
   const btnSidePanelSend = document.getElementById('btnSidePanelSend');
+  const btnSidePanelStop = document.getElementById('btnSidePanelStop');
   const btnSidePanelMic = document.getElementById('btnSidePanelMic');
 
   let currentTabs = [];
@@ -803,8 +804,8 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    // If user hasn't explicitly customized, or if set is empty, select all open tabs by default
-    if (!hasUserCustomizedSharedTabs || selectedSharedTabIds.size === 0) {
+    // An explicitly empty selection means no tabs are shared.
+    if (!hasUserCustomizedSharedTabs) {
       tabs.forEach(t => selectedSharedTabIds.add(t.id));
     }
 
@@ -1018,7 +1019,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const singleTab = sharedTabs[0];
       const title = singleTab.title || 'Untitled Tab';
       const displayTitle = title.length > 25 ? title.slice(0, 23) + '…' : title;
-      pillContent = `Sharing <strong id="sidePanelPageTitle">"${displayTitle}"</strong>`;
+      pillContent = `Sharing <strong id="sidePanelPageTitle">"${escapeHTML(displayTitle)}"</strong>`;
       if (singleTab.favicon) {
         const escAttr = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
         pillIcon = `<img src="${escAttr(singleTab.favicon)}" width="13" height="13" style="border-radius:2px; vertical-align:middle;" onerror="this.outerHTML='<svg width=\\'13\\' height=\\'13\\' viewBox=\\'0 0 24 24\\' fill=\\'none\\' stroke=\\'currentColor\\' stroke-width=\\'2\\'><circle cx=\\'12\\' cy=\\'12\\' r=\\'10\\'></circle><line x1=\\'2\\' y1=\\'12\\' x2=\\'22\\' y2=\\'12\\'></line><path d=\\'M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z\\'></path></svg>'">`;
@@ -1100,6 +1101,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   let activeAntigravityCard = null;
+  let activeAskRequest = null;
 
   function formatElapsedSec(ms) {
     const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -1123,12 +1125,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Markdown links [title](url)
     text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s\)]+)\)/g, (match, label, url) => {
-      return `<a class="copilot-url-chip" href="${url}" target="_blank" onclick="event.preventDefault(); if (window.adionAPI && window.adionAPI.tabs) window.adionAPI.tabs.createTab('${url}');">${label} ↗</a>`;
+      return `<a class="copilot-url-chip" href="${url}" target="_blank" rel="noopener noreferrer">${label} ↗</a>`;
     });
 
     // Standalone URLs (not preceded by href=" or >)
     text = text.replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, (match, prefix, url) => {
-      return `${prefix}<a class="copilot-url-chip" href="${url}" target="_blank" onclick="event.preventDefault(); if (window.adionAPI && window.adionAPI.tabs) window.adionAPI.tabs.createTab('${url}');">${url} ↗</a>`;
+      return `${prefix}<a class="copilot-url-chip" href="${url}" target="_blank" rel="noopener noreferrer">${url} ↗</a>`;
     });
 
     // Bold **text** or __text__
@@ -1196,7 +1198,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Finish prior running card if any
     if (activeAntigravityCard && !activeAntigravityCard.isDone) {
-      finishAntigravityProgress();
+      finishAntigravityProgress('Request ended', 'ended');
     }
 
     const cardEl = document.createElement('div');
@@ -1277,33 +1279,33 @@ document.addEventListener('DOMContentLoaded', () => {
         if (actType === 'NAVIGATE' || actType === 'NEW_TAB' || actType === 'CLOSE_TAB' || actType === 'SWITCH_TAB' || actType === 'RELOAD' || actType === 'GO_BACK' || actType === 'GO_FORWARD') {
           tag = 'NAV';
           tagClass = 'tag-nav';
-          if (actType === 'NAVIGATE') label = `Navigated to ${stepInput.url || 'target page'}`;
-          else if (actType === 'NEW_TAB') label = `Opened new tab: ${stepInput.url || 'blank'}`;
-          else if (actType === 'CLOSE_TAB') label = `Closed tab ${stepInput.target || ''}`.trim();
-          else if (actType === 'SWITCH_TAB') label = `Switched to tab ${stepInput.target || ''}`.trim();
+          if (actType === 'NAVIGATE') label = `Starting navigation to ${stepInput.url || 'target page'}`;
+          else if (actType === 'NEW_TAB') label = `Opening a new tab: ${stepInput.url || 'blank'}`;
+          else if (actType === 'CLOSE_TAB') label = `Closing tab ${stepInput.target || ''}`.trim();
+          else if (actType === 'SWITCH_TAB') label = `Switching to tab ${stepInput.target || ''}`.trim();
           else label = actType.replace('_', ' ').toLowerCase();
         } else if (actType === 'TERMINAL_EXEC') {
           tag = 'TERM';
           tagClass = 'tag-term';
-          label = `Ran ${stepInput.command || 'terminal command'}`;
+          label = 'Starting a terminal command';
         } else if (actType.startsWith('PC_') || actType === 'OPEN_APP') {
           tag = 'PC';
           tagClass = 'tag-dom';
-          label = `Desktop: ${actType.replace('PC_', '').toLowerCase()} ${stepInput.key || stepInput.text || stepInput.app || ''}`.trim();
+          label = `Desktop action: ${actType.replace('PC_', '').toLowerCase()}`;
         } else if (actType === 'UPLOAD_FILE' || actType === 'ATTACH_FILE') {
           tag = 'FILE';
           tagClass = 'tag-dom';
-          label = `Attached file to ${stepInput.target || 'page'}`;
+          label = `Attaching file to ${stepInput.target || 'page'}`;
         } else if (actType === 'WAIT_FOR_ELEMENT') {
           tag = 'WAIT';
           tagClass = 'tag-plan';
-          label = `Waited for "${stepInput.target || 'element'}"`;
+          label = `Waiting for "${stepInput.target || 'element'}"`;
         } else if (actType.includes('CLICK') || actType.includes('INPUT') || actType.includes('SCROLL') || actType.includes('DOM') || actType.includes('INSPECT')) {
           tag = 'DOM';
           tagClass = 'tag-dom';
-          if (actType === 'INPUT_TEXT') label = `Typed "${(stepInput.text || '').slice(0, 32)}"`;
-          else if (actType.includes('CLICK')) label = `Clicked ${stepInput.target || 'element'}`;
-          else if (actType === 'INSPECT_ELEMENT') label = `Inspected ${stepInput.target || 'element'}`;
+          if (actType === 'INPUT_TEXT') label = 'Starting text input';
+          else if (actType.includes('CLICK')) label = `Clicking ${stepInput.target || 'element'}`;
+          else if (actType === 'INSPECT_ELEMENT') label = `Inspecting ${stepInput.target || 'element'}`;
           else label = `${actType.toLowerCase()} ${stepInput.target || ''}`.trim();
         } else {
           tag = 'ACT';
@@ -1341,10 +1343,14 @@ document.addEventListener('DOMContentLoaded', () => {
       const lineText = line.replace(/^\d+[\.\)]\s*/, '').trim();
       const stepItem = document.createElement('div');
       stepItem.className = 'antigravity-step-item';
-      stepItem.innerHTML = `
-        <span class="antigravity-step-tag ${tagClass}">${tag}</span>
-        <span class="antigravity-step-label" title="${escapeHTML(lineText)}">${formatCopilotText(lineText)}</span>
-      `;
+      const tagEl = document.createElement('span');
+      tagEl.className = `antigravity-step-tag ${tagClass}`;
+      tagEl.textContent = tag;
+      const labelEl = document.createElement('span');
+      labelEl.className = 'antigravity-step-label';
+      labelEl.title = lineText;
+      labelEl.textContent = lineText;
+      stepItem.append(tagEl, labelEl);
       activeAntigravityCard.bodyEl.appendChild(stepItem);
       activeAntigravityCard.stepCount++;
     });
@@ -1358,7 +1364,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (sidePanelBody) sidePanelBody.scrollTop = sidePanelBody.scrollHeight;
   }
 
-  function finishAntigravityProgress(outcomeSummary = null) {
+  function finishAntigravityProgress(outcomeSummary = null, outcome = 'completed') {
     hideAntigravityWorking();
     if (!activeAntigravityCard || activeAntigravityCard.isDone) return;
     
@@ -1377,19 +1383,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const elapsed = formatElapsedSec(Date.now() - activeAntigravityCard.startTime);
     activeAntigravityCard.cardEl.classList.remove('running');
-    activeAntigravityCard.cardEl.classList.add('completed');
+    activeAntigravityCard.cardEl.classList.add(outcome === 'failed' ? 'failed' : outcome === 'stopped' ? 'stopped' : outcome === 'completed' ? 'completed' : 'ended');
 
     // Replace spinner with checkmark
     const spinner = activeAntigravityCard.cardEl.querySelector('.antigravity-spinner');
     if (spinner) {
-      spinner.outerHTML = `<span class="antigravity-check-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg></span>`;
+      spinner.outerHTML = outcome === 'completed'
+        ? `<span class="antigravity-check-icon"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg></span>`
+        : `<span class="antigravity-check-icon" aria-hidden="true">${outcome === 'stopped' ? '■' : outcome === 'ended' ? '–' : '!'}</span>`;
     }
 
     if (activeAntigravityCard.titleEl) {
       if (outcomeSummary) {
         activeAntigravityCard.titleEl.textContent = outcomeSummary.slice(0, 50);
       } else if (activeAntigravityCard.stepCount > 0) {
-        activeAntigravityCard.titleEl.textContent = `Ran ${activeAntigravityCard.stepCount} step(s)`;
+        activeAntigravityCard.titleEl.textContent = `${activeAntigravityCard.stepCount} progress update(s)`;
       } else {
         activeAntigravityCard.titleEl.textContent = 'Completed';
       }
@@ -1497,14 +1505,19 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  function formatCopilotText(rawText) {
-    if (!rawText) return '';
-    // Highlight quoted targets as emerald badges first (before injecting any HTML tags with attribute quotes)
-    let formatted = String(rawText)
-      .replace(/"([^"]+)"/g, '<span class="copilot-entity-chip">&ldquo;$1&rdquo;</span>');
-    // Highlight URLs as interactive cyan pill chips
-    formatted = formatted.replace(/(https?:\/\/[^\s<]+)/g, '<a class="copilot-url-chip" href="$1" target="_blank" onclick="event.preventDefault(); if (window.adionAPI && window.adionAPI.tabs) window.adionAPI.tabs.createTab(\'$1\');">$1 ↗</a>');
-    return formatted;
+  // Links in assistant responses are untrusted. Validate their protocol and
+  // use the browser's tab API instead of embedding executable inline handlers.
+  if (sidePanelTimeline) {
+    sidePanelTimeline.addEventListener('click', (event) => {
+      const link = event.target.closest('a.copilot-url-chip');
+      if (!link || !sidePanelTimeline.contains(link)) return;
+      event.preventDefault();
+      try {
+        const url = new URL(link.href);
+        if (!['https:', 'http:'].includes(url.protocol)) return;
+        if (window.adionAPI?.newTab) window.adionAPI.newTab(url.href);
+      } catch (_) {}
+    });
   }
 
   function updateCopilotPanel() {
@@ -1529,7 +1542,7 @@ document.addEventListener('DOMContentLoaded', () => {
           // Add conversation entries
           recent.forEach((entry) => {
             const userMsg = entry.prompt?.raw || entry.prompt?.transcription || '';
-            const agentMsg = entry.response?.response || entry.response?.reply || entry.feedback || (typeof entry.response === 'string' ? entry.response : '');
+            const agentMsg = entry.response?.response || entry.response?.reply || entry.response?.feedback || entry.feedback || (typeof entry.response === 'string' ? entry.response : '');
             
             if (userMsg) {
               appendCopilotUserMessage(userMsg);
@@ -1545,37 +1558,73 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function updateAskRequestControls() {
+    const active = Boolean(activeAskRequest);
+    if (btnSidePanelSend) btnSidePanelSend.disabled = active;
+    if (btnSidePanelStop) {
+      btnSidePanelStop.hidden = !active;
+      btnSidePanelStop.disabled = Boolean(activeAskRequest?.stopRequested);
+      btnSidePanelStop.textContent = activeAskRequest?.stopRequested ? 'Stopping…' : 'Stop';
+    }
+    if (sidePanelInput) sidePanelInput.setAttribute('aria-busy', String(active));
+  }
+
   async function submitSidePanelTask(specifiedTask = null) {
     const rawVal = specifiedTask !== null ? specifiedTask : (sidePanelInput ? sidePanelInput.value : '');
     const task = (rawVal || '').trim();
     if (!task) return;
+    if (activeAskRequest) {
+      showAdionToast('Wait for the current request to finish or stop it first.', 'info');
+      return;
+    }
 
+    const request = { id: globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`, stopRequested: false, completed: false };
+    activeAskRequest = request;
+    updateAskRequestControls();
     if (sidePanelInput) sidePanelInput.value = '';
-    
-    // User message bubble
     appendCopilotUserMessage(task);
-    
-    // Pure Antigravity initial "Working" status
     showAntigravityWorking();
-
     setAdionState('THINKING');
-    showAdionToast(`Copilot: Coordinating "${task.slice(0, 35)}..."`, 'success');
 
     try {
-      if (window.adionAPI && window.adionAPI.agent && typeof window.adionAPI.agent.sendCommand === 'function') {
-        await window.adionAPI.agent.sendCommand(task);
-      } else if (window.adionAPI && window.adionAPI.session && typeof window.adionAPI.session.sendChat === 'function') {
-        await window.adionAPI.session.sendChat(task);
+      if (!window.adionAPI?.agent?.sendCommand) throw new Error('Ask Adion is unavailable.');
+      const result = await window.adionAPI.agent.sendCommand(task, request.id);
+      if (result?.success === false) {
+        finishAntigravityProgress('Request not started', 'failed');
+        appendCopilotAssistantResponse(result.reason || 'The request could not be started.');
+      } else if (request.stopRequested) {
+        finishAntigravityProgress('Stopped', 'stopped');
+        appendCopilotAssistantResponse('Stop requested. Any action already in progress may have finished.');
+      } else if (!request.completed) {
+        // Some local commands return without a completion event. Never infer
+        // success from IPC resolution alone.
+        finishAntigravityProgress('Request ended', 'ended');
+        appendCopilotAssistantResponse('The request ended without a final result. Check the page before retrying; an action may have completed.');
       }
       loadSessionHistory();
     } catch (err) {
       console.error('[Copilot] Error executing task:', err);
+      finishAntigravityProgress('Request interrupted', 'failed');
+      appendCopilotAssistantResponse(`Request interrupted: ${err.message || 'Please try again.'}`);
+    } finally {
+      if (activeAskRequest === request) activeAskRequest = null;
       hideAntigravityWorking();
-      finishAntigravityProgress('Error executing task');
-      appendCopilotAssistantResponse(`Error: ${err.message || 'Task failed to execute.'}`);
-      showAdionToast(`Copilot error: ${err.message || 'Unknown error'}`, 'alert');
+      updateAskRequestControls();
     }
   }
+
+  if (btnSidePanelStop) btnSidePanelStop.addEventListener('click', () => {
+    if (!activeAskRequest || activeAskRequest.stopRequested) return;
+    if (!window.adionAPI?.agent?.cancelTask) {
+      showAdionToast('Stop is unavailable in this window.', 'alert');
+      return;
+    }
+    activeAskRequest.stopRequested = true;
+    updateAskRequestControls();
+    window.adionAPI.agent.cancelTask(activeAskRequest.id);
+    showAdionToast('Stop requested. An action already in progress may still finish.', 'info');
+  });
+
   window.submitSidePanelTask = submitSidePanelTask;
 
   if (btnAskAdion) {
@@ -3312,10 +3361,15 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.adionAPI.agent.onActionFinished((action) => {
+      const result = action?.result;
+      const actionStatus = result?.success === true ? 'reported success' : result?.success === false ? 'failed' : 'returned without a verified result';
+      if (activeAntigravityCard && !activeAntigravityCard.isDone) {
+        updateAntigravityStep({ tag: result?.success === false ? 'WARN' : 'ACT', text: `${action.type}: ${actionStatus}` });
+      }
       if (isListening) {
-        showAgentHud('LISTENING', `Action complete. Ready for next command...`, true);
+        showAgentHud('LISTENING', `Action ${actionStatus}. Ready for next command...`, true);
       } else {
-        showAgentHud('COMPLETED', `Finished: ${action.type}`, false);
+        showAgentHud(result?.success === false ? 'ERROR' : 'IDLE', `${action.type}: ${actionStatus}`, false);
       }
     });
 
@@ -4064,14 +4118,6 @@ document.addEventListener('DOMContentLoaded', () => {
   if (window.adionAPI && window.adionAPI.agent) {
     window.adionAPI.agent.onStateChange((data) => {
       setAdionState(data.state);
-      // Only finalize progress card when task is genuinely completed
-      if (data.state === 'COMPLETED') {
-        setTimeout(() => {
-          if (activeAntigravityCard && !activeAntigravityCard.isDone) {
-            finishAntigravityProgress();
-          }
-        }, 800);
-      }
     });
 
     window.adionAPI.agent.onAudioLevel((data) => {
@@ -4089,8 +4135,10 @@ document.addEventListener('DOMContentLoaded', () => {
         showAdionToast(data.message, isAlert ? 'alert' : 'success');
         if (sidePanelTimeline) {
           if (data.isCompletion) {
+            if (activeAskRequest) activeAskRequest.completed = true;
             hideAntigravityWorking();
-            finishAntigravityProgress();
+            const stopping = Boolean(activeAskRequest?.stopRequested);
+            finishAntigravityProgress(stopping ? 'Stop requested' : isAlert ? 'Needs attention' : null, stopping ? 'stopped' : isAlert ? 'failed' : 'completed');
             appendCopilotAssistantResponse(data.message);
           } else if (data.isStep || (data.tasks && data.tasks.length > 0) || isProgressStep(data)) {
             hideAntigravityWorking();
@@ -4116,10 +4164,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (window.adionAPI.taskMode && typeof window.adionAPI.taskMode.onCompleted === 'function') {
       window.adionAPI.taskMode.onCompleted((task) => {
         hideAntigravityWorking();
-        finishAntigravityProgress();
-        if (task && task.finalOutcome) {
-          appendCopilotAssistantResponse(task.finalOutcome);
-        }
+        // The agent's completion feedback carries the authoritative outcome.
+        if (!activeAskRequest) finishAntigravityProgress('Task ended', 'ended');
       });
     }
 
@@ -4383,6 +4429,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let taskModeActiveState = true;
   let stepsListExpanded = true;
+  let displayedTask = null;
+  const taskCheckpointAction = document.getElementById('taskCheckpointAction');
 
   function updateTaskModeToggleUI(enabled) {
     taskModeActiveState = Boolean(enabled);
@@ -4416,6 +4464,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!window.adionAPI || !window.adionAPI.taskMode) return;
     try {
       const res = await window.adionAPI.taskMode.toggle();
+      if (res.success === false) { showAdionToast(res.reason, 'alert'); return; }
       updateTaskModeToggleUI(res.enabled);
       if (res.enabled) {
         showAdionToast('Gemini Task Mode enabled: Stateful execution loop with Work Panel & checkpoints', 'success');
@@ -4454,7 +4503,17 @@ document.addEventListener('DOMContentLoaded', () => {
   async function dispatchTaskUserAction(action, data = {}) {
     if (!window.adionAPI || !window.adionAPI.taskMode) return;
     try {
-      await window.adionAPI.taskMode.userAction(action, data);
+      const task = displayedTask;
+      if (!task?.id) { showAdionToast('No active task to control.', 'alert'); return; }
+      const request = action === 'stop' && activeAskRequest?.id === task.requestId ? activeAskRequest : null;
+      // Mark before IPC: cancellation can finish the command before its reply.
+      if (request) { request.stopRequested = true; updateAskRequestControls(); }
+      const result = await window.adionAPI.taskMode.userAction(action, { ...data, taskId: task.id, checkpointId: task.checkpointId });
+      if (result?.success === false) {
+        if (activeAskRequest === request && request) { request.stopRequested = false; updateAskRequestControls(); }
+        showAdionToast(result.reason || 'Task action was not applied.', 'alert');
+        return;
+      }
     } catch (err) {
       showAdionToast('Task action error: ' + err.message, 'alert');
     }
@@ -4483,6 +4542,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function renderTaskWorkPanel(task) {
+    displayedTask = task || null;
     if (!taskWorkPanel) return;
 
     if (!task || task.status === 'IDLE' || !taskModeActiveState) {
@@ -4528,6 +4588,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (taskCheckpointReason) {
           taskCheckpointReason.textContent = task.pendingApproval?.reason || task.pauseReason || 'Sensitive action requires approval before continuing.';
         }
+        if (taskCheckpointAction) {
+          const proposed = task.sensitiveAction || {};
+          const fields = [proposed.type && `Action: ${proposed.type}`, proposed.target && `Target: ${proposed.target}`, proposed.text && `Text: ${proposed.text}`, proposed.command && `Command: ${proposed.command}`].filter(Boolean);
+          taskCheckpointAction.textContent = fields.join('\n');
+        }
+        if (btnTaskApprove) btnTaskApprove.style.display = task.takeoverActive || task.approvable === false ? 'none' : 'inline-flex';
         if (task.takeoverActive) {
           if (btnTaskResume) btnTaskResume.style.display = 'inline-flex';
           if (btnTaskTakeover) btnTaskTakeover.style.display = 'none';
@@ -4633,16 +4699,10 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
-    // 8. Live Takeover / Resume Buttons in Work Panel
-    if (btnTaskLiveResume && btnTaskLiveTakeover) {
-      if (task.takeoverActive || task.status === 'PAUSED_FOR_USER') {
-        btnTaskLiveResume.style.display = 'inline-flex';
-        btnTaskLiveTakeover.style.display = 'none';
-      } else {
-        btnTaskLiveResume.style.display = 'none';
-        btnTaskLiveTakeover.style.display = 'inline-flex';
-      }
-    }
+    // There is no safe live-pause acknowledgement yet. Manual takeover is
+    // available only at an actual checkpoint, not while an action is in flight.
+    if (btnTaskLiveTakeover) btnTaskLiveTakeover.style.display = 'none';
+    if (btnTaskLiveResume) btnTaskLiveResume.style.display = 'none';
   }
 
   async function initComponentToggles() {
@@ -4650,8 +4710,8 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const taskStatus = await window.adionAPI.taskMode.getStatus();
         updateTaskModeToggleUI(taskStatus.enabled);
-        if (taskStatus.currentTask) {
-          renderTaskWorkPanel(taskStatus.currentTask);
+        if (taskStatus.activeTask) {
+          renderTaskWorkPanel(taskStatus.activeTask);
         }
         window.adionAPI.taskMode.onStatusChange((status) => {
           updateTaskModeToggleUI(status.enabled);
@@ -4660,25 +4720,20 @@ document.addEventListener('DOMContentLoaded', () => {
           renderTaskWorkPanel(task);
         });
         window.adionAPI.taskMode.onPaused((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
-          showAdionToast(`Task Checkpoint: ${data?.reason || 'User confirmation required'}`, 'alert', 8000);
+          const task = data?.task || data;
+          if (task) renderTaskWorkPanel(task);
+          showAdionToast(`Task checkpoint: ${task?.pauseReason || 'User confirmation required'}`, 'alert', 8000);
         });
         window.adionAPI.taskMode.onResumed((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
-          showAdionToast('Task resumed by user', 'success');
+          const task = data?.task || data;
+          if (task) renderTaskWorkPanel(task);
+          showAdionToast('Checking the current page before continuing.', 'info');
         });
         window.adionAPI.taskMode.onCompleted((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
-          if (data.status === 'COMPLETED') {
-            showAdionToast('Gemini Task completed successfully!', 'success', 5000);
-          } else {
-            showAdionToast(`Task ${data.status.toLowerCase()}: ${data.error || 'Stopped'}`, 'alert', 5000);
-          }
-          setTimeout(() => {
-            if (taskWorkPanel && (!data.task || data.task.status === 'COMPLETED' || data.task.status === 'FAILED')) {
-              taskWorkPanel.style.display = 'none';
-            }
-          }, 10000);
+          const task = data?.task || data;
+          if (!task) return;
+          renderTaskWorkPanel(task);
+          if (task.status === 'COMPLETED') showAdionToast('Task ended. Review the result.', 'info', 5000);
         });
       } catch (_) {}
     }
