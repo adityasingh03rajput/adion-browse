@@ -763,6 +763,13 @@ function createDesktopActions(deps = {}) {
     }
   };
 
+  // Native input has no reliable binding to a verified recipient or payload.
+  // These wrappers cover both autonomous session.run and direct actions calls.
+  for (const name of ['click', 'type', 'press']) {
+    actions[name] = async () => ({ ok: false, refused: true, settle: 0,
+      report: 'Desktop clicking and typing are paused because the active target and recipient cannot be verified reliably. Please act manually.' });
+  }
+
   async function run(name, args = {}, ctx = {}) {
     const handler = actions[String(name || '').toLowerCase()];
     if (!handler) return { ok: false, report: `unknown action "${name}"` };

@@ -113,7 +113,11 @@ class GroqProvider extends BaseProvider {
         if (status === 401 || status === 403) break;
 
         if ([400, 404, 503, 502, 504, 429].includes(status) || !res) {
-          const nextModel = candidates[(attempt + 1) % candidates.length];
+          const nextModel = candidates[attempt + 1];
+          if (!nextModel) {
+            lastError.status = status;
+            break;
+          }
           const retryHeader = res?.headers?.get ? res.headers.get('retry-after') : null;
           const retrySec = retryHeader ? parseFloat(retryHeader) : null;
           const delay = retrySec && !isNaN(retrySec)

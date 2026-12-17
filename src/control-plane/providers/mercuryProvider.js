@@ -55,8 +55,9 @@ class MercuryProvider extends BaseProvider {
     });
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`Mercury API error ${res.status}: ${errBody.slice(0, 120)}`);
+      const error = new Error(`Mercury API request failed (HTTP ${res.status})`);
+      error.status = res.status;
+      throw error;
     }
 
     let data = await res.json();
@@ -78,17 +79,20 @@ class MercuryProvider extends BaseProvider {
           max_tokens: maxTokens
         })
       });
-      if (res.ok) {
-        data = await res.json();
-        choice = data.choices?.[0];
+      if (!res.ok) {
+        const error = new Error(`Mercury API request failed (HTTP ${res.status})`);
+        error.status = res.status;
+        throw error;
       }
+      data = await res.json();
+      choice = data.choices?.[0];
     }
 
     const rawContent = choice?.message?.content || '';
     const parsed = this.parseJSONResponse(rawContent);
 
     if (!parsed || (!parsed.thought && !Array.isArray(parsed.actions))) {
-      throw new Error(`Mercury returned invalid plan schema: ${rawContent.slice(0, 100)}`);
+      throw new Error('Mercury returned an invalid plan schema');
     }
 
     if (!Array.isArray(parsed.actions)) {
