@@ -72,7 +72,7 @@ Supports 40+ atomic operations:
 - **Google Gemini**: gemini-2.0-flash
 - **Groq LPU**: llama-3.3-70b, openai/gpt-oss-120b, qwen/qwen3.8-27b
 - **Local/Custom**: Ollama, vLLM, DeepSeek (OpenAI-compatible)
-- **Failover**: Automatic retry & model rotation on rate limits (429) or service errors (503)
+- **Provider selection**: Auto chooses the first configured provider; requests do not automatically switch providers or models on errors.
 
 ---
 
@@ -251,3 +251,13 @@ shows **Mic off**, **Starting mic**, **Listening**, **Hearing you**, **Thinking*
 **Working**, **Checking**, **Done**, or a status needing attention. Click it to
 open the assistant panel. “Hearing you” means microphone audio crossed the
 speech-detection threshold; it does not guarantee an accurate transcription.
+
+### Model selection and fallback
+
+The model selector shows the provider and model configured for future requests,
+not independent proof of the model that served a response. Auto selects the
+first configured provider; it does not retry another provider or model when a
+request fails. Select another provider explicitly to retry, noting that the
+request and shared page context will be sent to that provider. Changing model
+settings is blocked while an agent command is running. Speech transcription
+uses separate Whisper settings. Providers or gateways may route internally.

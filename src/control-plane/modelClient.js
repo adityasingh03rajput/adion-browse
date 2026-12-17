@@ -406,93 +406,28 @@ JSON Action Plan:
 `;
 
     console.log(`[ModelClient] prompt chars: ${prompt.length} (buttons/history/page budgeted)`);
-    // 1. Try Active Model Provider (OpenAI ChatGPT, Anthropic Claude, Gemini, Custom, or Groq)
-    const activeProvider = this.registry ? this.registry.getActiveProvider() : null;
-    let step1Succeeded = false;
-    if (activeProvider && activeProvider.isConfigured()) {
-      try {
-        console.log(`[ModelClient] Querying active provider: ${activeProvider.displayName} (${activeProvider.model})...`);
-        const result = await Promise.race([
-          activeProvider.plan(prompt, this.systemPrompt, { history: historyMessages }),
-          new Promise((_, rej) => setTimeout(() => rej(new Error('provider timeout 20s')), 20000)),
-        ]);
-        if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
-          if (!Array.isArray(result.actions)) result.actions = [];
-          if (result.actions.length > 0) {
-            console.log(`[ModelClient] ${activeProvider.displayName} generated ${result.actions.length} action(s):`, result.thought);
-          } else {
-            console.log(`[ModelClient] ${activeProvider.displayName} plan evaluation:`, result.response || result.thought);
-          }
-          return result;
-        }
-        step1Succeeded = true; // provider responded but returned no usable plan
-      } catch (err) {
-        console.warn(`[ModelClient] Active provider "${activeProvider.name}" notice:`, err.message);
-      }
-    }
-
-    // 2. Direct Groq Cloud Fallback.
-    // Skip only when Step 1 already returned a usable result (step1Succeeded).
-    // Always run when Step 1 failed/timed out, even if groq is the active provider —
-    // this ensures groq explicit selection never silently drops requests on timeout.
-    // Use the registry's live model so UI model changes take effect here too.
-    const groqProvider = this.registry ? this.registry.getProvider('groq') : null;
-    const groqModel = (groqProvider && groqProvider.model) || this.groqModel;
-    if (this.groqKey && !step1Succeeded) {
-      try {
-        console.log(`[ModelClient] Querying Groq Cloud (${groqModel})...`);
-        const result = await this.queryGroq(prompt, historyMessages, groqModel);
-        if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
-          if (!Array.isArray(result.actions)) result.actions = [];
-          if (result.actions.length > 0) {
-            console.log(`[ModelClient] Groq generated ${result.actions.length} action(s):`, result.thought);
-          } else {
-            console.log(`[ModelClient] Groq plan evaluation:`, result.response || result.thought);
-          }
-          return result;
-        }
-      } catch (err) {
-        console.warn('[ModelClient] Groq API notice:', err.message);
-      }
-    }
-
-    // 3. Try Mercury AI — use live registry key/model so UI changes take effect
-    const mercuryProvider = this.registry ? this.registry.getProvider('mercury') : null;
-    const activeMercuryKey = (mercuryProvider && mercuryProvider.apiKey) || this.mercuryKey;
-    const activeMercuryModel = (mercuryProvider && mercuryProvider.model) || this.mercuryModel;
-    if (activeMercuryKey) {
-      try {
-        console.log(`[ModelClient] Querying Mercury AI (${activeMercuryModel})...`);
-        const result = await this.queryMercury(prompt, historyMessages);
-        if (result && result.actions && result.actions.length > 0) {
-          console.log(`[ModelClient] Mercury generated ${result.actions.length} action(s):`, result.thought);
-          return result;
-        }
-      } catch (err) {
-        console.warn('[ModelClient] Mercury API call failed:', err.message);
-      }
-    }
-
-    // 4. Try Local Model (Ollama / Qwen 2.5 Coder 3B / Llama 3.2 3B)
+    // Resolve exactly one provider. Even in Auto mode we do not send the
+    // user's prompt or page context to another provider after a failure.
+    const activeProvider = this.requireActiveProvider();
+    console.log(`[ModelClient] Requesting ${activeProvider.displayName} (${activeProvider.model})`);
+    let timer;
+    const controller = new AbortController();
     try {
-      const localResult = await this.queryLocalModel(prompt, historyMessages);
-      if (localResult && localResult.actions && localResult.actions.length > 0) {
-        console.log('[ModelClient] Local Model generated actions:', localResult.thought);
-        return localResult;
+      const result = await Promise.race([
+        activeProvider.plan(prompt, this.systemPrompt, { history: historyMessages, allowModelFallback: false, signal: controller.signal }),
+        new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('request timed out')); }, 20000); })
+      ]);
+      if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
+        if (!Array.isArray(result.actions)) result.actions = [];
+        return result;
       }
-    } catch (e) {
-      // Local model not running
+      throw new Error('provider returned no usable plan');
+    } catch (error) {
+      throw this.providerError(activeProvider, error);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
-
-    // 5. Zero-Cost Autonomous Semantic Fallback Planner
-    // Ensures commands are never dropped with "No plan from model" when external cloud APIs are temporarily exhausted or rate-limited.
-    const fallbackPlan = this.generateSemanticFallbackPlan(userInput, pageContext, historyMessages);
-    if (fallbackPlan) {
-      console.log('[ModelClient] Autonomous Semantic Fallback generated plan:', fallbackPlan.thought);
-      return fallbackPlan;
-    }
-
-    return null;
   }
 
   /**
@@ -736,6 +671,25 @@ JSON Action Plan:
     return null;
   }
 
+  requireActiveProvider() {
+    const provider = this.registry && this.registry.getActiveProvider();
+    if (!provider || !provider.isConfigured()) {
+      const name = provider?.displayName || this.registry?.activeProviderName || 'AI provider';
+      const error = new Error(`${name} is not configured. Configure it in AI settings; no other provider was contacted.`);
+      error.code = 'MODEL_MISSING';
+      throw error;
+    }
+    return provider;
+  }
+
+  providerError(provider, cause) {
+    // Do not expose arbitrary upstream response bodies, prompts, or credentials.
+    console.warn(`[ModelClient] ${provider.name} request failed (${cause?.name || 'Error'}).`);
+    const error = new Error(`${provider.displayName} (${provider.model || 'default model'}) could not complete the request. No other provider was contacted.`);
+    error.code = 'MODEL_FAILED';
+    return error;
+  }
+
   /**
    * Set active AI provider (openai, anthropic, gemini, custom, groq, auto)
    */
@@ -760,8 +714,18 @@ JSON Action Plan:
   /**
    * Dynamically configure credentials for a provider
    */
-  configureProvider(name, config) {
-    return this.registry.configureProvider(name, config);
+  configureProvider(name, config = {}) {
+    const result = this.registry.configureProvider(name, config);
+    // Keep legacy direct-query fields consistent for remaining callers. The
+    // planner itself resolves its selected provider directly from the registry.
+    const fields = name === 'groq' ? ['groqKey', 'groqModel', 'groqUrl']
+      : name === 'mercury' ? ['mercuryKey', 'mercuryModel', 'mercuryUrl'] : null;
+    if (fields) {
+      const provider = this.registry.getProvider(name);
+      [this[fields[0]], this[fields[1]], this[fields[2]]] =
+        [provider.apiKey, provider.model, provider.apiUrl];
+    }
+    return result;
   }
 
   /**
@@ -972,79 +936,27 @@ JSON Action Plan:
    * This path exists so a planner can own its own output shape.
    */
   async queryJSON(prompt, systemPrompt, options = {}) {
-    const history = options.history || [];
+    const provider = this.requireActiveProvider();
+    let timer;
     const timeoutMs = options.timeoutMs || 30000;
-    const timers = [];
-    const errors = [];
-
-    const withTimeout = (promise, label) => Promise.race([
-      promise,
-      new Promise((_, reject) => {
-        const timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
-        if (timer.unref) timer.unref();
-        timers.push(timer);
-      })
-    ]);
-
-    const parseLoose = (text) => {
-      const raw = String(text || '').trim();
-      if (!raw) return null;
+    const controller = new AbortController();
+    try {
+      // chat() returns raw text, unlike plan() which normalizes browser actions.
+      const response = await Promise.race([
+        provider.chat(`${prompt}\n\nReturn one valid JSON object only.`, systemPrompt, { ...options, model: provider.model, signal: controller.signal }),
+        new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('request timed out')); }, timeoutMs); })
+      ]);
+      const raw = String(response || '').trim();
       const start = raw.indexOf('{');
       const end = raw.lastIndexOf('}');
-      if (start < 0) return null;
-      const body = end > start ? raw.slice(start, end + 1) : raw.slice(start);
-      try {
-        return JSON.parse(body);
-      } catch (_) {
-        return null;
-      }
-    };
-
-    try {
-      // 1. Whatever the user made active (OpenAI, Claude, Gemini, custom, Groq).
-      const active = this.registry ? this.registry.getActiveProvider() : null;
-      // Groq has its own raw path below; every other provider returns through
-      // the browser action normaliser, so it is the best-effort fallback.
-      if (active && active.isConfigured() && active.name !== 'groq') {
-        try {
-          const result = await withTimeout(active.plan(prompt, systemPrompt, { history, ...options }), active.displayName || active.name);
-          if (result && typeof result === 'object') return result;
-        } catch (error) {
-          errors.push(`${active.name}: ${error.message}`);
-        }
-      }
-
-      // 2. Groq Cloud, raw (zero-cost default).
-      if (this.groqKey) {
-        try {
-          const text = await this.queryGroq(prompt, history, { systemPrompt, raw: true });
-          const parsed = parseLoose(text);
-          if (parsed) return parsed;
-          errors.push('groq: the reply was not JSON');
-        } catch (error) {
-          errors.push(`groq: ${error.message}`);
-        }
-      }
-
-      // 3. Mercury, raw.
-      if (this.mercuryKey) {
-        try {
-          const text = await this.queryMercury(prompt, history, { systemPrompt, raw: true });
-          const parsed = parseLoose(text);
-          if (parsed) return parsed;
-          errors.push('mercury: the reply was not JSON');
-        } catch (error) {
-          errors.push(`mercury: ${error.message}`);
-        }
-      }
-
-      const failure = new Error(errors.length
-        ? `model call failed — ${errors.join('; ')}`
-        : 'no model provider is configured (add a Groq or Mercury key, or configure a provider in Settings)');
-      failure.code = errors.length ? 'MODEL_FAILED' : 'MODEL_MISSING';
-      throw failure;
+      if (start < 0 || end <= start) throw new Error('provider returned invalid JSON');
+      try { return JSON.parse(raw.slice(start, end + 1)); }
+      catch (_) { throw new Error('provider returned invalid JSON'); }
+    } catch (error) {
+      throw this.providerError(provider, error);
     } finally {
-      for (const timer of timers) clearTimeout(timer);
+      clearTimeout(timer);
+      controller.abort();
     }
   }
 
@@ -1086,35 +998,26 @@ JSON Action Plan:
   }
 
   /**
-   * Conversational chat directly querying the active provider or fallbacks.
+   * Conversational chat using only the selected provider and model.
    * Produces direct human-facing text, NOT JSON action schemas or internal monologue.
    */
   async chat(prompt, systemPrompt = 'You are Adion Copilot, the AI assistant inside Adion Browse. Communicate directly, warmly, and helpfully with the user in natural language.', options = {}) {
-    const activeProvider = this.registry ? this.registry.getActiveProvider() : null;
-    if (activeProvider && activeProvider.isConfigured()) {
-      try {
-        if (typeof activeProvider.chat === 'function') {
-          const res = await activeProvider.chat(prompt, systemPrompt, options);
-          if (res && res.trim()) return res.trim();
-        }
-      } catch (err) {
-        console.warn(`[ModelClient chat] ${activeProvider.displayName} notice:`, err.message);
-      }
+    const provider = this.requireActiveProvider();
+    let timer;
+    const controller = new AbortController();
+    try {
+      const response = await Promise.race([
+        provider.chat(prompt, systemPrompt, { ...options, model: provider.model, signal: controller.signal }),
+        new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('request timed out')); }, 20000); })
+      ]);
+      if (typeof response === 'string' && response.trim()) return response.trim();
+      throw new Error('provider returned an empty response');
+    } catch (error) {
+      throw this.providerError(provider, error);
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
     }
-
-    if (this.groqKey && (!activeProvider || activeProvider.name !== 'groq')) {
-      try {
-        const groqProv = this.registry ? this.registry.getProvider('groq') : null;
-        if (groqProv && typeof groqProv.chat === 'function') {
-          const res = await groqProv.chat(prompt, systemPrompt, options);
-          if (res && res.trim()) return res.trim();
-        }
-      } catch (err) {
-        console.warn('[ModelClient chat] Groq fallback notice:', err.message);
-      }
-    }
-
-    return null;
   }
 
   /**
