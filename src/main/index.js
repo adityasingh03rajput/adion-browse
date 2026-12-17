@@ -220,11 +220,23 @@ async function createWindow() {
   mainWindow.setMaxListeners(50);
 
   // Native keyboard shortcuts for DevTools (F12 / Ctrl+Shift+I)
+  let lastChromeEscAt = 0;
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown') {
       if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
         event.preventDefault();
         if (tabManager) tabManager.toggleDevTools('detach');
+      }
+      // Emergency stop: press Escape twice within one second.
+      if (input.key === 'Escape' && !input.control && !input.alt && !input.shift) {
+        const now = Date.now();
+        if (now - lastChromeEscAt <= 1000 && controlPlane) {
+          event.preventDefault();
+          lastChromeEscAt = 0;
+          controlPlane.emergencyStop('Emergency stop: stopped everything.');
+        } else {
+          lastChromeEscAt = now;
+        }
       }
     }
   });
@@ -330,6 +342,10 @@ async function createWindow() {
   tabManager.tabSwitchedCallback = (tab) => {
     controlPlane.onActiveTabChanged(tab);
   };
+  // Esc twice inside a web page also stops everything (same rule as the chrome window).
+  tabManager.onEmergencyStop = () => {
+    if (controlPlane) controlPlane.emergencyStop('Emergency stop: stopped everything.');
+  };
 
   // Renderer diagnostic relay — receives explicit log() IPC calls from renderer for terminal visibility
   ipcMain.on('renderer:log', (event, msg) => {
@@ -387,6 +403,18 @@ function setupIPC() {
   // Navigation & Tabs
   ipcMain.on('tab-new', (e, url) => {
     tabManager.createTab(url || 'adion://newtab');
+    // A tab the user opens starts a fresh chat session. Old turns are archived
+    // and only shown when the user explicitly asks for chat history.
+    if (controlPlane && controlPlane.runtime) {
+      try {
+        const started = controlPlane.runtime.startNewChatSession('new-tab');
+        if (started && started.success && !started.skipped && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('session:cleared', started);
+        }
+      } catch (err) {
+        console.warn('[Main] New tab session reset notice:', err.message);
+      }
+    }
   });
 
   ipcMain.on('tab-close', (e, id) => {
@@ -534,6 +562,9 @@ function setupIPC() {
     }
     if (key !== undefined) {
       store.setSetting(key, value);
+      if (key === 'preferLocalStt' && controlPlane && controlPlane.runtime && controlPlane.runtime.stt) {
+        controlPlane.runtime.stt.preferLocal = Boolean(value);
+      }
     }
     return store.get('settings');
   });

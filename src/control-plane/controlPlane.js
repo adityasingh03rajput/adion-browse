@@ -118,6 +118,10 @@ class ControlPlane {
     this.runtime.taskModeEnabled = taskModeInit;
     console.log(`[ControlPlane] Gemini Task Mode initialized: ${taskModeInit ? 'ENABLED' : 'DISABLED'}`);
 
+    // Optional on-device speech-to-text preference (audio stays on this computer)
+    const preferLocalStt = store.getSetting('preferLocalStt') === true;
+    if (this.runtime.stt) this.runtime.stt.preferLocal = preferLocalStt;
+
     // Load saved AI Provider configurations and active provider
     try {
       const client = this.runtime.modelClient || this.runtime.model;
@@ -244,6 +248,34 @@ class ControlPlane {
   }
 
   /**
+   * Stop everything the agent is doing right now: the running goal loop,
+   * the desktop (PC) run, pending voice capture and spoken output. Used by
+   * the cancel button, the cancel IPC channel and the Esc-twice shortcut.
+   */
+  emergencyStop(reason = 'Stopped by user') {
+    try {
+      this.runtime.continuousVoice = false;
+      if (this.runtime.audioSession) this.runtime.audioSession.active = false;
+      this.runtime.pendingQueue = [];
+      this.runtime.cancelCurrentTask();
+    } catch (err) {
+      console.warn('[ControlPlane] emergencyStop runtime error:', err.message);
+    }
+    try {
+      if (this.pcEngine && typeof this.pcEngine.stopRun === 'function') {
+        this.pcEngine.stopRun('stopped');
+      }
+    } catch (_) {}
+    try {
+      this.runtime.setState(AgentState.IDLE);
+    } catch (_) {}
+    console.log(`[ControlPlane] Emergency stop: ${reason}`);
+    this.runtime.emit('feedback', { message: reason, level: 'warning' });
+    this.sendToUI('shell:action', { action: 'STOP_VOICE' });
+    return { success: true, reason };
+  }
+
+  /**
    * Register IPC communication endpoints for the browser UI
    */
   registerIPCHandlers() {
@@ -270,6 +302,12 @@ class ControlPlane {
       this.runtime.processAudioStreamChunk(audioChunk);
     });
 
+    // Streaming partial transcript from the renderer STT preview. Used only
+    // to judge whether the spoken phrase is complete (no action is run).
+    ipcMain.on('agent:voice-partial', (event, text) => {
+      this.runtime.handlePartialTranscript(text);
+    });
+
     // Voice stream finished / speech transcript delivered
     ipcMain.handle(IPCChannels.AGENT_VOICE_STREAM_STOP, async (event, transcript) => {
       const result = await this.runtime.stopAudioSession(transcript);
@@ -279,10 +317,9 @@ class ControlPlane {
       return { success: true, ...result };
     });
 
-    // Cancel active agent task
+    // Cancel active agent task: really stops the running goal loop and desktop run.
     ipcMain.on(IPCChannels.AGENT_CANCEL_TASK, () => {
-      this.runtime.setState(AgentState.IDLE);
-      this.runtime.emit('feedback', { message: 'Agent task cancelled', level: 'warning' });
+      this.emergencyStop('Agent task cancelled');
     });
 
     // Context-Aware Page Extraction & Page Sharing (Chrome Gemini Architecture)
@@ -424,9 +461,15 @@ class ControlPlane {
     });
 
     ipcMain.handle('session:clear', () => {
-      const res = this.runtime.sessionManager.clearSession();
+      const res = this.runtime.clearSession();
       this.sendToUI('session:cleared', res);
       return res;
+    });
+
+    ipcMain.handle('session:new-session', () => {
+      const started = this.runtime.startNewChatSession('new-session');
+      this.sendToUI('session:cleared', started);
+      return this.runtime.sessionManager.getHistory();
     });
 
     ipcMain.handle('session:send-chat', async (event, message) => {
@@ -513,7 +556,7 @@ class ControlPlane {
 
     ipcMain.handle('jarvis:clear-session', () => {
       if (this.runtime.jarvisSession) {
-        this.runtime.jarvisSession.clearSession();
+        this.runtime.clearSession();
         return { success: true, message: 'Jarvis session cleared' };
       }
       return { success: false, message: 'Jarvis session not initialized' };

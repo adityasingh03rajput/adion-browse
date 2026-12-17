@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Adion Browse - Browser UI Prototype</title>
+  <script>try{var __t=localStorage.getItem("adion-theme");document.documentElement.dataset.theme=(__t==="light"||__t==="dark")?__t:"dark";}catch(e){document.documentElement.dataset.theme="dark";}</script>
+  <style>
+    :root {
+      --bg: #0a0d11;
+      --bg-2: #131619;
+      --bg-3: #1a1d24;
+      --bg-elev: #202329;
+      --ghost-blue: #a0d8ff;
+      --ghost-blue-bright: #c0e8ff;
+      --ghost-blue-dark: #5aa8d4;
+      --ghost-aqua: #5fd9d0;
+      --ghost-aqua-bright: #7fe8e0;
+      --ghost-aqua-dark: #3ba89f;
+      --grad: linear-gradient(135deg, #a0d8ff 0%, #5fd9d0 100%);
+      --grad-accent: linear-gradient(135deg, #c0e8ff 0%, #20e8e0 100%);
+      --text: #f0f4f8;
+      --text-2: #b8c5d6;
+      --muted: #7a8699;
+      --border: rgba(160,216,255,0.12);
+      --border-strong: rgba(160,216,255,0.25);
+      --glow: 0 0 20px rgba(160,216,255,0.35);
+      --glow-mid: 0 0 28px rgba(0,191,224,0.5);
+      --radius: 10px;
+      --radius-sm: 6px;
+    }
+    [data-theme="light"] {
+      --bg: #f5f7fa;
+      --bg-2: #ffffff;
+      --bg-3: #eef2f7;
+      --bg-elev: #e2e8f0;
+      --ghost-blue: #3b82f6;
+      --ghost-blue-bright: #2563eb;
+      --ghost-blue-dark: #1d4ed8;
+      --ghost-aqua: #0891b2;
+      --ghost-aqua-bright: #0e7490;
+      --ghost-aqua-dark: #155e75;
+      --grad: linear-gradient(135deg, #3b82f6 0%, #0891b2 100%);
+      --grad-accent: linear-gradient(135deg, #2563eb 0%, #0e7490 100%);
+      --text: #0f172a;
+      --text-2: #334155;
+      --muted: #64748b;
+      --border: rgba(59,130,246,0.18);
+      --border-strong: rgba(59,130,246,0.35);
+      --glow: 0 0 20px rgba(59,130,246,0.25);
+      --glow-mid: 0 0 28px rgba(8,145,178,0.35);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; }
+    body { font-family: "Segoe UI", system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); overflow: hidden; }
+
+    .window { display: flex; flex-direction: column; height: 100vh; background: var(--bg); }
+
+    /* Title bar */
+    .titlebar {
+      height: 30px;
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 0 12px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .titlebar .brand { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-weight: 500; }
+    .titlebar .brand .orb { width: 12px; height: 12px; border-radius: 50%; background: var(--grad); box-shadow: 0 0 8px rgba(160,216,255,0.5); }
+    .win-controls { display: flex; gap: 0; }
+    .win-btn { width: 46px; height: 30px; display: grid; place-items: center; background: transparent; border: none; color: var(--muted); cursor: pointer; transition: background 0.15s; }
+    .win-btn:hover { background: rgba(160,216,255,0.08); color: var(--text); }
+    .win-btn.close:hover { background: #ef4444; color: #fff; }
+
+    /* Tab strip */
+    .tabstrip {
+      height: 36px;
+      display: flex; align-items: flex-end;
+      padding: 0 8px 0 8px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      gap: 2px;
+    }
+    .tab {
+      display: flex; align-items: center; gap: 8px;
+      height: 32px;
+      min-width: 120px; max-width: 220px;
+      padding: 0 10px;
+      background: var(--bg-3);
+      border: 1px solid transparent;
+      border-bottom: none;
+      border-radius: 8px 8px 0 0;
+      color: var(--text-2);
+      font-size: 12px;
+      cursor: pointer;
+      position: relative;
+      transition: all 0.15s ease;
+    }
+    .tab:hover { background: var(--bg-elev); }
+    .tab.active {
+      background: var(--bg);
+      color: var(--text);
+      border-color: var(--border);
+      box-shadow: 0 -2px 0 0 var(--ghost-blue) inset;
+    }
+    .tab .favicon { width: 14px; height: 14px; border-radius: 3px; background: var(--bg-2); display: grid; place-items: center; font-size: 9px; color: var(--ghost-blue); flex-shrink: 0; }
+    .tab .title { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .tab .close { width: 16px; height: 16px; display: grid; place-items: center; border-radius: 4px; color: var(--muted); opacity: 0; transition: opacity 0.15s; }
+    .tab:hover .close, .tab.active .close { opacity: 1; }
+    .tab .close:hover { background: rgba(160,216,255,0.12); color: var(--ghost-aqua); }
+    .newtab-btn {
+      width: 28px; height: 28px;
+      display: grid; place-items: center;
+      background: transparent;
+      border: 1px dashed var(--border-strong);
+      border-radius: 6px;
+      color: var(--muted);
+      cursor: pointer;
+      margin-bottom: 4px;
+      transition: all 0.15s;
+    }
+    .newtab-btn:hover { border-color: var(--ghost-aqua); color: var(--ghost-aqua); background: rgba(95,217,208,0.06); }
+    .newtab-btn svg { width: 14px; height: 14px; }
+
+    /* Toolbar */
+    .toolbar {
+      height: 40px;
+      display: flex; align-items: center; gap: 8px;
+      padding: 0 10px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .nav-group { display: flex; gap: 2px; }
+    .nav-btn {
+      width: 30px; height: 30px;
+      display: grid; place-items: center;
+      background: transparent;
+      border: 1px solid transparent;
+      border-radius: var(--radius-sm);
+      color: var(--text-2);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .nav-btn:hover { background: rgba(160,216,255,0.08); color: var(--ghost-aqua); box-shadow: inset 0 0 8px rgba(160,216,255,0.15); }
+    .nav-btn:disabled { opacity: 0.35; cursor: default; }
+    .nav-btn svg { width: 16px; height: 16px; }
+
+    .omnibox {
+      flex: 1;
+      display: flex; align-items: center; gap: 8px;
+      height: 30px;
+      padding: 0 12px;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      border-radius: 15px;
+      transition: all 0.15s ease;
+    }
+    .omnibox:focus-within { border-color: var(--ghost-aqua); box-shadow: 0 0 0 3px rgba(160,216,255,0.12), var(--glow-mid); background: rgba(0,191,224,0.06); }
+    .omnibox .sec { color: var(--ghost-aqua); display: grid; place-items: center; }
+    .omnibox .sec svg { width: 13px; height: 13px; }
+    .omnibox input { flex: 1; background: transparent; border: none; outline: none; color: var(--text); font-size: 13px; }
+    .omnibox input::placeholder { color: var(--muted); }
+    .omnibox .right { display: flex; gap: 4px; align-items: center; }
+    .omnibox .right button { width: 22px; height: 22px; display: grid; place-items: center; background: transparent; border: none; color: var(--muted); cursor: pointer; border-radius: 4px; }
+    .omnibox .right button:hover { color: var(--ghost-aqua); background: rgba(160,216,255,0.08); }
+    .omnibox .right button svg { width: 13px; height: 13px; }
+
+    .toolbar-right { display: flex; gap: 4px; align-items: center; }
+    .icon-btn { width: 30px; height: 30px; display: grid; place-items: center; background: transparent; border: 1px solid transparent; border-radius: var(--radius-sm); color: var(--text-2); cursor: pointer; transition: all 0.15s; position: relative; }
+    .icon-btn:hover { background: rgba(160,216,255,0.08); color: var(--ghost-aqua); }
+    .icon-btn svg { width: 16px; height: 16px; }
+    .shield-badge { position: absolute; top: 2px; right: 2px; min-width: 12px; height: 12px; padding: 0 3px; background: var(--grad); color: #0a0d11; font-size: 8px; font-weight: 700; border-radius: 6px; display: grid; place-items: center; }
+    .ask-btn { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; background: var(--grad); color: #0a0d11; border: none; border-radius: var(--radius-sm); font-weight: 600; font-size: 12px; cursor: pointer; box-shadow: 0 0 12px rgba(160,216,255,0.35); transition: all 0.15s; }
+    .ask-btn:hover { background: var(--grad-accent); transform: translateY(-1px); box-shadow: var(--glow-mid); }
+    .ask-btn svg { width: 14px; height: 14px; }
+    .profile { width: 26px; height: 26px; border-radius: 50%; background: var(--grad); display: grid; place-items: center; color: #0a0d11; font-weight: 700; font-size: 12px; cursor: pointer; }
+
+    /* Bookmarks bar */
+    .bookmarks {
+      height: 28px;
+      display: flex; align-items: center; gap: 4px;
+      padding: 0 10px;
+      background: var(--bg-2);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+      font-size: 11px;
+    }
+    .bookmark { display: flex; align-items: center; gap: 6px; padding: 3px 8px; border-radius: 4px; color: var(--text-2); cursor: pointer; transition: background 0.15s; }
+    .bookmark:hover { background: rgba(160,216,255,0.08); color: var(--ghost-aqua); }
+    .bookmark .ico { width: 12px; height: 12px; }
+
+    /* Content */
+    .content { flex: 1; position: relative; background: var(--bg); overflow: hidden; }
+    .webview { position: absolute; inset: 0; display: grid; place-items: center; }
+    .webview-card { padding: 24px 32px; background: var(--bg-2); border: 1px solid var(--border); border-radius: var(--radius); text-align: center; box-shadow: 0 10px 30px rgba(0,0,0,0.4); }
+    .webview-card h2 { font-size: 18px; margin-bottom: 6px; }
+    .webview-card p { color: var(--muted); font-size: 12px; }
+
+    /* Status bar */
+    .statusbar { height: 22px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; background: var(--bg-2); border-top: 1px solid var(--border); font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .statusbar .left { display: flex; gap: 12px; align-items: center; }
+    .statusbar .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ghost-aqua); box-shadow: 0 0 6px var(--ghost-aqua); }
+
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: rgba(160,216,255,0.15); border-radius: 4px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(160,216,255,0.3); }
+  </style>
+</head>
+<body>
+  <div class="window">
+    <!-- Title bar -->
+    <div class="titlebar">
+      <div class="brand"><span class="orb"></span> Adion Browse</div>
+      <div class="win-controls">
+        <button class="win-btn" title="Minimize">─</button>
+        <button class="win-btn" title="Maximize">□</button>
+        <button class="win-btn close" title="Close">✕</button>
+      </div>
+    </div>
+
+    <!-- Tab strip -->
+    <div class="tabstrip">
+      <div class="tab active">
+        <div class="favicon">A</div>
+        <div class="title">New Tab</div>
+        <div class="close">✕</div>
+      </div>
+      <div class="tab">
+        <div class="favicon" style="color:#b8c5d6;">G</div>
+        <div class="title">GitHub - Where the world builds software</div>
+        <div class="close">✕</div>
+      </div>
+      <div class="tab">
+        <div class="favicon" style="color:#ef4444;">Y</div>
+        <div class="title">YouTube</div>
+        <div class="close">✕</div>
+      </div>
+      <button class="newtab-btn" title="New tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg></button>
+    </div>
+
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <div class="nav-group">
+        <button class="nav-btn" title="Back"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg></button>
+        <button class="nav-btn" title="Forward"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg></button>
+        <button class="nav-btn" title="Reload"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg></button>
+        <button class="nav-btn" title="Home"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path><polyline points="9 22 9 12 15 12 15 22"></polyline></svg></button>
+      </div>
+
+      <div class="omnibox">
+        <span class="sec"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg></span>
+        <input type="text" placeholder="Search or type a URL" value="adion.browse/new">
+        <div class="right">
+          <button title="Bookmark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon></svg></button>
+          <button title="Shields"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path></svg></button>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <button class="icon-btn" title="Extensions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19.439 7.85c-.049.322.059.648.289.878l1.568 1.568c.47.47.706 1.087.706 1.704s-.235 1.233-.706 1.704l-1.611 1.611a.98.98 0 0 1-.837.276c-.47-.07-.802-.48-.968-.925a2.501 2.501 0 1 0-3.214 3.214c.446.166.855.497.925.968a.979.979 0 0 1-.276.837l-1.61 1.61a2.404 2.404 0 0 1-1.705.707 2.402 2.402 0 0 1-1.704-.706l-1.568-1.568a1.026 1.026 0 0 0-.877-.29c-.493.074-.84.504-1.02.968a2.5 2.5 0 1 1-3.237-3.237c.464-.18.894-.527.967-1.02a1.026 1.026 0 0 0-.289-.877l-1.568-1.568A2.402 2.402 0 0 1 1.998 12c0-.617.236-1.234.706-1.704L4.23 8.77c.24-.24.581-.353.917-.303.515.077.877.528 1.073 1.01a2.5 2.5 0 1 0 3.259-3.259c-.482-.196-.933-.558-1.01-1.073-.05-.336.062-.676.303-.917l1.525-1.525A2.402 2.402 0 0 1 12 1.998c.617 0 1.234.236 1.704.706l1.568 1.568c.23.23.556.338.877.29.493-.074.84-.504 1.02-.968a2.5 2.5 0 1 1 3.237 3.237c-.464.18-.894.527-.967 1.02Z"/></svg><span class="shield-badge">12</span></button>
+        <button class="ask-btn"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2C12 6.627 6.627 12 0 12C6.627 12 12 17.373 12 24C12 17.373 17.373 12 24 12C17.373 12 12 6.627 12 2Z"/></svg> Ask Adion</button>
+        <button class="icon-btn" id="themeToggle" title="Toggle theme"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M2 12h2M20 12h2M6.34 17.66l-1.42 1.42M19.66 6.34l-1.42 1.42"/></svg></button>
+        <div class="profile">A</div>
+        <button class="icon-btn" title="Menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1"></circle><circle cx="12" cy="5" r="1"></circle><circle cx="12" cy="19" r="1"></circle></svg></button>
+      </div>
+    </div>
+
+    <!-- Bookmarks bar -->
+    <div class="bookmarks">
+      <div class="bookmark"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"></path></svg> Bookmarks</div>
+      <div class="bookmark"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg> Web</div>
+      <div class="bookmark"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 19c-5 1.5-5-2.5-7-3m14 6v-3.87a3.37 3.37 0 0 0-.94-2.61c3.14-.35 6.44-1.54 6.44-7A5.44 5.44 0 0 0 20 4.77 5.07 5.07 0 0 0 19.91 1S18.73.65 16 2.48a13.38 13.38 0 0 0-7 0C6.27.65 5.09 1 5.09 1A5.07 5.07 0 0 0 5 4.77a5.44 5.44 0 0 0-1.5 3.78c0 5.42 3.3 6.61 6.44 7A3.37 3.37 0 0 0 9 18.13V22"></path></svg> GitHub</div>
+      <div class="bookmark"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22.54 6.42a2.78 2.78 0 0 0-1.94-2C18.88 4 12 4 12 4s-6.88 0-8.6.46a2.78 2.78 0 0 0-1.94 2A29 29 0 0 0 1 11.75a29 29 0 0 0 .46 5.33A2.78 2.78 0 0 0 3.4 19c1.72.46 8.6.46 8.6.46s6.88 0 8.6-.46a2.78 2.78 0 0 0 1.94-2 29 29 0 0 0 .46-5.25 29 29 0 0 0-.46-5.33z"></path><polygon points="9.75 15.02 15.5 11.75 9.75 8.48 9.75 15.02"></polygon></svg> YouTube</div>
+    </div>
+
+    <!-- Content -->
+    <div class="content">
+      <div class="webview">
+        <div class="webview-card">
+          <h2>adion.browse/new</h2>
+          <p>Web content renders here. Full browser UI, minimal accents.</p>
+        </div>
+      </div>
+    </div>
+
+    <!-- Status bar -->
+    <div class="statusbar">
+      <div class="left"><span class="dot"></span><span>Ready</span><span>Shields: 12 blocked</span></div>
+      <div>Adion Browse</div>
+    </div>
+  </div>
+<script>
+    (function(){
+      var root = document.documentElement;
+      var btn = document.getElementById('themeToggle');
+      function apply(t){ root.setAttribute('data-theme', t); try{ localStorage.setItem('adion-theme', t);}catch(e){} }
+      var saved = null; try{ saved = localStorage.getItem('adion-theme'); }catch(e){}
+      apply(saved === 'light' ? 'light' : 'dark');
+      btn.addEventListener('click', function(){
+        apply(root.getAttribute('data-theme') === 'light' ? 'dark' : 'light');
+      });
+    })();
+  </script>
+</body>
+</html>

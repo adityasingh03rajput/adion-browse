@@ -62,6 +62,12 @@ const ActionType = {
   MODIFY_DOM: 'MODIFY_DOM',
   INSPECT_ELEMENT: 'INSPECT_ELEMENT',
 
+  // Live Browser Telemetry (read-only model awareness)
+  GET_TABS: 'GET_TABS',
+  GET_CONSOLE_LOGS: 'GET_CONSOLE_LOGS',
+  GET_NETWORK_LOGS: 'GET_NETWORK_LOGS',
+  GET_PERFORMANCE_METRICS: 'GET_PERFORMANCE_METRICS',
+
   // Local System & Terminal Bridge
   TERMINAL_EXEC: 'TERMINAL_EXEC',
 

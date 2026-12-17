@@ -64,6 +64,7 @@ contextBridge.exposeInMainWorld('adionAPI', {
     sendCommand: (commandText) => ipcRenderer.invoke('agent:send-command', commandText),
     startVoice: (mode) => ipcRenderer.send('agent:voice-start', mode),
     sendVoiceChunk: (audioBuffer) => ipcRenderer.send('agent:voice-data', audioBuffer),
+    sendVoicePartial: (text) => ipcRenderer.send('agent:voice-partial', text),
     stopVoice: (transcript) => ipcRenderer.invoke('agent:voice-stop', transcript),
     cancelTask: () => ipcRenderer.send('agent:cancel-task'),
     onStateChange: (callback) => ipcRenderer.on('agent:state-change', (e, data) => callback(data)),
@@ -110,6 +111,7 @@ contextBridge.exposeInMainWorld('adionAPI', {
   session: {
     getHistory: () => ipcRenderer.invoke('session:get-history'),
     clearSession: () => ipcRenderer.invoke('session:clear'),
+    newSession: () => ipcRenderer.invoke('session:new-session'),
     sendChat: (message) => ipcRenderer.invoke('session:send-chat', message),
     onUpdated: (callback) => ipcRenderer.on('session:updated', (e, data) => callback(data)),
     onCleared: (callback) => ipcRenderer.on('session:cleared', (e, data) => callback(data)),

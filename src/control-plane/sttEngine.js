@@ -10,6 +10,8 @@ class STTEngine {
   constructor(options = {}) {
     this.whisperEndpoint = options.whisperEndpoint || 'http://127.0.0.1:8080/inference';
     this.sampleRate = 16000;
+    // When true, try the on-device Whisper server first so audio stays local.
+    this.preferLocal = options.preferLocal === true;
     // Voice-garble fix: the acoustic guesser must NEVER invent a command from
     // noise/silence. Default OFF — Whisper silence returns '' instead.
     // Enable only for offline demos: new STTEngine({ acousticFallback: true }).
@@ -28,8 +30,21 @@ class STTEngine {
 
     let rawTranscript = '';
 
-    // 1. High-Performance Whisper-Large-v3-Turbo
-    if (config.groqApiKey) {
+    // 1. On-device Whisper first when the user prefers local speech (privacy).
+    // Only the literal loopback endpoint is used; if it is not running, the
+    // normal cloud/local order below still applies.
+    if (this.preferLocal) {
+      try {
+        const localFirst = await this.queryLocalWhisper(pcmBuffer);
+        if (localFirst && localFirst.trim()) {
+          console.log(`[STTEngine] Local Whisper (preferred) transcribed: "${localFirst}"`);
+          rawTranscript = localFirst.trim();
+        }
+      } catch (_) {}
+    }
+
+    // 2. High-Performance Whisper-Large-v3-Turbo on Groq
+    if (!rawTranscript && config.groqApiKey) {
       try {
         const groqText = await this.queryGroqWhisper(pcmBuffer);
         if (groqText && groqText.trim()) {
@@ -41,7 +56,7 @@ class STTEngine {
       }
     }
 
-    // 2. Try local Whisper.cpp HTTP endpoint if running
+    // 3. Try local Whisper.cpp HTTP endpoint if running
     if (!rawTranscript) {
       try {
         const whisperResult = await this.queryLocalWhisper(pcmBuffer);
@@ -54,7 +69,7 @@ class STTEngine {
       }
     }
 
-    // 3. Fast Acoustic & Phonetic Pattern Matcher (GATED — see constructor).
+    // 4. Fast Acoustic & Phonetic Pattern Matcher (GATED — see constructor).
     // Previously this ALWAYS invented a command ('scroll down', 'open youtube',
     // ...) from any noise/silence whenever Whisper came back empty. Now it only
     // runs when explicitly enabled AND the audio is loud enough to be speech.
@@ -100,7 +115,11 @@ class STTEngine {
       /browser\s+voice\s+commands/i,
       /web\s+search,\s+page\s+navigation/i,
       /page\s+navigation,\s+and\s+tab\s+management/i,
-      /tab\s+management\./i
+      /tab\s+management\./i,
+      // Whisper echoes its prompt or emits lead-in fragments on weak audio
+      // (e.g. "The user...", "Here are"). These are never user commands.
+      /^(?:the\s+)?(?:user|speaker|assistant)\b/i,
+      /^here\s+(?:are|is)\b[\s.!?\u2026]*$/i
     ];
 
     for (const pat of hallucinationPatterns) {
@@ -179,6 +198,12 @@ class STTEngine {
       .replace(/\bswitch\s+(?:to\s+)?tap\b/gi, 'switch tab')
       .replace(/\bthe\s+tap\b/gi, 'the tab')
       .replace(/\bthis\s+tap\b/gi, 'this tab');
+
+    // D. Strip stray Latin diacritics from Whisper output (e.g. "Sálmán" -> "Salman")
+    // without touching Indic combining marks.
+    try {
+      text = text.normalize('NFD').replace(/([A-Za-z])\p{M}+/gu, '$1').normalize('NFC');
+    } catch (_) {}
 
     return text.trim();
   }
@@ -342,6 +367,15 @@ class STTEngine {
    * Attempt transcription against a local Whisper server
    */
   async queryLocalWhisper(pcmBuffer) {
+    // Privacy guard: the preferred on-device path may only call loopback.
+    if (this.preferLocal) {
+      let host = '';
+      try { host = new URL(this.whisperEndpoint).hostname; } catch (_) {}
+      if (!['127.0.0.1', 'localhost', '::1', '[::1]'].includes(host)) {
+        console.warn('[STTEngine] preferLocal ignored: Whisper endpoint is not a loopback address');
+        return '';
+      }
+    }
     const wavBuffer = this.createWavBuffer(pcmBuffer);
     const controller = new AbortController();
     // Voice-garble fix: the old fixed 600ms aborted every real utterance

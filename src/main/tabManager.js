@@ -21,6 +21,7 @@ class TabManager {
     this.isSidePanelOpen = false;
     this.sidePanelWidth = 380;
     this.getProfilePartition = null; // () => partition string, set by main process
+    this.tabListeners = []; // callbacks invoked with each newly created tab (telemetry/observers)
 
     // Handle window resize & state transitions (maximize, unmaximize, restore, fullscreen)
     const updateBounds = () => {
@@ -34,6 +35,13 @@ class TabManager {
     this.mainWindow.on('restore', updateBounds);
     this.mainWindow.on('enter-full-screen', updateBounds);
     this.mainWindow.on('leave-full-screen', updateBounds);
+  }
+
+  /** Register a callback invoked whenever a new tab is created. */
+  addTabListener(fn) {
+    if (typeof fn === 'function' && !this.tabListeners.includes(fn)) {
+      this.tabListeners.push(fn);
+    }
   }
 
   getBounds() {
@@ -214,6 +222,9 @@ class TabManager {
     };
 
     this.tabs.set(id, tab);
+    for (const listener of this.tabListeners) {
+      try { listener(tab); } catch (_) {}
+    }
 
     // Setup WebContents handlers
     const wc = view.webContents;
@@ -276,11 +287,24 @@ class TabManager {
     });
 
     // Keyboard shortcut handler for DevTools from within page webContents
+    let lastEscInPageAt = 0;
     const beforeInputHandler = (event, input) => {
       if (input.type === 'keyDown') {
         if (input.key === 'F12' || (input.control && input.shift && input.key.toLowerCase() === 'i')) {
           event.preventDefault();
           this.toggleDevTools('detach');
+        }
+        // Emergency stop: Escape twice within one second. The page still sees
+        // the first Escape; the second one is consumed to stop the agent.
+        if (input.key === 'Escape' && !input.control && !input.alt && !input.shift) {
+          const now = Date.now();
+          if (now - lastEscInPageAt <= 1000) {
+            lastEscInPageAt = 0;
+            event.preventDefault();
+            if (typeof this.onEmergencyStop === 'function') this.onEmergencyStop();
+          } else {
+            lastEscInPageAt = now;
+          }
         }
       }
     };
@@ -703,6 +727,10 @@ class TabManager {
 
   getActiveTab() {
     return this.tabs.get(this.activeTabId);
+  }
+
+  getAllTabs() {
+    return Array.from(this.tabs.values());
   }
 
   /** Close every tab (used when switching browser profiles). */

@@ -342,6 +342,26 @@
           </div>
         </div>
         <div class="settings-group">
+          <label class="settings-label">Voice Input Privacy</label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="settingPreferLocalStt">
+            <span>Prefer on-device speech-to-text (local Whisper server)</span>
+          </label>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+            Tries a local Whisper server on http://127.0.0.1:8080/inference first, so your audio stays on this computer. Falls back to cloud speech-to-text when the local server is not running. The spoken text still goes to your chosen model.
+          </div>
+        </div>
+        <div class="settings-group">
+          <label class="settings-label">Spoken Replies (Voice Output)</label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="settingVoiceTts">
+            <span>Read final agent replies aloud with the system voice</span>
+          </label>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+            Off by default. When on, new speech from you stops the voice at once so you can interrupt. Short status steps are not spoken.
+          </div>
+        </div>
+        <div class="settings-group">
           <label class="settings-label">AI Model & Custom API Providers</label>
           <div style="display:flex; align-items:center; justify-content:space-between; margin-top:6px;">
             <span style="font-size: 12px; color: var(--text-muted);">Configure Custom endpoints (DeepSeek, Ollama, OpenRouter) and API keys</span>
@@ -1063,6 +1083,7 @@
   <!-- Scripts -->
   <script src="theme.js"></script>
   <script src="adionReflex.js"></script>
+  <script src="ttsHelper.js"></script>
   <script src="app.js"></script>
 </body>
 

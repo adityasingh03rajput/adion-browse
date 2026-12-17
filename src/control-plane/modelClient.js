@@ -1,7 +1,7 @@
 const config = require('./config');
 const { ActionType } = require('./protocol');
 const ProviderRegistry = require('./providers/providerRegistry');
-const { buildConversationMessages, coalesceMessages } = require('./conversationWindow');
+const { buildConversationMessages, coalesceMessages, isContextOverflowError } = require('./conversationWindow');
 const { parsePlanResponse } = require('./actionPlan');
 
 /**
@@ -67,6 +67,10 @@ You are an autonomous web agent designed to help users navigate, interact with, 
 - INPUT_TEXT: type(selector, text, clear?: boolean) - type into form field
 - TOGGLE_DEVTOOLS / FOCUS_PAGE / FOCUS_DEVTOOLS: devtools control
 - DEVTOOLS_SWITCH_PANEL: switch to console|elements|network|sources|application
+- GET_TABS: {} - list every open tab (index, title, URL, active/loading state)
+- GET_CONSOLE_LOGS: {limit?, level?} - read recent page console messages (log/warn/error)
+- GET_NETWORK_LOGS: {limit?, filter?, failedOnly?} - read recent network requests, status codes and failures
+- GET_PERFORMANCE_METRICS: {} - measure live page load timing, resources, DOM size and JS heap
 - SWITCH_TAB: switch to tab by title, domain, or index
 - OPEN_SETTINGS / OPEN_HISTORY / OPEN_BOOKMARKS / TOGGLE_BOOKMARK: browser UI
 - OPEN_DASHBOARD / SHOW_METRICS_OVERLAY: telemetry
@@ -223,6 +227,7 @@ Use this JSON schema:
 - Output RAW JSON ONLY - no markdown fences, no prose
 - "thought" is internal reasoning.
 - "response" is the direct, conversational, human-facing reply to the user.
+- "response" may be read aloud by text-to-speech: keep it short (1-2 sentences), plain text, and easy to say. No markdown tables, no raw URLs, no emoji, and no code unless the user asked for them.
 - FOR GREETINGS AND CHAT (e.g. "hi", "hello", "hey", "how are you", general questions):
   * Set "actions": []
   * Set "goalAccomplished": true
@@ -246,7 +251,7 @@ Use this JSON schema:
   /**
    * Plan browser actions for a natural language command using Groq, Mercury, or Local model
    */
-  async planActions(userInput, pageContext = {}, conversationHistory = []) {
+  async planActions(userInput, pageContext = {}, conversationHistory = [], options = {}) {
     let elementsInfo = '';
     if (Array.isArray(pageContext.buttons) && pageContext.buttons.length > 0) {
       elementsInfo += `\n- Visible Interactive Buttons: ${rankButtonsByOverlap(pageContext.buttons, userInput).slice(0, 25).join(', ')}`;
@@ -271,14 +276,36 @@ Use this JSON schema:
       elementsInfo += `\n- Recently Modified Element: ${pageContext.lastDOMSelector}`;
     }
     if (pageContext.pageText && pageContext.isShared !== false) {
-      elementsInfo += `\n- Shared Page Content (Active Page):\n${pageContext.pageText.slice(0, 600)}`;
+      elementsInfo += `\n- Shared Page Content (Active Page):\n${pageContext.pageText.slice(0, 1200)}`;
     }
 
-    // Recent Conversation History: bounded character & turn budget for minimal token consumption
-    const historyMessages = buildConversationMessages(conversationHistory, {
-      maxChars: 4000,
-      maxTurns: 12
+    // Provider-aware context budget: derive the history window from the active
+    // model's context size instead of one hardcoded small window.
+    const activeProviderForBudget = this.registry ? this.registry.getActiveProvider() : null;
+    const budget = (activeProviderForBudget && typeof activeProviderForBudget.getContextBudget === 'function')
+      ? activeProviderForBudget.getContextBudget()
+      : { maxContextTokens: 32768, reservedOutputTokens: 2048 };
+    const availableTokens = Math.max(2048, budget.maxContextTokens - (budget.reservedOutputTokens || 2048));
+    const historyTokenBudget = Math.max(600, Math.min(6000, Math.floor(availableTokens * 0.15)));
+    const buildHistory = (tokenBudget, turnCap) => buildConversationMessages(conversationHistory, {
+      maxTokens: tokenBudget,
+      maxTurns: turnCap,
+      maxChars: options.maxChars || 24000
     });
+    const historyMessages = buildHistory(historyTokenBudget, options.maxTurns || 40);
+
+    // Live browser telemetry block injected by the runtime (tabs, performance,
+    // network, console). Treated as untrusted observation data.
+    const systemContextSection = pageContext.systemContext
+      ? `\n${String(pageContext.systemContext)}\n`
+      : (this.contextProvider && typeof this.contextProvider.getPromptSection === 'function'
+          ? `\n${this.contextProvider.getPromptSection(userInput, pageContext)}\n`
+          : '');
+
+    let pastHistorySection = '';
+    if (pageContext.pastSessionHistory) {
+      pastHistorySection = `\n[PAST CHAT HISTORY — USER EXPLICITLY ASKED]:\nThe user explicitly asked about earlier chat history. Answer from this saved history. Do not start browsing actions unless the user also asked for a new action.\n${String(pageContext.pastSessionHistory).slice(0, 8000)}\n`;
+    }
 
     let computerUseSection = '';
     if (pageContext.isComputerUse || pageContext.terminal) {
@@ -340,14 +367,27 @@ Use this JSON schema:
 ${sk.instructions || ''}\n`;
     }
 
+    const now = new Date();
+    let localTimeText = '';
+    try {
+      localTimeText = now.toLocaleString(undefined, {
+        weekday: 'short', year: 'numeric', month: 'short', day: 'numeric',
+        hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'short'
+      });
+    } catch (_) {
+      localTimeText = now.toString();
+    }
+
     const prompt = `
 Current Active Page:
 - URL: ${pageContext.url || 'adion://newtab'}
-- Title: ${pageContext.title || 'New Tab'}${elementsInfo}
-${openTabsSection}${computerUseSection}${completedPrefixSection}${entityContextSection}${activeSkillSection}
+- Title: ${pageContext.title || 'New Tab'}
+- Local Date & Time: ${localTimeText}${elementsInfo}
+${systemContextSection}${pastHistorySection}${openTabsSection}${computerUseSection}${completedPrefixSection}${entityContextSection}${activeSkillSection}
 User Command: "${userInput}"
 
 Conversational & Goal Execution Instructions:
+- TIME AWARENESS: "Local Date & Time" above is the current local clock when this plan is made. Use it for clock/date questions, relative dates ("today", "tomorrow", "in 10 minutes"), and any task that depends on the current time.
 - Maintain conversational memory across turns. When the user says "it", "this", "that", "them", "open it", "click it", or asks a follow-up, resolve the reference using the Recent Conversation History and Current Active Page.
 - Never output generic search queries for pronouns like "it". Instead, target the specific item, search result, link, or entity discussed.
 - Do NOT Brave-search a follow-up section (messages/inbox/DMs/profile/settings/history). If Current Active Page is a site, stay on that site: CLICK_SELECTOR the matching button or NAVIGATE to that site's section URL.
@@ -408,10 +448,19 @@ JSON Action Plan:
     if (activeProvider && activeProvider.isConfigured()) {
       try {
         console.log(`[ModelClient] Querying active provider: ${activeProvider.displayName} (${activeProvider.model})...`);
-        const result = await Promise.race([
-          activeProvider.plan(prompt, this.systemPrompt, { history: historyMessages }),
+        const callActive = (hist) => Promise.race([
+          activeProvider.plan(prompt, this.systemPrompt, { history: hist }),
           new Promise((_, rej) => setTimeout(() => rej(new Error('provider timeout 20s')), 20000)),
         ]);
+        let result;
+        try {
+          result = await callActive(historyMessages);
+        } catch (overflowErr) {
+          if (!isContextOverflowError(overflowErr)) throw overflowErr;
+          console.warn('[ModelClient] Context overflow detected; compacting history and retrying once...');
+          const compactHistory = buildHistory(Math.max(300, Math.floor(historyTokenBudget / 2)), Math.min(8, options.maxTurns || 8));
+          result = await callActive(compactHistory);
+        }
         if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
           if (!Array.isArray(result.actions)) result.actions = [];
           if (result.actions.length > 0) {
@@ -764,6 +813,8 @@ JSON Action Plan:
 
     const maxRetries = zeroCostModelCandidates.length;
     const baseDelayMs = 400;
+    // Total time budget for all candidate attempts and backoff waits.
+    const deadline = Date.now() + (Number(options.deadlineMs) > 0 ? Number(options.deadlineMs) : 20000);
     let lastError = null;
 
     // All candidates cooling down after rate limits: wait briefly for the
@@ -778,6 +829,7 @@ JSON Action Plan:
     }
 
     for (let attempt = 0; attempt < maxRetries; attempt++) {
+      if (Date.now() >= deadline) break;
       const candidateModel = zeroCostModelCandidates[attempt % zeroCostModelCandidates.length];
       if (this._cooldown && (this._cooldown.get(candidateModel) || 0) > Date.now()) continue;
 
@@ -798,8 +850,9 @@ JSON Action Plan:
           max_tokens: 1400
         };
 
+        const remainingMs = Math.max(1500, deadline - Date.now());
         const groqFetchTimeout = new AbortController();
-        const groqFetchTimer = setTimeout(() => groqFetchTimeout.abort(), 12000);
+        const groqFetchTimer = setTimeout(() => groqFetchTimeout.abort(), Math.min(12000, remainingMs));
         let res = await fetch(this.groqUrl, {
           signal: groqFetchTimeout.signal,
           method: 'POST',
@@ -867,6 +920,14 @@ JSON Action Plan:
           continue;
         }
 
+        // A 404 means this model is not available on the key: try the next
+        // candidate at once instead of sleeping through a backoff.
+        if (status === 404) {
+          if (!this._cooldown) this._cooldown = new Map();
+          this._cooldown.set(candidateModel, Date.now() + 30000);
+          continue;
+        }
+
         if (!isRetryable && status !== 0) break;
       } catch (err) {
         lastError = err;
@@ -879,10 +940,12 @@ JSON Action Plan:
         const totalDelay = Math.min(expDelay + jitter, 2500);
 
         const nextModel = zeroCostModelCandidates[(attempt + 1) % zeroCostModelCandidates.length];
-        console.warn(`[ModelClient Backoff] Groq retryable condition on ${candidateModel}. Failover to verified model: ${nextModel} in ${Math.round(totalDelay)}ms...`);
+        const sleepMs = Math.max(0, Math.min(totalDelay, deadline - Date.now()));
+        if (sleepMs <= 0) break;
+        console.warn(`[ModelClient Backoff] Groq retryable condition on ${candidateModel}. Failover to verified model: ${nextModel} in ${Math.round(sleepMs)}ms...`);
         if (!this._cooldown) this._cooldown = new Map();
-        this._cooldown.set(candidateModel, Date.now() + Math.max(totalDelay, 2500)); // short cooldown (2.5s)
-        await new Promise(r => setTimeout(r, totalDelay));
+        this._cooldown.set(candidateModel, Date.now() + Math.max(sleepMs, 2500)); // short cooldown (2.5s)
+        await new Promise(r => setTimeout(r, sleepMs));
       }
     }
 
@@ -1108,9 +1171,12 @@ JSON Action Plan:
       elementsInfo.push(`Page Content:\n${pageContext.pageText.slice(0, 600)}`);
     }
 
-    const contextSnippet = elementsInfo.length > 0 
+    let contextSnippet = elementsInfo.length > 0 
       ? `\n\nPage Context:\n${elementsInfo.join('\n')}` 
       : '';
+    if (pageContext.pastSessionHistory) {
+      contextSnippet += `\n\nPast Chat History (the user asked for it):\n${String(pageContext.pastSessionHistory).slice(0, 8000)}`;
+    }
 
     let activeSkillSection = '';
     if (pageContext.activeSkill) {

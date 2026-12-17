@@ -239,6 +239,44 @@ async function waitForDOMSettled(webContents, opts = {}) {
     return { ok: false, ms: 0, reason: 'webContents unavailable' };
   }
 
+  // Wait for the page to finish loading before watching mutations. A snapshot
+  // taken while the document is still loading shows a half-built page, and
+  // the model then picks wrong targets or reports false completion.
+  let loading = false;
+  try {
+    loading = typeof webContents.isLoading === 'function' && webContents.isLoading();
+  } catch (_) {}
+  if (loading) {
+    const loadTimeoutMs = Number(opts.loadTimeoutMs) > 0 ? opts.loadTimeoutMs : 5000;
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          if (typeof webContents.removeListener === 'function') {
+            webContents.removeListener('dom-ready', finish);
+            webContents.removeListener('did-stop-loading', finish);
+          }
+        } catch (_) {}
+        resolve();
+      };
+      const timer = setTimeout(finish, loadTimeoutMs);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      try {
+        webContents.once('dom-ready', finish);
+        webContents.once('did-stop-loading', finish);
+      } catch (_) {
+        finish();
+      }
+    });
+    if (webContents.isDestroyed()) {
+      return { ok: false, ms: Date.now() - start, reason: 'webContents destroyed during load' };
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
   const settleScript = `
     (() => {
       return new Promise((resolve) => {
@@ -280,6 +318,31 @@ async function waitForDOMSettled(webContents, opts = {}) {
     const res = await webContents.executeJavaScript(settleScript, true);
     return { ok: true, settled: res?.settled !== false, changed: res?.changed, ms: Date.now() - start };
   } catch (err) {
+    // A navigation may have started between the load check and the script.
+    // Retry once after the new document reports dom-ready.
+    try {
+      if (!webContents.isDestroyed() && typeof webContents.once === 'function') {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(t);
+            try {
+              webContents.removeListener('dom-ready', finish);
+              webContents.removeListener('did-stop-loading', finish);
+            } catch (_) {}
+            resolve();
+          };
+          const t = setTimeout(finish, 3000);
+          if (t && typeof t.unref === 'function') t.unref();
+          webContents.once('dom-ready', finish);
+          webContents.once('did-stop-loading', finish);
+        });
+        const res = await webContents.executeJavaScript(settleScript, true);
+        return { ok: true, settled: res?.settled !== false, changed: res?.changed, ms: Date.now() - start, retried: true };
+      }
+    } catch (_) {}
     return { ok: false, ms: Date.now() - start, error: err.message };
   }
 }

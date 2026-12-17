@@ -40,6 +40,7 @@ class Store {
         mcpServerEnabled: true, // Enabled for Claude Web and external agents
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)
         diagnosticLogging: true, // Continuous structured telemetry and diagnostic monitoring
+        preferLocalStt: false,   // Try on-device Whisper first so voice audio stays local
         logLevel: 'structured'   // 'structured' | 'verbose' | 'minimal'
       },
       stats: {

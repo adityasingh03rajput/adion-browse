@@ -191,14 +191,26 @@ class CDPBridge {
    */
   async dispatchScroll(deltaY, steps = 5, delayMs = 16) {
     if (!this.isAttached) throw new Error('CDP not attached');
+    if (!Number.isFinite(Number(deltaY)) || Number(deltaY) === 0) {
+      throw new Error('Scroll distance is missing or not a number');
+    }
+
+    // Wheel at the viewport centre so the event reaches the page scroller.
+    let cx = 400;
+    let cy = 400;
+    try {
+      const dims = await this.currentWebContents.executeJavaScript('({ w: window.innerWidth || 800, h: window.innerHeight || 600 })', true);
+      if (dims && dims.w) cx = Math.round(dims.w / 2);
+      if (dims && dims.h) cy = Math.round(dims.h / 2);
+    } catch (_) {}
 
     const stepDelta = deltaY / steps;
     try {
       for (let i = 0; i < steps; i++) {
         await this.sendCommand('Input.dispatchMouseEvent', {
           type: 'mouseWheel',
-          x: 400,
-          y: 400,
+          x: cx,
+          y: cy,
           deltaX: 0,
           deltaY: Math.round(stepDelta)
         }, 1500);
@@ -566,6 +578,38 @@ class CDPBridge {
           try {
             const el = document.querySelector(s);
             if (el) return el;
+          } catch(e) {}
+
+          // 1b. Structural fallback for nested/modern markup: strip pseudo-classes
+          // and try both child (>) and descendant combinators. Picks the first
+          // visible match with real text (general across any site).
+          try {
+            const stripped = s.replace(/::?[a-zA-Z-]+(?:\([^)]*\))?/g, '').trim();
+            const variants = [stripped, stripped.replace(/\s*>\s*/g, ' ')];
+            for (const v of variants) {
+              if (!v || v === s) continue;
+              try {
+                const matches = Array.from(document.querySelectorAll(v));
+                if (!matches.length) continue;
+                const visibleWithText = matches.find(el => {
+                  const r = el.getBoundingClientRect();
+                  const st = window.getComputedStyle(el);
+                  return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && (el.innerText || el.textContent || '').trim().length > 0;
+                });
+                if (visibleWithText) return visibleWithText;
+                if (matches[0]) return matches[0];
+              } catch(e) {}
+            }
+            // 1c. Last resort: simple tag from the selector (e.g. p, h2, li) — first visible one with text
+            const tagOnly = stripped.split(/[\s>+~]+/).filter(Boolean).pop();
+            if (tagOnly && /^[a-zA-Z][a-zA-Z0-9]*$/.test(tagOnly)) {
+              const els = Array.from(document.getElementsByTagName(tagOnly)).filter(el => {
+                const r = el.getBoundingClientRect();
+                const st = window.getComputedStyle(el);
+                return r.width > 0 && r.height > 0 && st.display !== 'none' && st.visibility !== 'hidden' && (el.innerText || el.textContent || '').trim().length > 0;
+              });
+              if (els.length) return els[0];
+            }
           } catch(e) {}
 
           // 2. Direct ID or Class lookup (strip leading # or .)

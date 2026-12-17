@@ -42,6 +42,13 @@ document.addEventListener('DOMContentLoaded', () => {
   const settingUpgradeHttps = document.getElementById('settingUpgradeHttps');
   const settingMcpServer = document.getElementById('settingMcpServer');
   const settingDiagnosticLogging = document.getElementById('settingDiagnosticLogging');
+  const settingVoiceTts = document.getElementById('settingVoiceTts');
+  const settingPreferLocalStt = document.getElementById('settingPreferLocalStt');
+
+  // Optional spoken replies (opt-in). Uses the Web Speech controller when present.
+  const voiceTts = (window.AdionTTS && typeof window.AdionTTS.createTTSController === 'function')
+    ? window.AdionTTS.createTTSController()
+    : null;
 
   // AI Text Task Commander Elements
   const btnTextAgent = document.getElementById('btnTextAgent');
@@ -596,6 +603,8 @@ document.addEventListener('DOMContentLoaded', () => {
     settingUpgradeHttps.checked = settings.upgradeHttps !== false;
     if (settingMcpServer) settingMcpServer.checked = Boolean(settings.mcpServerEnabled);
     if (settingDiagnosticLogging) settingDiagnosticLogging.checked = settings.diagnosticLogging !== false;
+    if (settingVoiceTts) settingVoiceTts.checked = Boolean(voiceTts && voiceTts.isEnabled());
+    if (settingPreferLocalStt) settingPreferLocalStt.checked = Boolean(settings.preferLocalStt);
     settingsModal.classList.add('show');
     updateOverlayState();
   });
@@ -639,6 +648,26 @@ document.addEventListener('DOMContentLoaded', () => {
         updateDiagUI(res.diagnosticLogging);
         showAdionToast(`Continuous diagnostics ${res.diagnosticLogging ? 'active & persisted' : 'paused'}`, 'success');
       }
+    });
+  }
+
+  if (settingVoiceTts) {
+    settingVoiceTts.addEventListener('change', () => {
+      if (!voiceTts) {
+        settingVoiceTts.checked = false;
+        showAdionToast('Spoken replies are not available in this build.', 'alert');
+        return;
+      }
+      const on = voiceTts.setEnabled(settingVoiceTts.checked);
+      showAdionToast(on ? 'Spoken replies ON' : 'Spoken replies OFF', 'info');
+    });
+  }
+
+  if (settingPreferLocalStt) {
+    settingPreferLocalStt.addEventListener('change', async () => {
+      const on = settingPreferLocalStt.checked;
+      await window.adionAPI.updateSetting('preferLocalStt', on);
+      showAdionToast(on ? 'On-device speech-to-text preferred (local Whisper server)' : 'Cloud speech-to-text preferred', 'info');
     });
   }
 
@@ -2510,8 +2539,20 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   // Global Keyboard Shortcuts
+  let lastRendererEscAt = 0;
   window.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
+      // Esc twice within one second stops everything: agent task, microphone and voice.
+      const now = Date.now();
+      if (now - lastRendererEscAt <= 1000) {
+        lastRendererEscAt = 0;
+        try { stopMicrophoneStream(); } catch (_) {}
+        try { window.adionAPI.agent.cancelTask(); } catch (_) {}
+        try { if (voiceTts) voiceTts.stop(); } catch (_) {}
+        closeAllModals();
+        return;
+      }
+      lastRendererEscAt = now;
       closeAllModals();
     } else if (e.ctrlKey && e.code === 'Space') {
       e.preventDefault();
@@ -2593,7 +2634,71 @@ document.addEventListener('DOMContentLoaded', () => {
   let voiceSubtitleHideTimer = null; // auto-hide timer for the voice subtitle bar
   let voiceSubtitleFinalAt = 0; // timestamp of last final caption (LISTENING guard)
   let zeroLevelFrames = 0;
+  let hasHeardSpeech = false;
+  let ttsEchoGateUntil = 0;
+  let recognitionPausedByTts = false;
+  // Full-duplex barge-in state: tracks how loud the speaker echo is while TTS
+  // plays, and only opens the mic for sustained speech above that echo level.
+  let bargeInActive = false;
+  let bargeInFrames = 0;
+  let ttsLeakRms = 0;
+  let bargeInHeardVoice = false;
+  let bargeInWatchdog = null;
   const triedMicDeviceIds = new Set();
+
+  /**
+   * True while Adion is speaking (plus a short tail for room echo).
+   * The mic ignores audio in this window so dictation never feeds back
+   * into the agent and never cuts the reply short.
+   */
+  function isTtsEchoGateActive() {
+    if (bargeInActive) return false;
+    if (voiceTts && typeof voiceTts.isSpeaking === 'function' && voiceTts.isSpeaking()) return true;
+    return Date.now() < ttsEchoGateUntil;
+  }
+
+  function resetBargeInState() {
+    bargeInActive = false;
+    bargeInFrames = 0;
+    ttsLeakRms = 0;
+    bargeInHeardVoice = false;
+    if (bargeInWatchdog) { clearTimeout(bargeInWatchdog); bargeInWatchdog = null; }
+  }
+
+  /** Pause the spoken reply and listen so the user can change direction. */
+  function triggerBargeIn() {
+    if (bargeInActive) return;
+    bargeInActive = true;
+    bargeInHeardVoice = false;
+    bargeInFrames = 0;
+    ttsEchoGateUntil = 0;
+    if (voiceTts && typeof voiceTts.pause === 'function') {
+      try { voiceTts.pause(); } catch (_) {}
+    }
+    try { window.adionAPI.log('[Voice UI] Barge-in: user speech heard over reply — reply paused'); } catch (_) {}
+    showAgentHud('LISTENING', 'Listening — go ahead...', true);
+    if (recognition && recognitionPausedByTts) {
+      try { recognition.start(); } catch (_) {}
+      recognitionPausedByTts = false;
+    }
+    if (bargeInWatchdog) clearTimeout(bargeInWatchdog);
+    bargeInWatchdog = setTimeout(() => {
+      bargeInWatchdog = null;
+      // No real speech followed (echo or noise): resume the reply.
+      if (bargeInActive && !bargeInHeardVoice && voiceTts && typeof voiceTts.resume === 'function') {
+        try { voiceTts.resume(); } catch (_) {}
+        resetBargeInState();
+        try { window.adionAPI.log('[Voice UI] Barge-in cancelled (no speech) — reply resumed'); } catch (_) {}
+      }
+    }, 2000);
+  }
+
+  /** Resume a paused reply (used when the user only said a backchannel). */
+  function resumePausedReply() {
+    if (!bargeInActive && !(voiceTts && typeof voiceTts.resume === 'function')) return;
+    try { if (voiceTts && typeof voiceTts.resume === 'function') voiceTts.resume(); } catch (_) {}
+    resetBargeInState();
+  }
   let adionWakeModeEnabled = false;
   let adionConvoModeEnabled = false;
   let adionJarvisModeEnabled = false;
@@ -2642,16 +2747,24 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       const oldStream = audioStream;
-      audioStream = newStream;
-      if (oldStream) oldStream.getTracks().forEach(t => t.stop());
-
-      if (micSourceNode && audioContext) {
-        try { micSourceNode.disconnect(); } catch (_) {}
-        micSourceNode = audioContext.createMediaStreamSource(audioStream);
-        micSourceNode.connect(scriptProcessor);
+      const oldSource = micSourceNode;
+      const newSource = audioContext ? audioContext.createMediaStreamSource(newStream) : null;
+      const captureTarget = voiceWorkletNode || scriptProcessor;
+      if (newSource && captureTarget) {
+        newSource.connect(captureTarget);
+      } else if (newSource) {
+        newStream.getTracks().forEach(t => t.stop());
+        throw new Error('No audio capture node is connected');
       }
 
+      // Only replace the old stream after the new mic is wired to the pipeline.
+      audioStream = newStream;
+      micSourceNode = newSource;
+      if (oldSource) { try { oldSource.disconnect(); } catch (_) {} }
+      if (oldStream) oldStream.getTracks().forEach(t => t.stop());
+
       zeroLevelFrames = 0;
+      hasHeardSpeech = false;
       const newTrack = audioStream.getAudioTracks()[0];
       try { window.adionAPI.log(`[Voice UI] [SWITCH] Switched microphone to "${newTrack ? newTrack.label : next.label}" — retrying capture`); } catch(_) {}
       showAdionToast(`Switched to microphone: ${newTrack ? newTrack.label : 'alternate device'}`, 'info');
@@ -2670,6 +2783,8 @@ document.addEventListener('DOMContentLoaded', () => {
       recognition.lang = 'en-US';
 
       recognition.onresult = (event) => {
+        // Ignore browser STT while Adion's own spoken reply is playing (echo).
+        if (isTtsEchoGateActive()) return;
         let transcript = '';
         for (let i = event.resultIndex; i < event.results.length; ++i) {
           transcript += event.results[i][0].transcript;
@@ -2682,6 +2797,9 @@ document.addEventListener('DOMContentLoaded', () => {
           const __lastRes = event.results[event.results.length - 1];
           const __isFinal = !!(__lastRes && __lastRes.isFinal);
           showVoiceSubtitle(transcript, __isFinal ? { label: 'YOU', dwellMs: 6000 } : { interim: true, label: 'YOU' });
+          if (!__isFinal && isListening && transcript && typeof window.adionAPI.agent.sendVoicePartial === 'function') {
+            window.adionAPI.agent.sendVoicePartial(transcript);
+          }
         } catch (_) {}
 
         if (event.results[0].isFinal) {
@@ -2813,6 +2931,8 @@ document.addEventListener('DOMContentLoaded', () => {
     // Clean up any stale audio stream or context before launching
     triedMicDeviceIds.clear();
     zeroLevelFrames = 0;
+    hasHeardSpeech = false;
+    resetBargeInState();
     if (typeof voiceWorkletNode !== 'undefined' && voiceWorkletNode) {
       try { voiceWorkletNode.disconnect(); } catch (_) {}
       try { voiceWorkletNode.port.close(); } catch (_) {}
@@ -2945,12 +3065,56 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const rms = Math.sqrt(sumSquares / downsampledData.length);
 
-        // Silence watchdog: ~60 consecutive near-zero frames (~5s) means the OS
-        // is feeding digital silence (muted/wrong/virtual device). Fail over to
-        // the next enumerated microphone instead of streaming dead air.
+        // Full-duplex echo gate with barge-in. Hardware/Chromium echo
+        // cancellation runs in getUserMedia. While Adion speaks, the mic
+        // learns the remaining speaker echo level. Only sustained speech well
+        // above that echo level opens the mic and pauses the reply.
+        const ttsSpeaking = Boolean(voiceTts && typeof voiceTts.isSpeaking === 'function' && voiceTts.isSpeaking());
+        if (ttsSpeaking && !bargeInActive) {
+          ttsLeakRms = ttsLeakRms > 0 ? ttsLeakRms * 0.9 + rms * 0.1 : rms;
+          const bargeThreshold = Math.max(0.05, ttsLeakRms * 2.5);
+          if (rms > bargeThreshold) bargeInFrames++; else bargeInFrames = 0;
+          if (bargeInFrames >= 4) {
+            triggerBargeIn();
+            // Fall through: stream this frame so the user's speech is captured.
+          } else {
+            ttsEchoGateUntil = Date.now() + 300;
+            if (recognition && !recognitionPausedByTts) {
+              try { recognition.stop(); } catch (_) {}
+              recognitionPausedByTts = true;
+            }
+            adionAudioLevel = 0;
+            pcmBuffer.fill(0);
+            window.adionAPI.agent.sendVoiceChunk(pcmBuffer.buffer);
+            return;
+          }
+        }
+        if (isTtsEchoGateActive()) {
+          ttsEchoGateUntil = Date.now() + 300;
+          if (recognition && !recognitionPausedByTts) {
+            try { recognition.stop(); } catch (_) {}
+            recognitionPausedByTts = true;
+          }
+          adionAudioLevel = 0;
+          pcmBuffer.fill(0);
+          window.adionAPI.agent.sendVoiceChunk(pcmBuffer.buffer);
+          return;
+        }
+        if (bargeInActive && rms > 0.03) bargeInHeardVoice = true;
+        if (recognition && recognitionPausedByTts) {
+          try { recognition.start(); } catch (_) {}
+          recognitionPausedByTts = false;
+        }
+
+        if (rms > 0.02) hasHeardSpeech = true;
+
+        // Silence watchdog: ~60 consecutive near-zero frames (~5s) with no
+        // speech ever heard means the OS is feeding digital silence (muted/
+        // wrong/virtual device). Fail over only then, so normal quiet pauses
+        // after the user speaks never switch the mic.
         if (rms < 0.0008) {
           zeroLevelFrames++;
-          if (zeroLevelFrames === 60) {
+          if (zeroLevelFrames === 60 && !hasHeardSpeech) {
             try { window.adionAPI.log('[Voice UI] [WARN] Microphone delivering digital silence (RMS ~0). Trying alternate input device...'); } catch(_) {}
             switchToAlternateMicrophone();
           }
@@ -3043,6 +3207,8 @@ document.addEventListener('DOMContentLoaded', () => {
   function stopMicrophoneStream(transcript = '') {
     if (!isListening) return;
     isListening = false;
+    recognitionPausedByTts = false;
+    resetBargeInState();
     if (btnStopListening) btnStopListening.classList.remove('visible');
     if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
     const omnibox = document.querySelector('.omnibox-wrapper');
@@ -3137,6 +3303,7 @@ document.addEventListener('DOMContentLoaded', () => {
     btnCancelAgent.addEventListener('click', () => {
       stopMicrophoneStream();
       window.adionAPI.agent.cancelTask();
+      if (voiceTts) voiceTts.stop();
       agentHudOverlay.classList.remove('visible');
     });
   }
@@ -3237,8 +3404,12 @@ document.addEventListener('DOMContentLoaded', () => {
           btnBookmark.classList.remove('bookmarked');
         }
       }
+      if (data.action === 'RESUME_TTS') {
+        resumePausedReply();
+      }
       if (data.action === 'STOP_VOICE') {
         stopMicrophoneStream();
+        if (voiceTts) voiceTts.stop();
         showAgentHud('IDLE', 'Voice mode stopped', false);
       }
     });
@@ -3538,8 +3709,13 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnNewSession) {
     btnNewSession.addEventListener('click', async () => {
       if (window.adionAPI && window.adionAPI.session) {
-        await window.adionAPI.session.clearSession();
-        showAdionToast('Session memory cleared. Fresh session started.', 'success');
+        if (typeof window.adionAPI.session.newSession === 'function') {
+          await window.adionAPI.session.newSession();
+          showAdionToast('New session started. Past chats are saved in history.', 'success');
+        } else {
+          await window.adionAPI.session.clearSession();
+          showAdionToast('Session memory cleared. Fresh session started.', 'success');
+        }
         loadSessionHistory();
       }
     });
@@ -3911,6 +4087,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
     window.adionAPI.agent.onFeedback((data) => {
       if (data && data.message) {
+        // Read final replies aloud when the user turned on spoken replies.
+        if (data.isCompletion && voiceTts && voiceTts.isEnabled()) {
+          resetBargeInState();
+          voiceTts.speak(data.message);
+        }
         const isAlert = data.level === 'warning' || data.level === 'error';
         showAdionToast(data.message, isAlert ? 'alert' : 'success');
         if (sidePanelTimeline) {

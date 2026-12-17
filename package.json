@@ -1,29 +1,26 @@
 {
   "name": "adion-browse",
   "version": "1.0.0",
-  "description": "Adion Browse - High-performance privacy browser powered by Chromium with built-in Shields ad & tracker blocker",
-  "main": "src/main/index.js",
+  "description": "Adion Browse - AI-powered browser agent with web interface",
+  "main": "server/index.js",
   "scripts": {
-    "start": "node scripts/supervisor.js",
-    "dev": "node scripts/supervisor.js",
-    "mcp": "node scripts/mcp-server.js",
-    "mcp:forward": "node scripts/port-forward.js",
-    "mcp:tunnel": "node scripts/port-forward.js --tunnel",
-    "test": "node test/domStateMachine.test.js && node test/stateMachinePerception.test.js && node test/semanticAffordanceEngine.test.js",
-    "electron:direct": "cmd /c \"set ELECTRON_RUN_AS_NODE=&& set ELECTRON_CACHE=D:\\Adion Browse\\.cache\\electron&& electron .\""
+    "start": "node server/index.js",
+    "dev": "node server/index.js",
+    "electron": "node scripts/supervisor.js",
+    "test": "node test/domStateMachine.test.js && node test/stateMachinePerception.test.js && node test/semanticAffordanceEngine.test.js"
   },
-  "keywords": [
-    "browser",
-    "chromium",
-    "adblocker",
-    "brave",
-    "privacy"
-  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": ["browser", "ai-agent", "chromium", "adblocker"],
   "author": "Adion",
   "license": "ISC",
   "dependencies": {
     "@ghostery/adblocker-electron": "^2.20.3",
-    "cross-fetch": "^4.1.0"
+    "cross-fetch": "^4.1.0",
+    "express": "^4.18.2",
+    "puppeteer-core": "^22.0.0",
+    "ws": "^8.16.0"
   },
   "devDependencies": {
     "electron": "^45.3.1"
