@@ -30,13 +30,15 @@ class AdionShieldEngine {
       console.log('[Adion Shields] Shields engine active with EasyList & Ghostery databases.');
     } catch (err) {
       console.error('[Adion Shields] Failed to initialize blocker:', err);
+      this.setupCustomRules(session);
     }
   }
 
   /** Attach blocking + custom rules to an additional session (profile partition). */
   attachSession(session) {
-    if (!session || !this.blocker) return;
-    try { this.blocker.enableBlockingInSession(session); } catch (_) {}
+    if (!session) return;
+    // Electron permits only one listener per webRequest event. Install one
+    // pipeline per session instead of overwriting Ghostery's listener.
     this.setupCustomRules(session);
   }
 
@@ -45,14 +47,20 @@ class AdionShieldEngine {
 
     // Custom filtering for HTTPS upgrade & Script blocking
     session.webRequest.onBeforeRequest({ urls: ['*://*/*'] }, (details, callback) => {
-      const { url, resourceType, tabId } = details;
+      const { url, resourceType, webContentsId } = details;
 
       // Handle HTTPS upgrade
-      if (store.getSetting('upgradeHttps')) {
-        if (url.startsWith('http://') && !url.includes('localhost') && !url.includes('127.0.0.1')) {
-          const httpsUrl = url.replace('http://', 'https://');
-          return callback({ redirectURL: httpsUrl });
-        }
+      if (store.getSetting('upgradeHttps') && url.startsWith('http://')) {
+        try {
+          const parsed = new URL(url);
+          const hostname = parsed.hostname.toLowerCase();
+          const loopback = hostname === 'localhost' || hostname.endsWith('.localhost') ||
+            hostname === '[::1]' || /^127(?:\.\d{1,3}){3}$/.test(hostname);
+          if (!loopback) {
+            parsed.protocol = 'https:';
+            return callback({ redirectURL: parsed.href });
+          }
+        } catch (_) {}
       }
 
       // Check per-site shield status against the TOP-LEVEL page: a tracker is
@@ -70,7 +78,7 @@ class AdionShieldEngine {
         // If scripts are blocked for this domain and resource is script
         if (siteConfig && siteConfig.blockScripts && (resourceType === 'script' || resourceType === 'mainFrame')) {
           if (resourceType === 'script') {
-            this.recordBlocked(tabId, domain, url);
+            this.recordBlocked(webContentsId, domain, url);
             return callback({ cancel: true });
           }
         }
@@ -78,6 +86,16 @@ class AdionShieldEngine {
         // invalid url, pass through
       }
 
+      // Delegate to Ghostery after the custom rules, honoring the site and
+      // global switches. The callback is owned by exactly one branch.
+      let enabled = false;
+      try {
+        const topUrl = resourceType === 'mainFrame' ? url :
+          (this.siteResolver && this.siteResolver(webContentsId)) || details.referrer || url;
+        const domain = new URL(topUrl).hostname;
+        enabled = store.getSiteShield(domain).enabled && store.getSetting('blockTrackersAndAds');
+      } catch (_) {}
+      if (enabled && this.blocker) return this.blocker.onBeforeRequest(details, callback);
       callback({});
     });
   }

@@ -76,20 +76,11 @@ class TerminalBridge extends EventEmitter {
    * Stop the terminal bridge and clean up running child processes
    */
   async stop() {
+    this.terminateActiveCommands();
     if (!this.server) {
       this.isConnected = false;
       return { stopped: true };
     }
-
-    // Kill any active child processes
-    for (const [pid, proc] of this.activeProcesses.entries()) {
-      try {
-        if (proc.child && !proc.child.killed) {
-          proc.child.kill();
-        }
-      } catch (_) {}
-    }
-    this.activeProcesses.clear();
 
     return new Promise((resolve) => {
       this.server.close(() => {
@@ -140,7 +131,10 @@ class TerminalBridge extends EventEmitter {
     }
 
     const cmd = command.trim();
-    const timeoutMs = options.timeoutMs || 45000;
+    if (!cmd) throw new Error('Command must be a non-empty string');
+    const requestedTimeout = Number(options.timeoutMs);
+    const timeoutMs = Number.isFinite(requestedTimeout) && requestedTimeout > 0
+      ? Math.min(requestedTimeout, 300000) : 45000;
     const executionCwd = options.cwd || this.cwd;
     const startTime = Date.now();
     const taskId = 'task_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
@@ -149,13 +143,16 @@ class TerminalBridge extends EventEmitter {
       let stdout = '';
       let stderr = '';
       let isTimedOut = false;
+      let settled = false;
+      const outputLimit = 1024 * 1024;
+      let stdoutTruncated = false, stderrTruncated = false;
 
       // Handle custom cwd changes (e.g. `cd folder`)
       const cdMatch = cmd.match(/^cd\s+["']?([^"']+)["']?$/i);
       if (cdMatch) {
         const targetDir = path.resolve(executionCwd, cdMatch[1].trim());
         try {
-          if (require('fs').existsSync(targetDir)) {
+          if (require('fs').existsSync(targetDir) && require('fs').statSync(targetDir).isDirectory()) {
             this.cwd = targetDir;
             const res = {
               success: true,
@@ -245,7 +242,8 @@ class TerminalBridge extends EventEmitter {
       if (child.stdout) {
         child.stdout.on('data', (data) => {
           const chunk = data.toString();
-          stdout += chunk;
+          if (stdout.length + chunk.length > outputLimit) stdoutTruncated = true;
+          stdout += chunk.slice(0, Math.max(0, outputLimit - stdout.length));
           this.emit('command-output', { taskId, pid, chunk, stream: 'stdout' });
         });
       }
@@ -254,7 +252,8 @@ class TerminalBridge extends EventEmitter {
       if (child.stderr) {
         child.stderr.on('data', (data) => {
           const chunk = data.toString();
-          stderr += chunk;
+          if (stderr.length + chunk.length > outputLimit) stderrTruncated = true;
+          stderr += chunk.slice(0, Math.max(0, outputLimit - stderr.length));
           this.emit('command-output', { taskId, pid, chunk, stream: 'stderr' });
         });
       }
@@ -267,6 +266,8 @@ class TerminalBridge extends EventEmitter {
       }, timeoutMs);
 
       child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeoutTimer);
         this.activeProcesses.delete(pid);
         const res = {
@@ -284,7 +285,9 @@ class TerminalBridge extends EventEmitter {
         resolve(res);
       });
 
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeoutTimer);
         this.activeProcesses.delete(pid);
         const durationMs = Date.now() - startTime;
@@ -302,7 +305,10 @@ class TerminalBridge extends EventEmitter {
           command: cmd,
           stdout: stdout.trimEnd(),
           stderr: finalStderr.trimEnd(),
-          exitCode: isTimedOut ? 124 : (code ?? 0),
+          exitCode: isTimedOut ? 124 : (code ?? 1),
+          signal: signal || null,
+          stdoutTruncated,
+          stderrTruncated,
           cwd: executionCwd,
           durationMs
         };
@@ -318,6 +324,10 @@ class TerminalBridge extends EventEmitter {
    * Terminate a command's whole process tree (Windows: taskkill /T, POSIX:
    * process-group kill). Falls back to a direct kill if the group is gone.
    */
+  terminateActiveCommands() {
+    for (const { child } of this.activeProcesses.values()) this.terminateProcessTree(child);
+  }
+
   terminateProcessTree(child) {
     if (!child || !child.pid) return;
     if (this.isWindows) {
@@ -356,14 +366,13 @@ class TerminalBridge extends EventEmitter {
    * Handle incoming HTTP API and JSON-RPC requests
    */
   async handleRequest(req, res) {
-    // Enable CORS for browser integration
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-    if (req.method === 'OPTIONS') {
-      res.writeHead(200);
-      res.end();
+    // This is a local native-client API, not a web API. Never allow a page
+    // from the internet (including a DNS-rebinding host) to execute commands.
+    const host = String(req.headers.host || '').toLowerCase();
+    const allowedHosts = new Set([`127.0.0.1:${this.port}`, `localhost:${this.port}`]);
+    if (!allowedHosts.has(host) || req.headers.origin || req.headers['sec-fetch-site']) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Browser-origin requests are not allowed' }));
       return;
     }
 
@@ -387,8 +396,18 @@ class TerminalBridge extends EventEmitter {
     // POST /exec
     if (req.method === 'POST' && pathname === '/exec') {
       let body = '';
-      req.on('data', chunk => { body += chunk; });
+      let oversized = false;
+      req.on('data', chunk => {
+        if (oversized) return;
+        body += chunk;
+        if (body.length > 65536) {
+          oversized = true;
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Request body too large' }));
+        }
+      });
       req.on('end', async () => {
+        if (oversized) return;
         try {
           const payload = JSON.parse(body || '{}');
           const command = payload.command || payload.cmd;

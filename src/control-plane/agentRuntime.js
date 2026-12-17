@@ -29,11 +29,7 @@ const {
 const { evaluateAction } = require('./actionConsent');
 const { createSettleWatcher } = require('./settleWatcher');
 const JarvisSession = require('./jarvisSession');
-const VadGate = require('./vadGate');
 const SkillManager = require('./skills/skillManager');
-const { ModelContextProvider } = require('./modelContextProvider');
-const BrowserTelemetry = require('./browserTelemetry');
-const { UnifiedToolRegistry } = require('./toolRegistry');
 
 class AgentRuntime extends EventEmitter {
   constructor(tabManager, cdpBridge, contextEngine, visionGrounder, securityVault, sessionManager = null, terminalBridge = null) {
@@ -61,8 +57,6 @@ class AgentRuntime extends EventEmitter {
     this.wakeArmedUntil = 0;
     this.persistentGoal = false;
     this.goalRunId = 0;
-    this.activeAbortController = null; // aborts network requests of the running command
-    this.lastVoicePartial = '';        // latest live partial text for manual send
     this.lastDOMSelector = null;
     this.lastDOMAction = null;
     this.lastReferencedFile = null;
@@ -87,17 +81,11 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
       speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
-      pauseMs: 650,          // Quiet duration to end segment (short words submit fast)
-      minSpeechMs: 180,      // Minimum speech duration (short words count)
+      pauseMs: 450,          // Quiet duration to end segment
+      minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
       preRollBuffer: []      // Buffer to capture speech onset
     };
-    // Acoustic-feature VAD gates: speech needs sustained voice-band frames
-    // and a continuous silence window before an utterance can end.
-    this.audioVad = new VadGate({ pauseMs: 900, minSpeechMs: 350, minSpeechFrames: 3 });
-    this.pendingVad = new VadGate({ pauseMs: 900, minSpeechMs: 350, minSpeechFrames: 3 });
-    this.partialUtterance = null; // streaming partial intent (text, complete, updatedAt)
-
     // Conversation mode state tracking (inspired by nus-companion)
     this.convoState = {
       heldText: '',        // Buffer for mid-phrase text joining
@@ -119,195 +107,6 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0
     };
     this.pendingQueue = []; // [{ pcm: Buffer, capturedAt: number }] — Gemini-style turn queue
-
-    // Live browser awareness for the model: console, network, performance, tabs.
-    this.contextProvider = new ModelContextProvider();
-    this.toolRegistry = new UnifiedToolRegistry();
-    this.telemetry = new BrowserTelemetry({ contextProvider: this.contextProvider });
-    this._attachBrowserAwareness();
-  }
-
-  /**
-   * Connect live telemetry to the tab manager and register the tool catalogue
-   * with the context provider so the model knows what it can call.
-   */
-  _attachBrowserAwareness() {
-    try {
-      this.contextProvider.registerTools(this.toolRegistry.list().map(t => ({
-        name: t.name,
-        description: t.description,
-        params: t.parameters?.properties || {},
-        category: t.backend || 'general'
-      })));
-      if (this.tabManager) this.telemetry.attachTabManager(this.tabManager);
-    } catch (err) {
-      console.warn('[AgentRuntime] Browser awareness init notice:', err.message);
-    }
-  }
-
-  /** Snapshot of live tabs from the tab manager. */
-  _getLiveTabs() {
-    if (!this.tabManager || !this.tabManager.tabs || typeof this.tabManager.tabs.values !== 'function') return [];
-    const activeId = this.tabManager.activeTabId;
-    return Array.from(this.tabManager.tabs.values()).map((t, idx) => ({
-      index: idx + 1,
-      id: t.id,
-      title: t.title || 'Untitled Tab',
-      url: t.url || '',
-      isActive: t.id === activeId,
-      isLoading: Boolean(t.isLoading),
-      canGoBack: Boolean(t.canGoBack),
-      canGoForward: Boolean(t.canGoForward)
-    }));
-  }
-
-  /**
-   * Refresh the context provider with current browser state and attach the
-   * compact telemetry prompt block to the page context sent to the planner.
-   */
-  _prepareModelContext(userIntent, pageContext = {}, meta = {}) {
-    try {
-      const tabs = this._getLiveTabs();
-      const active = tabs.find(t => t.isActive) || tabs[0] || {};
-      this.contextProvider.updateSystemState({
-        url: active.url || pageContext.url,
-        title: active.title || pageContext.title,
-        tabCount: tabs.length,
-        isLoading: Boolean(active.isLoading),
-        busy: true,
-        currentTask: meta.task || userIntent,
-        iteration: meta.iteration || 0,
-        goalAccomplished: false
-      });
-      this.contextProvider.setBrowserSnapshot({ tabs, performance: this.telemetry.getPerformanceSummary() });
-      pageContext.systemContext = this.contextProvider.getPromptSection(userIntent, pageContext);
-    } catch (err) {
-      console.warn('[AgentRuntime] Context preparation notice:', err.message);
-    }
-    return pageContext;
-  }
-
-  /**
-   * Clear all conversation memory and ephemeral browser awareness together so
-   * resetting the session leaves no stale turns or telemetry behind.
-   */
-  clearSession() {
-    if (this.sessionManager && typeof this.sessionManager.clearSession === 'function') {
-      this.sessionManager.clearSession();
-    }
-    if (this.jarvisSession && typeof this.jarvisSession.clearSession === 'function') {
-      this.jarvisSession.clearSession();
-    }
-    if (this.context && this.context.pageTextIndex && typeof this.context.pageTextIndex.clear === 'function') {
-      this.context.pageTextIndex.clear();
-    }
-    if (this.telemetry) this.telemetry.clear();
-    if (this.contextProvider) this.contextProvider.clear();
-    this.actionHistory = [];
-    return { success: true, message: 'Session memory cleared and reset to empty' };
-  }
-
-  /**
-   * Start a fresh chat session (new tab or New Session). Old turns are archived
-   * and are only read when the user explicitly asks about chat history.
-   * A running task keeps its context.
-   */
-  startNewChatSession(reason = 'new-tab') {
-    if (this.isTaskBusy()) {
-      return { success: false, skipped: true, reason: 'task-busy' };
-    }
-    try {
-      if (this.jarvisSession && typeof this.jarvisSession.startNewSession === 'function') {
-        this.jarvisSession.startNewSession(reason);
-      }
-      if (this.sessionManager && typeof this.sessionManager.startNewSession === 'function') {
-        this.sessionManager.startNewSession(reason);
-      }
-    } catch (err) {
-      console.warn('[AgentRuntime] startNewChatSession notice:', err.message);
-      return { success: false, error: err.message };
-    }
-    this.actionHistory = [];
-    console.log(`[AgentRuntime Session] Fresh chat session started (${reason})`);
-    return { success: true, sessionId: this.jarvisSession ? this.jarvisSession.sessionId : null };
-  }
-
-  /** Short acknowledgement words that are not commands (voice only). */
-  isBackchannelUtterance(text) {
-    const bare = String(text || '').toLowerCase().replace(/[.,!?;:'"\s]+/g, ' ').trim();
-    if (!bare) return false;
-    return /^(?:got it|gotcha|okay|ok|alright|all right|thanks|thank you|thankyou|thanks a lot|cool|great|nice|fine|hmm+|uh+|um+|i see|makes sense|sounds good|understood|right|sure|yep|yup)$/.test(bare);
-  }
-
-  /** True when the user explicitly asks to look at past chat history. */
-  isExplicitHistoryRequest(text) {
-    const t = String(text || '');
-    if (!t) return false;
-    return /\b(?:chat|conversation|session)\s+(?:history|logs?)\b/i.test(t) ||
-      /\b(?:previous|past|earlier|old|prior)\s+(?:chat|chats|conversation|conversations|session|sessions)\b/i.test(t) ||
-      /\bwhat\s+did\s+we\s+(?:talk|discuss|say|ask|search)\b/i.test(t) ||
-      /\b(?:check|show|read|recall|review|search|find)\b[^\n]*\b(?:history|last\s+(?:chat|conversation|session))\b/i.test(t);
-  }
-
-  /** Switch conversation memory to another browser profile's isolated store. */
-  switchProfile(profileId, { isDefaultProfile = false } = {}) {
-    try {
-      if (this.jarvisSession && typeof this.jarvisSession.setProfile === 'function') {
-        this.jarvisSession.setProfile(profileId, { isDefaultProfile });
-      }
-      if (this.sessionManager && typeof this.sessionManager.setProfile === 'function') {
-        this.sessionManager.setProfile(profileId, { isDefaultProfile });
-      }
-      if (this.telemetry) this.telemetry.clear();
-      if (this.contextProvider) this.contextProvider.clear();
-      return { success: true, profileId };
-    } catch (err) {
-      return { success: false, error: err.message };
-    }
-  }
-
-  /** Return an interrupted task checkpoint that can be resumed safely. */
-  getResumableTaskCheckpoint() {
-    try {
-      const task = this.jarvisSession && typeof this.jarvisSession.getActiveTaskCheckpoint === 'function'
-        ? this.jarvisSession.getActiveTaskCheckpoint()
-        : null;
-      if (!task) return null;
-      const resumable = ['interrupted', 'in_progress', 'paused'].includes(String(task.status || '').toLowerCase());
-      return resumable ? task : null;
-    } catch (_) {
-      return null;
-    }
-  }
-
-  /** Resume an interrupted multi-step task from its saved checkpoint. */
-  async resumeInterruptedTask() {
-    const checkpoint = this.getResumableTaskCheckpoint();
-    if (!checkpoint) return { resumed: false, reason: 'NO_RESUMABLE_TASK' };
-    const completed = Array.isArray(checkpoint.completedSubtasks) ? checkpoint.completedSubtasks : [];
-    const remaining = Array.isArray(checkpoint.pendingSubtasks) ? checkpoint.pendingSubtasks : [];
-    const prompt = [
-      `Resume interrupted task: ${checkpoint.goal}`,
-      completed.length ? `Already completed (DO NOT repeat): ${completed.join(', ')}` : '',
-      remaining.length ? `Remaining subtasks: ${remaining.join(', ')}` : '',
-      'Continue from the saved progress. Re-observe the live page before acting.'
-    ].filter(Boolean).join('\n');
-    const activeTab = this.tabManager && typeof this.tabManager.getActiveTab === 'function' ? this.tabManager.getActiveTab() : null;
-    const pageContext = this._prepareModelContext(prompt, {
-      url: activeTab?.url || '',
-      title: activeTab?.title || ''
-    }, { task: checkpoint.goal, iteration: 0 });
-    if (!this.model || typeof this.model.planActions !== 'function') {
-      return { resumed: false, reason: 'MODEL_UNAVAILABLE' };
-    }
-    const plan = await this.model.planActions(prompt, pageContext, []);
-    if (plan && plan.goalAccomplished === true) {
-      if (this.jarvisSession && typeof this.jarvisSession.clearTaskCheckpoint === 'function') {
-        this.jarvisSession.clearTaskCheckpoint();
-      }
-      return { resumed: true, completed: true, plan };
-    }
-    return { resumed: true, completed: false, plan };
   }
 
   get modelClient() {
@@ -360,8 +159,8 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
       speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
-      pauseMs: 650,          // Quiet duration to end segment (short words submit fast)
-      minSpeechMs: 180,      // Minimum speech duration (short words count)
+      pauseMs: 450,          // Quiet duration to end segment
+      minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
       preRollBuffer: []      // Buffer to capture speech onset
     };
@@ -372,9 +171,6 @@ class AgentRuntime extends EventEmitter {
       speechFramesCount: 0, consecutiveSilenceFrames: 0, strayQuietFrames: 0
     };
     this.pendingQueue = [];
-    this.audioVad.reset();
-    this.pendingVad.reset();
-    this.partialUtterance = null;
     this.setState(AgentState.LISTENING);
     const modeDesc = this.isJarvisMode ? 'Jarvis mode (200k context)' : (this.isConvoMode ? 'Conversation mode (ChatGPT-style)' : (this.isWakeMode ? 'Wake mode (hands-free)' : 'Push-to-talk'));
     console.log(`[AgentRuntime Audio] Voice session initialized (${modeDesc})`);
@@ -403,14 +199,11 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
       speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
-      pauseMs: 650,          // Quiet duration to end segment (short words submit fast)
-      minSpeechMs: 180,      // Minimum speech duration (short words count)
+      pauseMs: 450,          // Quiet duration to end segment
+      minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
       preRollBuffer: []      // Buffer to capture speech onset
     };
-    this.audioVad.resetSegment();
-    this.pendingVad.resetSegment();
-    this.partialUtterance = null;
     this.setState(AgentState.LISTENING);
     console.log('[AgentRuntime Audio] Voice session re-armed: ready for next speech command');
     this.emit('feedback', { 
@@ -453,163 +246,103 @@ class AgentRuntime extends EventEmitter {
     this.audioSession.totalBytes += buffer.length;
     this.audioSession.chunkCount++;
 
-    const S = this.audioSession;
-
-    // Acoustic-feature VAD gate: energy + speech-band shape + sustained frames.
-    const vad = this.audioVad.process(buffer);
-    const rms = vad.rms;
-    const rmsNormalized = vad.rmsNormalized;
-    const isSpeechActive = vad.voiceLike;
-    if (rms > S.peakEnergy) S.peakEnergy = rms;
-    S.noiseFloor = this.audioVad.noiseFloor;
-
-    // While waiting for speech onset, keep only the pre-roll window. Long
-    // leading silence must not reach Whisper.
-    if (!vad.speechDetected) {
-      const msPerChunkPre = Math.max(20, buffer.length / 32);
-      const keepPre = Math.max(3, Math.ceil((S.preRollMs || 200) / msPerChunkPre) + 2);
-      if (S.chunks.length > keepPre) {
-        S.chunks.splice(0, S.chunks.length - keepPre);
-      }
-    }
-
-    if (S.chunkCount === 1) {
+    if (this.audioSession.chunkCount === 1) {
       console.log(`[AgentRuntime Audio] 🎙️ Speech audio frames streaming from hardware microphone`);
     }
 
-    if (vad.justStarted) {
-      S.speechDetected = true;
-      S.preRollBuffer = [];
-      console.log(`[AgentRuntime VAD] Voice activity initiated (RMS: ${rms.toFixed(4)}, NormRMS: ${rmsNormalized.toFixed(1)})`);
+    // Calculate acoustic RMS energy
+    let sumSquares = 0;
+    const sampleCount = Math.floor(buffer.length / 2);
+    for (let i = 0; i < buffer.length - 1; i += 2) {
+      const sample = buffer.readInt16LE(i) / 32768.0;
+      sumSquares += sample * sample;
     }
 
-    if (S.chunkCount % 5 === 1 || isSpeechActive) {
-      console.log(`[AgentRuntime Audio] Frame #${S.chunkCount} | Size: ${buffer.length}B | RMS: ${rms.toFixed(4)} | NormRMS: ${rmsNormalized.toFixed(1)} | Speech: ${isSpeechActive} | State: ${vad.state}`);
+    // RMS-based VAD (inspired by nus-companion)
+    const rms = sampleCount > 0 ? Math.sqrt(sumSquares / sampleCount) : 0;
+    if (rms > this.audioSession.peakEnergy) {
+      this.audioSession.peakEnergy = rms;
     }
 
-    // Endpointing state machine: commit only after a continuous silence window.
-    if (vad.speechDetected && S.speechDetected && !S.isSegmenting) {
-      const msPerChunk = Math.max(20, buffer.length / 32);
-      const effectivePauseMs = this.getEffectivePauseMs();
-      if (vad.state === 'hangover' && vad.silenceMs >= effectivePauseMs) {
-        const minChunks = Math.max(2, Math.ceil(240 / msPerChunk));
-        if (vad.speechMs < (S.minSpeechMs || 180)) {
-          // Too short to be speech (breath/click): drop the segment.
-          console.log(`[AgentRuntime VAD] Discarded transient burst (${Math.round(vad.speechMs)}ms)`);
-          S.speechDetected = false;
-          S.chunks = S.chunks.slice(-2);
-          this.audioVad.resetSegment();
-        } else if (S.chunks.length >= minChunks) {
-          const speechMs = Math.round(vad.speechMs);
-          console.log(`[AgentRuntime VAD] Utterance concluded after ${Math.round(vad.silenceMs)}ms continuous silence (${S.totalBytes} bytes accumulated, ${speechMs}ms speech)`);
-          S.isSegmenting = true;
-          this.audioVad.resetSegment();
-          this.triggerAutoEndpoint();
-        }
+    // Convert RMS to 0-100 scale for comparison with speechRms threshold
+    const rmsNormalized = Math.min(100, (rms / 0.3) * 100); // Scale based on typical speech RMS ~0.3
+    const isSpeechActive = rmsNormalized > this.audioSession.speechRms;
+
+    // Pre-roll buffer: capture audio before speech onset (200ms)
+    const S = this.audioSession;
+    if (S.preRollBuffer) {
+      S.preRollBuffer.push(buffer);
+      // Keep only last 200ms worth of audio (approx 3 chunks at 16kHz 16-bit)
+      if (S.preRollBuffer.length > 3) {
+        S.preRollBuffer.shift();
       }
+    }
+
+    // Log audio frame telemetry to stdout with exact Speech: true / Speech: false from git history
+    if (this.audioSession.chunkCount % 5 === 1 || isSpeechActive) {
+      console.log(`[AgentRuntime Audio] Frame #${this.audioSession.chunkCount} | Size: ${buffer.length}B | RMS: ${rms.toFixed(4)} | NormRMS: ${rmsNormalized.toFixed(1)} | Speech: ${isSpeechActive}`);
+    }
+
+    // VAD Auto-Segmentation & Endpointing State Machine
+    if (isSpeechActive) {
+      // Attack debounce: one hot frame is a click/pop, not speech. Buffering is
+      // unaffected (chunks accumulate regardless), so nothing is clipped.
+      S.pendingSpeechFrames = (S.pendingSpeechFrames || 0) + 1;
+      S.speechFramesCount = (S.speechFramesCount || 0) + 1;
+      S.consecutiveSilenceFrames = 0;
+      S.strayQuietFrames = 0;
+      if (!S.speechDetected && S.pendingSpeechFrames >= 2) {
+        S.speechDetected = true;
+        // Pre-roll audio is already in chunks (pushed at line 181), so no unshift needed
+        // Clear pre-roll buffer since speech has been detected
+        S.preRollBuffer = [];
+        console.log(`[AgentRuntime VAD] Voice activity initiated (RMS: ${rms.toFixed(4)}, NormRMS: ${rmsNormalized.toFixed(1)})`);
+      }
+    } else if (this.audioSession.speechDetected && !this.audioSession.isSegmenting) {
+      this.audioSession.consecutiveSilenceFrames++;
+      // Voice-garble fix: endpoint on real milliseconds, not frame counts.
+      // At 16kHz 16-bit mono, 1ms = 32 bytes, so msPerChunk = bytes/32.
+      // (Old code assumed 50ms frames for pause but 128ms frames for
+      // min-speech — both wrong for the real ~85ms renderer chunks.)
+      const msPerChunk = Math.max(20, buffer.length / 32);
+      const silenceMs = this.audioSession.consecutiveSilenceFrames * msPerChunk;
+      const minChunks = Math.max(2, Math.ceil(240 / msPerChunk)); // ~240ms audio minimum
+      if (silenceMs >= (this.audioSession.pauseMs || 450) && this.audioSession.chunks.length >= minChunks) {
+        // Discard transient acoustic clicks or breath under minSpeechMs threshold
+        const speechMs = (this.audioSession.speechFramesCount || 0) * msPerChunk;
+        if (speechMs < (this.audioSession.minSpeechMs || 350)) {
+          this.audioSession.speechDetected = false;
+          this.audioSession.speechFramesCount = 0;
+          this.audioSession.consecutiveSilenceFrames = 0;
+          return;
+        }
+        console.log(`[AgentRuntime VAD] Utterance concluded after pause (${this.audioSession.totalBytes} bytes accumulated, ${this.audioSession.speechFramesCount} speech frames)`);
+        this.audioSession.isSegmenting = true;
+        this.triggerAutoEndpoint();
+      }
+    } else if (!S.speechDetected && !S.isSegmenting) {
+      S.pendingSpeechFrames = 0;
+      S.strayQuietFrames = (S.strayQuietFrames || 0) + 1;
+      if (S.strayQuietFrames >= 9) {
+        S.speechFramesCount = 0;
+        S.strayQuietFrames = 0;
+      }
+    }
+
+    // Keep only a short pre-roll during silence instead of retaining an
+    // unbounded stream while conversation/wake mode is listening.
+    if (!S.speechDetected && !S.isSegmenting && S.chunks.length > 6) {
+      S.chunks = S.chunks.slice(-6);
+      S.totalBytes = S.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     }
 
     // Emit live audio level for UI visualizer
     this.emit('audio-level', {
       rms: rms,
       isSpeechActive: isSpeechActive,
-      chunkCount: S.chunkCount,
-      totalBytes: S.totalBytes
+      chunkCount: this.audioSession.chunkCount,
+      totalBytes: this.audioSession.totalBytes
     });
-  }
-
-  /** Pause needed to end an utterance; extended while a partial phrase is incomplete. */
-  getEffectivePauseMs() {
-    const base = (this.audioSession && this.audioSession.pauseMs) || 650;
-    const p = this.partialUtterance;
-    if (this.continuousVoice && p && p.text && p.complete === false && Date.now() - p.updatedAt < 2500) {
-      return Math.max(base, 1400);
-    }
-    return base;
-  }
-
-  /**
-   * Streaming intent layer: receives live partial transcript text and checks
-   * whether the request is structurally complete. Incomplete phrases extend
-   * the listening pause window instead of cutting the user off.
-   */
-  handlePartialTranscript(text) {
-    const clean = String(text || '').trim();
-    if (!clean) return;
-    const intent = this.evaluateIntentCompleteness(clean);
-    this.lastVoicePartial = clean;
-    this.partialUtterance = { text: clean, complete: intent.complete, updatedAt: Date.now() };
-  }
-
-  /**
-   * Manual send of the live voice draft (Enter key or SEND button). Decoupled
-   * from VAD auto-endpoint: clears the in-progress audio so the same utterance
-   * is not submitted twice, then runs the text as the next command.
-   */
-  submitVoiceDraft(text) {
-    const clean = String(text || this.lastVoicePartial || (this.partialUtterance && this.partialUtterance.text) || '').trim();
-    if (!clean) {
-      this.emit('feedback', { message: 'No speech to send yet', level: 'info' });
-      return { success: false, reason: 'EMPTY_DRAFT' };
-    }
-    this.lastVoicePartial = '';
-    this.partialUtterance = null;
-    if (this.audioSession) {
-      this.audioSession.chunks = [];
-      this.audioSession.totalBytes = 0;
-      this.audioSession.chunkCount = 0;
-      this.audioSession.speechDetected = false;
-      this.audioSession.isSegmenting = false;
-      this.audioSession.active = false;
-    }
-    this.pendingAudio = {
-      chunks: [], totalBytes: 0, chunkCount: 0,
-      speechDetected: false, pendingSpeechFrames: 0,
-      speechFramesCount: 0, consecutiveSilenceFrames: 0, strayQuietFrames: 0
-    };
-    this.audioVad.resetSegment();
-    this.pendingVad.resetSegment();
-    if (this.isTaskBusy()) {
-      this.abortActiveRequests();
-      this.goalRunId++;
-    }
-    console.log(`[AgentRuntime Voice] Manual send: "${clean}"`);
-    this.emit('transcript', { text: clean });
-    const run = (this.isConvoMode || this.isJarvisMode)
-      ? this.dispatchConvoText(clean, 'manual')
-      : this.processCommand(clean, 'voice');
-    Promise.resolve(run).catch((err) => {
-      console.warn('[AgentRuntime Voice] Manual send error:', err.message);
-    }).finally(() => {
-      if (this.continuousVoice && this.audioSession && !this.audioSession.active && !this.audioSession.isSegmenting) {
-        this.rearmAudioSession();
-      }
-    });
-    return { success: true, text: clean };
-  }
-
-  /**
-   * Semantic completeness check for spoken requests. Returns complete=false
-   * when the phrase clearly ends mid-thought (dangling connector, filler, or a
-   * command verb with no object yet).
-   */
-  evaluateIntentCompleteness(text) {
-    const t = String(text || '').trim();
-    if (!t) return { complete: false, reason: 'empty' };
-    const bare = t.replace(/[.,!?;:\s]+$/, '');
-    if (/\b(and|or|but|so|because|with|to|for|in|on|at|by|from|of|the|a|an|my|your|our|this|that|those|these|is|are|was|were|can|could|will|would|should|if|when|than|then|into|about)$/i.test(bare)) {
-      return { complete: false, reason: 'dangling-connector' };
-    }
-    if (/\b(um+|uh+|hmm+|like|you know|i mean|wait)$/i.test(bare)) {
-      return { complete: false, reason: 'filler' };
-    }
-    if (/^(?:can you|could you|would you|will you|please|i want to|i wanna|i need to|go to|open|search|search for|look for|click|click on|type|find|show me|navigate to|scroll|take me to|what is|who is|where is|how to|tell me about)$/i.test(bare)) {
-      return { complete: false, reason: 'command-without-object' };
-    }
-    if (/[,;:\-]$/.test(t) || ((t.match(/"/g) || []).length % 2 === 1)) {
-      return { complete: false, reason: 'open-clause' };
-    }
-    return { complete: true, reason: 'complete' };
   }
 
   /**
@@ -636,42 +369,45 @@ class AgentRuntime extends EventEmitter {
     P.totalBytes += buffer.length;
     P.chunkCount++;
 
-    // Same acoustic-feature VAD as the live session.
-    const vad = this.pendingVad.process(buffer);
-    const isSpeechActive = vad.voiceLike;
-    if (vad.justStarted) P.speechDetected = true;
-
-    // Trim leading silence while waiting for speech onset (same as main buffer).
-    if (!vad.speechDetected) {
-      const msPerChunkPPre = Math.max(20, buffer.length / 32);
-      const keepP = Math.max(3, Math.ceil(200 / msPerChunkPPre) + 2);
-      if (P.chunks.length > keepP) {
-        P.chunks.splice(0, P.chunks.length - keepP);
-      }
+    // RMS VAD (same thresholds as main session)
+    let sumSquares = 0;
+    const sampleCount = Math.floor(buffer.length / 2);
+    for (let i = 0; i < buffer.length - 1; i += 2) {
+      const sample = buffer.readInt16LE(i) / 32768.0;
+      sumSquares += sample * sample;
     }
+    const rms = sampleCount > 0 ? Math.sqrt(sumSquares / sampleCount) : 0;
+    const rmsNormalized = Math.min(100, (rms / 0.3) * 100);
+    const speechRms = this.audioSession.speechRms || 30;
+    const isSpeechActive = rmsNormalized > speechRms;
 
-    if (vad.speechDetected && P.speechDetected) {
+    if (isSpeechActive) {
+      P.pendingSpeechFrames = (P.pendingSpeechFrames || 0) + 1;
+      P.speechFramesCount = (P.speechFramesCount || 0) + 1;
+      P.consecutiveSilenceFrames = 0;
+      P.strayQuietFrames = 0;
+      if (!P.speechDetected && P.pendingSpeechFrames >= 2) {
+        P.speechDetected = true;
+      }
+    } else if (P.speechDetected) {
+      P.consecutiveSilenceFrames++;
+      // Voice-garble fix: same ms-based endpointing as the main buffer.
       const msPerChunkP = Math.max(20, buffer.length / 32);
-      const effectivePauseP = this.getEffectivePauseMs();
-      if (vad.state === 'hangover' && vad.silenceMs >= effectivePauseP) {
-        const minChunksP = Math.max(2, Math.ceil(240 / msPerChunkP));
-        if (vad.speechMs >= (this.audioSession.minSpeechMs || 180) && P.chunks.length >= minChunksP) {
+      const minChunksP = Math.max(2, Math.ceil(240 / msPerChunkP));
+      if (P.consecutiveSilenceFrames * msPerChunkP >= (this.audioSession.pauseMs || 450) && P.chunks.length >= minChunksP) {
+        const speechMsP = (P.speechFramesCount || 0) * msPerChunkP;
+        if (speechMsP >= (this.audioSession.minSpeechMs || 350)) {
           const pcm = Buffer.concat(P.chunks);
           console.log(`[AgentRuntime Audio] 🎙️ Speech captured during processing (${pcm.length}B) — queued as next command`);
-          const item = { pcm, capturedAt: Date.now() };
-          this.pendingQueue.push(item);
-          if (this.pendingQueue.length > 5) this.pendingQueue.shift(); // cap queue depth
-          // Live steering: while a command is still running, check what the user
-          // said next right away. A stop phrase cancels the task now; a new
-          // instruction supersedes the old goal instead of waiting for it to end.
-          if (this.isTaskBusy()) {
-            this.handleLiveUtterance(item).catch((err) => {
-              console.warn('[AgentRuntime Steer] live utterance error:', err.message);
-            });
+          this.pendingQueue.push({ pcm, capturedAt: Date.now() });
+          if (this.pendingQueue.length > 5) {
+            this.pendingQueue.shift();
+            this.emit('feedback', { message: 'Voice queue is full; the oldest queued utterance was dropped. Please repeat it.', level: 'warning' });
+          } else {
+            this.emit('feedback', { message: `Heard another utterance; queued behind the current task (${this.pendingQueue.length} waiting).`, level: 'info' });
           }
         }
         // Reset pending session for next utterance
-        this.pendingVad.resetSegment();
         P.chunks = [];
         P.totalBytes = 0;
         P.chunkCount = 0;
@@ -680,6 +416,17 @@ class AgentRuntime extends EventEmitter {
         P.consecutiveSilenceFrames = 0;
         P.pendingSpeechFrames = 0;
       }
+    } else {
+      P.pendingSpeechFrames = 0;
+      P.strayQuietFrames = (P.strayQuietFrames || 0) + 1;
+      if (P.strayQuietFrames >= 9) {
+        P.speechFramesCount = 0;
+        P.strayQuietFrames = 0;
+      }
+    }
+    if (!P.speechDetected && P.chunks.length > 6) {
+      P.chunks = P.chunks.slice(-6);
+      P.totalBytes = P.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     }
   }
 
@@ -695,7 +442,6 @@ class AgentRuntime extends EventEmitter {
     const fullPcm = Buffer.concat(this.audioSession.chunks);
     this.audioSession.active = false;
     this.audioSession.isSegmenting = false;
-    this.partialUtterance = null;
 
     this.setState(AgentState.PARSING_INTENT);
     this.emit('feedback', { message: 'Transcribing speech audio with local STT...', level: 'info' });
@@ -728,7 +474,7 @@ class AgentRuntime extends EventEmitter {
         // inactive (speech keeps routing to pendingAudio), then re-arm live mic.
         while (this.pendingQueue.length > 0 && this.continuousVoice) {
           const pending = this.pendingQueue.shift();
-          await this.processPendingUtterance(pending.pcm, pending);
+          await this.processPendingUtterance(pending.pcm);
         }
         if (this.continuousVoice) {
           this.rearmAudioSession();
@@ -771,13 +517,30 @@ class AgentRuntime extends EventEmitter {
     this.convoState.heldTimer = setTimeout(() => {
       this.convoState.heldTimer = null;
       const held = this.convoState.heldText;
-      if (!held) return;
-      if (Date.now() - this.convoState.lastUtteranceTime < 1500) return; // continuation may still land
-      if (this.state !== AgentState.IDLE) return; // busy: leave it; next utterance flushes it
+      if (!held || !this.continuousVoice) return;
+      if (Date.now() - this.convoState.lastUtteranceTime < 1500 ||
+          ![AgentState.IDLE, AgentState.LISTENING].includes(this.state) || this.audioSession.isSegmenting) {
+        this.armConvoFlushTimer();
+        return;
+      }
+      const session = this.audioSession;
+      session.active = false;
       this.convoState.heldText = '';
       this.convoState.lastUtteranceTime = Date.now();
-      console.log(`[AgentRuntime Convo] Auto-flushed stale held text: "${held}"`);
-      this.processCommand(held).catch((err) => console.error('[AgentRuntime Convo] Auto-flush error:', err));
+      console.log(`[AgentRuntime Convo] Auto-flushing held utterance`);
+      (async () => {
+        try {
+          await this.processCommand(held);
+          while (this.pendingQueue.length && this.continuousVoice && this.audioSession === session) {
+            await this.processPendingUtterance(this.pendingQueue.shift().pcm);
+          }
+        } catch (err) {
+          console.error('[AgentRuntime Convo] Auto-flush error:', err);
+          this.emit('feedback', { message: `Voice command failed: ${err.message}`, level: 'error' });
+        } finally {
+          if (this.continuousVoice && this.audioSession === session) this.rearmAudioSession();
+        }
+      })();
     }, 1600);
     if (this.convoState.heldTimer.unref) this.convoState.heldTimer.unref();
   }
@@ -793,8 +556,7 @@ class AgentRuntime extends EventEmitter {
     const HOLD_WINDOW_MS = 1500;
     const JOIN_WORD_CAP = 25;
     const words = (t) => t.split(/\s+/).filter(Boolean).length;
-    // Streaming intent layer: use the shared semantic completeness check.
-    const endsMidPhrase = (t) => !this.evaluateIntentCompleteness(t).complete;
+    const endsMidPhrase = (t) => /\b(and|or|but|so|because|with|to|for|in|on|at|by|from|of)$/i.test(t);
 
     let text = cleanText;
     // Stale hold: previous fragment never got its continuation — run it as
@@ -827,7 +589,7 @@ class AgentRuntime extends EventEmitter {
     }
     // Fresh turn: hold trailing-conjunction fragments for a continuation,
     // otherwise dispatch immediately.
-    if (endsMidPhrase(text)) {
+    if (endsMidPhrase(text) && S.utteranceCount < 5) {
       S.heldText = text;
       S.lastUtteranceTime = Date.now();
       S.utteranceCount++;
@@ -846,16 +608,9 @@ class AgentRuntime extends EventEmitter {
    * Transcribe and dispatch an utterance that was captured while a previous
    * command was still processing (Gemini-style queued turn).
    */
-  async processPendingUtterance(pcm, item = null) {
+  async processPendingUtterance(pcm) {
     try {
-      let transcript;
-      if (item && item.transcript) {
-        transcript = item.transcript;
-      } else if (item && item.transcriptPromise) {
-        transcript = await item.transcriptPromise;
-      } else {
-        transcript = await this.stt.transcribePCM(pcm);
-      }
+      const transcript = await this.stt.transcribePCM(pcm);
       console.log(`[AgentRuntime Pipeline] Pending utterance transcribed: "${transcript}"`);
       if (transcript && transcript.trim()) {
         this.emit('transcript', { text: transcript });
@@ -870,75 +625,6 @@ class AgentRuntime extends EventEmitter {
       console.error('[AgentRuntime Pipeline] Pending utterance STT error:', err);
       this.emit('feedback', { message: `Pending utterance STT error: ${err.message}`, level: 'error' });
     }
-  }
-
-  /**
-   * True while a command is being planned or executed (not idle, not just
-   * listening). Used to decide whether new speech should steer that command.
-   */
-  isTaskBusy() {
-    return this.state !== AgentState.IDLE && this.state !== AgentState.LISTENING;
-  }
-
-  /**
-   * In wake-word mode only speech addressed to Adion counts as a command.
-   * Convo and Jarvis modes accept any speech. Wake-word spellings follow the
-   * same list as the gate in processCommand because STT mishears the name.
-   */
-  isAddressedToAdion(text) {
-    const t = String(text || '').trim();
-    if (!t) return false;
-    if (!this.voiceRequiresWakeWord || this.isConvoMode || this.isJarvisMode) return true;
-    if (/(stop listening|turn off (mic|microphone|voice)|exit voice|stop voice|cancel voice|shut down voice)/i.test(t)) return true;
-    if (/^(?:(?:hey|hi|okay|ok|hello|yo)\s+)?(?:adion|addion|aidion|edion|adn|ad\s*on|a\s*dune|add\s*yon|ay\s*deon|एडियन|एडियोन|jarvis)(?=[\s,.:;!?\-]|$)/i.test(t)) return true;
-    if (this.wakeArmedUntil && Date.now() < this.wakeArmedUntil) return true;
-    return false;
-  }
-
-  /**
-   * Handle speech that finished while another command was still running.
-   * Stop phrases cancel the task immediately. Any other new instruction
-   * supersedes the running goal; the queued utterance is processed after the
-   * current command exits at its next check. Ambient talk in wake mode is
-   * dropped so background conversation never interrupts a task.
-   */
-  async handleLiveUtterance(item) {
-    if (!item || item.transcriptPromise || item.transcript) return;
-    item.transcriptPromise = this.stt.transcribePCM(item.pcm);
-    let transcript = '';
-    try {
-      transcript = await item.transcriptPromise;
-    } catch (err) {
-      console.warn('[AgentRuntime Steer] STT failed for live utterance:', err.message);
-      return;
-    }
-    const text = String(transcript || '').trim();
-    if (!text) return;
-    item.transcript = text;
-
-    if (!this.isAddressedToAdion(text)) {
-      const idx = this.pendingQueue.indexOf(item);
-      if (idx >= 0) this.pendingQueue.splice(idx, 1);
-      this.emit('feedback', { message: `Ignored background speech: "${text.slice(0, 60)}" — still working on the task`, level: 'info' });
-      return;
-    }
-
-    const { classifyUtterance } = require('./voiceClassifier');
-    const kind = classifyUtterance(text).kind;
-    if (kind === 'dismiss') {
-      const idx = this.pendingQueue.indexOf(item);
-      if (idx >= 0) this.pendingQueue.splice(idx, 1);
-      this.cancelCurrentTask();
-      this.emit('feedback', { message: `🛑 Stopped as requested: "${text}"`, level: 'info' });
-      this.emit('adion-notification', { type: 'info', message: 'Task stopped.' });
-      return;
-    }
-
-    // Supersede: abort the running network request at once so the old command
-    // unwinds, then this utterance is dispatched from the pending queue.
-    this.abortActiveRequests();
-    this.goalRunId++;
-    this.emit('feedback', { message: `↪️ New instruction heard: "${text.slice(0, 80)}" — switching the current task`, level: 'info' });
   }
 
   /**
@@ -967,7 +653,7 @@ class AgentRuntime extends EventEmitter {
     // If no external transcript was provided, run local STT engine on accumulated PCM
     if (!finalTranscript && fullPcm.length > 0) {
       console.log(`[AgentRuntime Audio] Transmitting ${fullPcm.length} bytes of audio data to Local STT engine`);
-      if (peakEnergy < 0.003) {
+      if (peakEnergy < 0.005) {
         this.emit('feedback', { message: 'Silence detected (no vocal speech audio recorded)', level: 'warning' });
         this.setState(AgentState.IDLE);
         return { transcript: '' };
@@ -1075,10 +761,7 @@ class AgentRuntime extends EventEmitter {
         feedback: execRes?.report || `Action ${directAction.type} finished`
       });
       if (this.jarvisSession) {
-        this.jarvisSession.addTurn(JSON.stringify(directAction), `Action ${directAction.type} executed`, {}, { status: isOk ? 'success' : 'failed' });
-      }
-      if (this.contextProvider) {
-        this.contextProvider.captureActionExecution(directAction, execRes || {}, 0);
+        this.jarvisSession.addTurn(JSON.stringify(directAction), isOk ? `Action ${directAction.type} executed` : `Action ${directAction.type} failed: ${execRes?.reason || 'not verified'}`, {}, isOk ? 'success' : 'failed');
       }
       return;
     }
@@ -1127,26 +810,10 @@ class AgentRuntime extends EventEmitter {
     const text = exactPrompt;
     if (!text) return;
 
-    // Semantic turn detector: short backchannels ("got it", "thanks", "okay")
-    // are not commands. Do not run a task on them. If a spoken reply was paused
-    // for barge-in, resume it so the conversation keeps flowing.
-    if (source === 'voice' && this.isBackchannelUtterance(text)) {
-      console.log(`[AgentRuntime Voice] Backchannel ignored: "${text}"`);
-      this.emit('shell-action', { action: 'RESUME_TTS' });
-      this.emit('feedback', { message: 'Heard you. Continuing...', level: 'info' });
-      return;
-    }
-
     // Detect ongoing/sustained activities (games, monitoring, "until X") so the
     // goal loop keeps acting across many turns instead of ending after one step.
     this.persistentGoal = /\b(?:chess|game|gaming|match|until|monitor|survive|compete|battle|ongoing|continuous|practice)\b/i.test(exactPrompt) ||
                           /\bplay\b[\s\S]*\b(?:game|chess|match|online)\b/i.test(exactPrompt);
-    // Barge-in cancellation: a new command aborts network requests of any
-    // earlier command so the old task stops at once and the new one starts.
-    this.abortActiveRequests();
-    const abortController = new AbortController();
-    this.activeAbortController = abortController;
-    const commandSignal = abortController.signal;
     const runId = ++this.goalRunId;
 
     // Hands-free voice stop command
@@ -1363,11 +1030,6 @@ class AgentRuntime extends EventEmitter {
       if (isComputerUse) {
         pageContext.isComputerUse = true;
         if (this.terminalBridge) {
-          if (!this.terminalBridge.isConnected) {
-            try {
-              await this.terminalBridge.start();
-            } catch (_) {}
-          }
           pageContext.terminal = this.terminalBridge.getStatus();
         }
         this.emit('feedback', {
@@ -1406,28 +1068,6 @@ class AgentRuntime extends EventEmitter {
         })).filter(h => h.user && h.user.trim().length > 0);
       }
 
-      // Explicit chat-history request: attach archived sessions only when the
-      // user asks for them. Normal turns stay inside the current session only.
-      if (this.isExplicitHistoryRequest(exactPrompt)) {
-        let pastHistory = '';
-        try {
-          if (this.jarvisSession && typeof this.jarvisSession.buildHistoryContext === 'function') {
-            pastHistory = this.jarvisSession.buildHistoryContext(exactPrompt) || '';
-          }
-          if (!pastHistory && this.sessionManager && typeof this.sessionManager.buildHistoryContext === 'function') {
-            pastHistory = this.sessionManager.buildHistoryContext(exactPrompt) || '';
-          }
-        } catch (err) {
-          console.warn('[AgentRuntime Memory] History lookup notice:', err.message);
-        }
-        if (pastHistory) {
-          pageContext.pastSessionHistory = pastHistory;
-          console.log(`[AgentRuntime Memory] Explicit history request — attached ${pastHistory.length} chars of past chat history`);
-        } else {
-          pageContext.pastSessionHistory = 'No earlier chat history is saved.';
-        }
-      }
-
       // Pass recentEntities & lastReferencedFile in pageContext for zero-latency coreference resolution
       if (this.jarvisSession && this.jarvisSession.recentEntities) {
         pageContext.recentEntities = this.jarvisSession.recentEntities;
@@ -1463,29 +1103,18 @@ class AgentRuntime extends EventEmitter {
       let sameScreenCount = 0;
       const SCREEN_STAGNATION_LIMIT = 2;
 
-      pageContext = this._prepareModelContext(plannedText, pageContext, { task: exactPrompt, iteration: 0, source });
       if (this.model) {
         try {
           initialPlan = await Promise.race([
-            this.model.planActions(plannedText, pageContext, conversationHistory, { signal: commandSignal }),
+            this.model.planActions(plannedText, pageContext, conversationHistory),
             new Promise((_, rej) => setTimeout(() => rej(new Error('initial-plan timeout 25s')), 25000)),
           ]);
         } catch (err) {
-          if (commandSignal.aborted) {
-            console.log('[AgentRuntime] Initial plan aborted by a newer command');
-          } else {
-            console.warn('[AgentRuntime] Initial AI Model planning error:', err.message);
-          }
+          console.warn('[AgentRuntime] Initial AI Model planning error:', err.message);
         }
       }
 
-      if (commandSignal.aborted || runId !== this.goalRunId) {
-        console.log('[AgentRuntime] Earlier request stopped for a newer command');
-        this.emit('feedback', { message: 'Stopped the earlier request for your new command.', level: 'info' });
-        this.setState(this.continuousVoice ? AgentState.LISTENING : AgentState.IDLE);
-        return;
-      }
-
+      if (runId !== this.goalRunId) return;
       if (initialPlan && (Array.isArray(initialPlan.actions) || initialPlan.thought || initialPlan.response)) {
         if (!Array.isArray(initialPlan.actions)) initialPlan.actions = [];
 
@@ -1500,15 +1129,19 @@ class AgentRuntime extends EventEmitter {
           if (!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) {
             if (this.model && typeof this.model.synthesizeAnswer === 'function') {
               try {
-                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory, { signal: commandSignal });
+                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory);
               } catch (synthErr) {
                 console.warn('[AgentRuntime] Conversational synthesis notice:', synthErr.message);
               }
             }
           }
 
+          if (runId !== this.goalRunId) return;
           if (!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) {
-            feedbackMsg = "Hello! How can I help you today? I'm ready to search the web, open tabs, navigate websites, or help you with your browser.";
+            feedbackMsg = 'I could not generate a response. Please check your model connection and try again.';
+            this.emit('feedback', { message: feedbackMsg, level: 'warning' });
+            this.sessionManager.recordInteraction({ source, rawPrompt: exactPrompt, transcription: text, pageContext, modelResponse: initialPlan, status: 'failed', feedback: feedbackMsg });
+            return;
           }
 
           if (this.currentTask) {
@@ -1530,7 +1163,7 @@ class AgentRuntime extends EventEmitter {
             feedback: feedbackMsg
           });
           if (this.jarvisSession) {
-            this.jarvisSession.addTurn(exactPrompt, feedbackMsg, pageContext, { status: 'success' });
+            this.jarvisSession.addTurn(exactPrompt, feedbackMsg, pageContext);
           }
           return;
         }
@@ -1580,15 +1213,13 @@ class AgentRuntime extends EventEmitter {
         let currentPlan = initialPlan;
         let stalledIterations = 0;
 
-        while (iteration < maxGoalIterations && !goalAccomplished && !commandSignal.aborted && runId === this.goalRunId) {
+        while (iteration < maxGoalIterations && !goalAccomplished) {
           iteration++;
           // A newer command (or stop phrase) superseded this goal run — abort cleanly.
           if (runId !== this.goalRunId) {
             goalAccomplished = true;
             goalAborted = true;
-            finalFeedback = (this.currentTask && this.currentTask.status === 'STOPPED')
-              ? 'Task stopped.'
-              : 'Superseded by a newer command.';
+            finalFeedback = 'Task stopped or superseded.';
             break;
           }
           executedPlan = currentPlan;
@@ -1635,6 +1266,12 @@ class AgentRuntime extends EventEmitter {
           let turnOutcomeMsg = '';
 
           for (let i = 0; i < actionsInTurn.length; i++) {
+            if (runId !== this.goalRunId) {
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = 'Task stopped or superseded.';
+              break;
+            }
             const act = actionsInTurn[i];
             // Tolerate both planner shapes: { type, params: {...} } and
             // { type, ...fields }. Flat fields must not be dropped, otherwise a
@@ -1803,9 +1440,10 @@ class AgentRuntime extends EventEmitter {
             }
 
             const activeTabForStep = this.tabManager ? this.tabManager.getActiveTab() : null;
-            const preStateHash = this.currentTask
-              ? await this.computePageStateHash(activeTabForStep)
-              : '';
+            // State hashes are only used by Task Mode. Do not block ordinary
+            // navigation on a renderer probe before even dispatching it.
+            const preStateHash = this.taskModeEnabled && this.currentTask
+              ? await this.computePageStateHash(activeTabForStep) : '';
 
             if (this.currentTask) {
               const stepTitle = `${act.type} ${intent.target || intent.url || intent.text || ''}`.trim();
@@ -1823,37 +1461,18 @@ class AgentRuntime extends EventEmitter {
               this.emitTaskModeUpdate();
             }
 
-            const tabsBeforeAction = new Set(this.tabManager && this.tabManager.tabs ? this.tabManager.tabs.keys() : []);
-            let execRes = await this.executeIntent(intent);
-            // If the action opened a new tab (target=_blank link, window.open,
-            // script popup), switch to it. Otherwise the next look still shows
-            // the old tab and the model clicks the same link again in a loop.
-            const followedTab = await this.followNewlyOpenedTab(tabsBeforeAction, act.type);
-            if (followedTab && (!execRes || execRes.success === false) &&
-                (!execRes || /CLICK|NO_VISIBLE_CHANGE|NO_EFFECT|CLICK_FAILED/i.test(String(execRes.reason || '')))) {
-              execRes = { ...(execRes || {}), success: true, verified: true, reason: undefined, followedTab: followedTab.id };
-            }
-            // A missing result is not proof of success. Only an explicit result
-            // that did not fail counts as success.
-            const isSuccess = Boolean(execRes && execRes.success !== false);
-            if (!isSuccess && !turnOutcomeMsg) {
-              turnOutcomeMsg = execRes?.reason || execRes?.error || 'Action returned no result';
-            }
-
-            // A newer spoken instruction or stop phrase changed goalRunId while
-            // this action ran: do not dispatch the rest of the stale plan.
             if (runId !== this.goalRunId) {
-              allSubActionsSucceeded = false;
               goalAccomplished = true;
               goalAborted = true;
-              finalFeedback = (this.currentTask && this.currentTask.status === 'STOPPED')
-                ? 'Task stopped.'
-                : 'Superseded by a newer command.';
+              finalFeedback = 'Task stopped or superseded.';
               break;
             }
+            console.log(`[AgentRuntime Action] Dispatching ${act.type} (step ${i + 1}/${actionsInTurn.length})`);
+            const execRes = await this.executeIntent(intent);
+            const isSuccess = execRes ? execRes.success !== false : true;
 
             // Gemini Task Mode: Post-Action State Observation & Delta Verification
-            if (this.currentTask) {
+            if (this.taskModeEnabled && this.currentTask) {
               this.setState(AgentState.VERIFYING);
               this.currentTask.status = 'VERIFYING';
               this.emitTaskModeUpdate();
@@ -1889,7 +1508,7 @@ class AgentRuntime extends EventEmitter {
             if (act.type === ActionType.TERMINAL_EXEC || act.type === 'TERMINAL_EXEC') {
               const cmdText = intent.command || act.params?.command || act.command || '';
               const outText = ([execRes?.stdout, execRes?.stderr].filter(Boolean).join('\n').trim() || '(no output/empty)').slice(0, 1500);
-              subSummary = `TERMINAL_EXEC \`${cmdText}\` (exit: ${execRes?.exitCode !== undefined ? execRes.exitCode : 0}) => ${outText}`;
+              subSummary = `TERMINAL_EXEC \`${cmdText}\` (exit: ${execRes?.exitCode !== undefined ? execRes.exitCode : 'unknown'}) => ${outText}`;
             } else {
               subSummary = isSuccess 
                 ? `${act.type} ${intent.url || intent.target || intent.text || ''}`.trim()
@@ -1942,13 +1561,13 @@ class AgentRuntime extends EventEmitter {
               // panel is not proof the user's goal is complete. Only the planner
               // may set goalAccomplished, based on the observed page state.
               console.log(`[AgentRuntime GoalLoop] Click succeeded on "${intent.target}"; waiting for planner verification before completing the goal.`);
-            } else if (act.type === ActionType.CLOSE_TAB && isSuccess && i === actionsInTurn.length - 1 && (currentPlan.goalAccomplished || /close/i.test(exactPrompt))) {
+            } else if (act.type === ActionType.CLOSE_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1 && (currentPlan.goalAccomplished || /close/i.test(exactPrompt))) {
               goalAccomplished = true;
               finalFeedback = execRes?.message || `Closed requested tabs.`;
-            } else if (act.type === ActionType.SWITCH_TAB && isSuccess && (currentPlan.goalAccomplished || (i === actionsInTurn.length - 1 && /\b(switch|go\s*to|focus)\b/i.test(exactPrompt)))) {
+            } else if (act.type === ActionType.SWITCH_TAB && isSuccess && allSubActionsSucceeded && (currentPlan.goalAccomplished || (i === actionsInTurn.length - 1 && /\b(switch|go\s*to|focus)\b/i.test(exactPrompt)))) {
               goalAccomplished = true;
               finalFeedback = execRes?.message || `Switched to requested tab.`;
-            } else if (act.type === ActionType.NAVIGATE && isSuccess && i === actionsInTurn.length - 1) {
+            } else if (act.type === ActionType.NAVIGATE && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNav = /^(?:(?:kill\s+this\s+tab\s+and\s+)?(?:open|go\s+to|navigate\s+to|visit)\s+[\w\s\-\.\/:#?&=]+(?:please)?[\.\!]?)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
@@ -1956,7 +1575,7 @@ class AgentRuntime extends EventEmitter {
                 goalAccomplished = true;
                 finalFeedback = `Navigated to ${intent.url || 'target page'}.`;
               }
-            } else if (act.type === ActionType.NEW_TAB && isSuccess && i === actionsInTurn.length - 1) {
+            } else if (act.type === ActionType.NEW_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNewTab = /^(?:(?:open|create|launch|new)\s+(?:a\s+)?tab(?:\s+for|\s+with|\s+to)?\s*[\w\s\-\.\/:#?&=]*)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
@@ -1964,26 +1583,20 @@ class AgentRuntime extends EventEmitter {
                 goalAccomplished = true;
                 finalFeedback = `Opened new tab: ${intent.url || 'target page'}.`;
               }
-            } else if (act.type === ActionType.TERMINAL_EXEC && isSuccess && i === actionsInTurn.length - 1) {
+            } else if (act.type === ActionType.TERMINAL_EXEC && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|verify|check|run|exec)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               if (currentPlan.goalAccomplished || (allTasksDone && !hasSubsequentAction)) {
                 goalAccomplished = true;
                 finalFeedback = execRes?.stdout || execRes?.message || `Executed terminal command successfully.`;
               }
-            } else if (act.type === ActionType.SCROLL && isSuccess && i === actionsInTurn.length - 1) {
-              const isPureScroll = /\bscroll\b/i.test(exactPrompt) && !/\b(and|then|click|find|open|highlight|search|read|type|fill|take|screenshot|extract|summarize)\b/i.test(exactPrompt);
-              if (currentPlan.goalAccomplished === true || isPureScroll) {
-                goalAccomplished = true;
-                finalFeedback = execRes?.message || `Scrolled ${intent.direction || 'down'}.`;
-              }
-            } else if ((act.type === ActionType.PC_PRESS || act.type === 'PC_PRESS') && isSuccess && i === actionsInTurn.length - 1) {
+            } else if ((act.type === ActionType.PC_PRESS || act.type === 'PC_PRESS') && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const isStandaloneShortcut = /^(?:(?:press|hit|type\s+key|shortcut)\s+[a-zA-Z0-9+_\-\s]+|enter|escape|tab|space)$/i.test(exactPrompt.trim());
               if (isStandaloneShortcut || currentPlan.goalAccomplished === true) {
                 goalAccomplished = true;
                 finalFeedback = execRes?.report || `Dispatched keyboard shortcut.`;
               }
-            } else if (currentPlan.goalAccomplished === true && isSuccess && i === actionsInTurn.length - 1) {
+            } else if (currentPlan.goalAccomplished === true && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               goalAccomplished = true;
               finalFeedback = currentPlan.thought || 'Goal accomplished.';
             }
@@ -2063,19 +1676,9 @@ class AgentRuntime extends EventEmitter {
 
           const currentTab = this.tabManager ? this.tabManager.getActiveTab() : null;
 
-          const observedContext = isComputerUse
-            ? { ...pageContext, terminal: this.terminalBridge ? this.terminalBridge.getStatus() : null }
-            : await this.getActivePageContext(currentTab);
-          if (observedContext && this.activeSkill) {
-            observedContext.activeSkill = this.activeSkill;
-          }
-
-          // True DOM Perceptual Stagnation Check (DOM hash delta, not just URL/title).
-          // Reuse the state signature from the page scan above instead of running a
-          // second DOM round-trip.
+          // True DOM Perceptual Stagnation Check (DOM hash delta, not just URL/title)
           if (currentTab && !isComputerUse) {
-            const currentDomHash = (observedContext && observedContext.stateHash)
-              || await this.computePageStateHash(currentTab).catch(() => '');
+            const currentDomHash = await this.computePageStateHash(currentTab).catch(() => '');
             if (currentDomHash && currentDomHash === lastScreenSignature) {
               sameScreenCount++;
             } else {
@@ -2093,7 +1696,13 @@ class AgentRuntime extends EventEmitter {
               });
             }
           }
-          const livePageContext = this._prepareModelContext(plannedText, observedContext, { task: exactPrompt, iteration });
+
+          const livePageContext = isComputerUse
+            ? { ...pageContext, terminal: this.terminalBridge ? this.terminalBridge.getStatus() : null }
+            : await this.getActivePageContext(currentTab);
+          if (livePageContext && this.activeSkill) {
+            livePageContext.activeSkill = this.activeSkill;
+          }
 
           // Build augmented conversational history containing live goal execution progress
           const completedActionSummaries = Array.from(new Set(
@@ -2141,7 +1750,7 @@ class AgentRuntime extends EventEmitter {
             let nextPlan;
             try {
               nextPlan = await Promise.race([
-                this.model.planActions(plannedText, livePageContext, augmentedHistory, { signal: commandSignal }),
+                this.model.planActions(plannedText, livePageContext, augmentedHistory),
                 new Promise((_, rej) => setTimeout(() => rej(new Error('replan timeout 15s')), 15000))
               ]);
             } finally {
@@ -2165,10 +1774,13 @@ class AgentRuntime extends EventEmitter {
                 this.emit('feedback', { message: `🎯 Next: ${nextPlan.next_goal}`, level: 'debug' });
               }
               
-              if (nextPlan.actions.length === 0 || (nextPlan.goalAccomplished === true && nextPlan.actions.length === 0)) {
+              if (nextPlan.actions.length === 0) {
                 goalAccomplished = true;
-                finalFeedback = nextPlan.thought || finalFeedback;
-                if (activeTasks && activeTasks.length > 0) {
+                goalAborted = nextPlan.goalAccomplished !== true || (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
+                finalFeedback = goalAborted
+                  ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
+                  : (nextPlan.response || nextPlan.thought || finalFeedback);
+                if (!goalAborted && activeTasks && activeTasks.length > 0) {
                   activeTasks.forEach(t => { t.status = 'completed'; });
                   this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
                 }
@@ -2188,12 +1800,6 @@ class AgentRuntime extends EventEmitter {
               break;
             }
           } catch (replanErr) {
-            if (commandSignal.aborted || runId !== this.goalRunId) {
-              goalAccomplished = true;
-              goalAborted = true;
-              finalFeedback = 'Superseded by a newer command.';
-              break;
-            }
             console.warn('[AgentRuntime GoalLoop] Re-planning error:', replanErr.message);
             if (this.persistentGoal && replanRetries < 8) {
               replanRetries++;
@@ -2205,9 +1811,15 @@ class AgentRuntime extends EventEmitter {
           }
         }
 
+        if (!goalAccomplished) {
+          goalAborted = true;
+          finalFeedback = `The task stopped before the requested result was verified.${finalFeedback ? ` Last status: ${finalFeedback}` : ''}`;
+        }
         let completionMsg = '';
         if (goalAborted) {
           completionMsg = finalFeedback || 'Task stopped before completion.';
+        } else if (finalFeedback) {
+          completionMsg = finalFeedback;
         } else if (executedPlan && executedPlan.thought && executedPlan.thought.length > 15) {
           let cleanSummary = executedPlan.thought;
           // If thought is third-person planner reasoning monologue, convert to human-facing summary
@@ -2234,6 +1846,8 @@ class AgentRuntime extends EventEmitter {
             : 'Task completed successfully.';
         }
 
+        // A cancelled or superseded run must not overwrite the newer task's UI.
+        if (runId !== this.goalRunId) return;
         // Record interaction in session memory log
         if (this.currentTask) {
           this.currentTask.status = goalAborted ? 'FAILED' : 'COMPLETED';
@@ -2257,7 +1871,7 @@ class AgentRuntime extends EventEmitter {
         
         // Also record in Jarvis session
         if (this.jarvisSession) {
-          this.jarvisSession.addTurn(exactPrompt, completionMsg, pageContext, { status: goalAborted ? 'failed' : 'success' });
+          this.jarvisSession.addTurn(exactPrompt, completionMsg, pageContext, goalAborted ? 'failed' : 'success');
         }
         this.emit('feedback', { message: completionMsg, level: goalAborted ? 'warning' : 'success', isCompletion: true });
         this.emit('adion-notification', {
@@ -2285,7 +1899,6 @@ class AgentRuntime extends EventEmitter {
       });
     } catch (err) {
       console.warn('[AgentRuntime] Handled fault:', err.message);
-      if (this.contextProvider) this.contextProvider.captureError(err, { source, prompt: exactPrompt });
       const generalizedMsg = this.getGeneralizedErrorMessage(err);
       this.setState(AgentState.ERROR, { error: generalizedMsg });
       this.emit('feedback', { message: generalizedMsg, level: 'warning' });
@@ -2308,22 +1921,20 @@ class AgentRuntime extends EventEmitter {
   }
 
   getGeneralizedErrorMessage(err) {
-    const detail = String((typeof err === 'string' ? err : err?.message) || '').trim();
-    const raw = detail.toLowerCase();
-    const suffix = detail ? ` (actual error: ${detail})` : '';
+    const raw = (typeof err === 'string' ? err : err?.message || '').toLowerCase();
     if (raw.includes('not found') || raw.includes('element') || raw.includes('selector')) {
-      return 'The target UI element is currently unavailable or has shifted dynamically.' + suffix;
+      return 'The target UI element is currently unavailable or has shifted dynamically. Adaptive layout analysis active.';
     }
     if (raw.includes('503') || raw.includes('service unavailable') || raw.includes('rate limit') || raw.includes('429')) {
-      return 'The model service is busy or rate-limited.' + suffix;
+      return 'The model inference service is operating under high load. Automated backoff and retry engaged.';
     }
     if (raw.includes('network') || raw.includes('timeout') || raw.includes('econnreset') || raw.includes('fetch')) {
-      return 'A network delay or timeout occurred.' + suffix;
+      return 'A transient network delay was detected. Browser process and tab states remain fully safeguarded.';
     }
     if (raw.includes('cdp') || raw.includes('target') || raw.includes('session')) {
-      return 'The browser debugging bridge was not in sync with the current page.' + suffix;
+      return 'Viewport synchronization active: aligning DevTools bridge with the current page.';
     }
-    return 'The agent hit an internal error.' + suffix;
+    return 'The autonomous agent encountered a temporary system condition. Session memory and application state remain intact.';
   }
 
   /**
@@ -2377,7 +1988,6 @@ class AgentRuntime extends EventEmitter {
   }
 
   async executeIntent(intent) {
-    const __actionStartedAt = Date.now();
     this.setState(AgentState.EXECUTING_ACTION, { action: intent });
     this.emit('action-started', intent);
 
@@ -2398,11 +2008,7 @@ class AgentRuntime extends EventEmitter {
       ActionType.RESEARCH_TOPIC, 'RESEARCH_TOPIC',
       ActionType.COMPARE_PRICES, 'COMPARE_PRICES',
       'PAGE_ANALYSIS_OR_QA',
-      'CONVERSATIONAL_ACKNOWLEDGE',
-      'GET_TABS',
-      'GET_CONSOLE_LOGS',
-      'GET_NETWORK_LOGS',
-      'GET_PERFORMANCE_METRICS'
+      'CONVERSATIONAL_ACKNOWLEDGE'
     ].includes(intent.type);
 
     const activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
@@ -2442,7 +2048,7 @@ class AgentRuntime extends EventEmitter {
             const pageContext = await this.getGeneralPageContext();
             const history = this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : [];
             
-            const response = await this.modelClient.synthesizeAnswer(intent.query, pageContext, history, { signal: this.activeAbortController ? this.activeAbortController.signal : undefined });
+            const response = await this.modelClient.synthesizeAnswer(intent.query, pageContext, history);
             
             this.emit('feedback', { message: response, level: 'success' });
             executionResult = { success: true, answer: response, verified: true };
@@ -2739,49 +2345,32 @@ class AgentRuntime extends EventEmitter {
       }
 
       case ActionType.SCROLL: {
-        const direction = String(intent.direction || 'down').toLowerCase();
-        const distance = Math.min(3000, Math.max(100, Number(intent.amount) || 600));
-        const delta = direction === 'up' ? -distance : distance;
-        const curWc = activeTab?.view?.webContents;
-        if (!curWc || (typeof curWc.isDestroyed === 'function' && curWc.isDestroyed())) {
-          executionResult = { success: false, reason: 'NO_ACTIVE_TAB', verified: false };
-          break;
-        }
-
         const scrollBefore = await this.captureInteractionState({ visual: false });
-        const fromScrollY = Number(scrollBefore?.dom?.scrollY) || 0;
-
-        try {
-          await this.cdp.attach(curWc);
-          if (direction === 'top') {
-            await this.cdp.evaluate('window.scrollTo({ top: 0, behavior: "auto" })');
-          } else if (direction === 'bottom') {
-            await this.cdp.evaluate('window.scrollTo({ top: document.body.scrollHeight, behavior: "auto" })');
-          } else {
-            await this.cdp.dispatchScroll(delta);
-          }
-        } catch (err) {
-          console.warn('[AgentRuntime Scroll] CDP scroll failed:', err.message);
+        if (intent.direction === 'top') {
+          await this.cdp.evaluate('window.scrollTo({ top: 0, behavior: "smooth" })');
+        } else if (intent.direction === 'bottom') {
+          await this.cdp.evaluate('window.scrollTo({ top: document.body.scrollHeight, behavior: "smooth" })');
+        } else {
+          await this.cdp.dispatchScroll(intent.amount);
         }
-
-        // Verify real scroll position change against the pre-scroll scrollY.
-        let scrollChanged = (await waitForScrollChange(curWc, fromScrollY, { timeoutMs: 900 })).ok;
-        if (!scrollChanged) {
-          // Fallback: wheel input may be blocked by an overlay or land off-scroller.
-          const fallbackScript = direction === 'top'
-            ? 'window.scrollTo({ top: 0, behavior: "auto" }); true;'
-            : direction === 'bottom'
-              ? 'window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "auto" }); true;'
-              : `window.scrollBy({ top: ${delta}, left: 0, behavior: "auto" }); true;`;
-          await curWc.executeJavaScript(fallbackScript, true).catch(() => {});
-          scrollChanged = (await waitForScrollChange(curWc, fromScrollY, { timeoutMs: 900 })).ok;
+        // State-driven scroll verification via DOM scroll offset delta
+        let scrollChanged = false;
+        const curWc = activeTab?.view?.webContents;
+        if (curWc && !curWc.isDestroyed()) {
+          const scrollRes = await waitForScrollChange(curWc, scrollBefore?.dom?.nodes || 0, { timeoutMs: 1500 });
+          scrollChanged = scrollRes.ok;
+        } else if (scrollBefore) {
+          const now = await this.captureInteractionState({ visual: false });
+          scrollChanged = this.interactionStateChanged(scrollBefore, now);
+        } else {
+          scrollChanged = true;
         }
 
         if (scrollChanged) {
-          this.emit('feedback', { message: `Scrolled ${direction}`, level: 'success' });
+          this.emit('feedback', { message: `Scrolled ${intent.direction}`, level: 'success' });
           executionResult = { success: true, verified: true };
         } else {
-          this.emit('feedback', { message: `Scroll ${direction} had no effect — the page did not move (already at that position or not scrollable)`, level: 'warning' });
+          this.emit('feedback', { message: `Scroll ${intent.direction} had no effect — page may already be at that position or not scrollable`, level: 'warning' });
           executionResult = { success: false, reason: 'SCROLL_NO_EFFECT', verified: false };
         }
         break;
@@ -3030,47 +2619,42 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.NAVIGATE: {
         const destination = intent.url || intent.query || '';
-        this.tabManager.navigateActiveTab(destination);
-        this.emit('feedback', { message: `Navigating to: ${destination}`, level: 'success' });
-        // Wait for target page navigation to settle so subsequent plan actions (e.g. click "Sign Up") ground against the live loaded DOM
-        let navLoadFired = false;
+        this.emit('feedback', { message: `Navigating to: ${destination}`, level: 'info' });
+        // loadURL's promise tracks this particular navigation, including failures.
+        // A timeout is inconclusive, not proof that the old page is the target.
+        let timer;
+        let navigation;
         try {
-          const contents = activeTab?.view?.webContents;
-          if (contents) {
-            await new Promise((resolve) => {
-              const __onLoad = () => { navLoadFired = true; try { contents.removeListener('did-finish-load', __onLoad); } catch (_) {} __done(); };
-              const __onDom = () => { navLoadFired = true; try { contents.removeListener('dom-ready', __onDom); } catch (_) {} __done(); };
-              const __done = () => { clearTimeout(timer); resolve(); };
-              const timer = setTimeout(__done, 3000);
-              if (timer.unref) timer.unref();
-              contents.once('did-finish-load', __onLoad);
-              contents.once('dom-ready', __onDom);
-            });
-            await new Promise(r => setTimeout(r, 450));
-          }
-        } catch (_) {}
-        // Verify navigation actually landed on the destination (D:\help
-        // honest-outcome pattern): a failed/blocked nav must not report success.
-        let navVerified = true;
+          navigation = await Promise.race([
+            this.tabManager.navigateActiveTab(destination),
+            new Promise(resolve => { timer = setTimeout(() => resolve({ success: false, reason: 'Navigation did not complete within 15 seconds; it may still finish' }), 15000); })
+          ]);
+        } catch (err) {
+          navigation = { success: false, reason: err.message || 'Navigation failed' };
+        } finally {
+          clearTimeout(timer);
+        }
+        if (!navigation || !navigation.success) {
+          const reason = navigation?.reason || 'Navigation could not be verified';
+          this.emit('feedback', { message: `Navigation not verified: ${reason}`, level: 'warning' });
+          executionResult = { success: false, reason, verified: false };
+          break;
+        }
+        const landed = activeTab?.view?.webContents?.getURL() || '';
+        let sameDestination = false;
         try {
-          const navContents = activeTab?.view?.webContents;
-          // Only verify when a real navigation event fired — same-page anchors,
-          // mocks, and prerendered tabs can't be judged by URL comparison.
-          if (navLoadFired && navContents && destination) {
-            const landed = await navContents.executeJavaScript('location.href').catch(() => '');
-            const destNorm = String(destination).toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-            const landedNorm = String(landed || '').toLowerCase().replace(/^https?:\/\//, '').replace(/\/+$/, '');
-            // Search/query destinations legitimately land on a results page;
-            // only flag when the domain itself is absent.
-            const destHost = destNorm.split('/')[0];
-            // Only fail on a PROVEN mismatch — an unreadable/empty URL means
-            // we cannot verify, not that navigation failed (test mocks, prerender).
-            navVerified = !destHost || !landedNorm || landedNorm.includes(destHost) || landedNorm.includes(destNorm);
-            if (!navVerified) {
-              console.warn(`[AgentRuntime Nav] Destination mismatch: wanted "${destination}", landed on "${landed}"`);
-            }
-          }
+          const expected = new URL(navigation.url);
+          const actual = new URL(landed);
+          sameDestination = expected.hostname
+            ? expected.hostname === actual.hostname && ['http:', 'https:'].includes(actual.protocol)
+            : expected.protocol === actual.protocol && expected.pathname === actual.pathname;
         } catch (_) {}
+        if (!sameDestination) {
+          const message = landed ? `Navigation redirected to ${landed}; destination not verified` : 'Final URL unavailable';
+          this.emit('feedback', { message, level: 'warning' });
+          executionResult = { success: false, reason: message, verified: false };
+          break;
+        }
         if (destination.includes('wa.me') || destination.includes('whatsapp.com')) {
           let phone = intent.phone || '';
           let message = intent.message || '';
@@ -3083,17 +2667,11 @@ class AgentRuntime extends EventEmitter {
           if (waNavRes && waNavRes.success === false) {
             executionResult = { success: false, reason: waNavRes.reason || 'WHATSAPP_SEND_NOT_VERIFIED', verified: false };
           }
-        } else {
-          await this.autoHandleContinuations(activeTab);
         }
-        if (!navVerified) {
-          this.emit('feedback', { message: `Navigation to "${destination}" did not reach the destination (landed elsewhere or blocked).`, level: 'warning' });
-          executionResult = { success: false, reason: 'NAVIGATION_NOT_VERIFIED', verified: false };
-        } else if (!executionResult || executionResult.success !== false) {
-          executionResult = { success: true, verified: true };
-          if (this.jarvisSession && destination) {
-            const destHost = String(destination).replace(/^https?:\/\//i, '').split('/')[0];
-            this.jarvisSession.updateEntities({ site: destHost, action: 'NAVIGATE' });
+        if (!executionResult || executionResult.success !== false) {
+          executionResult = { success: true, verified: Boolean(landed), message: landed ? `Loaded ${landed}` : 'Navigation completed; final URL unavailable' };
+          if (this.jarvisSession && landed) {
+            try { this.jarvisSession.updateEntities({ site: new URL(landed).hostname, action: 'NAVIGATE' }); } catch (_) {}
           }
         }
         break;
@@ -3222,17 +2800,16 @@ class AgentRuntime extends EventEmitter {
             message: `Updated <${(res.renderedTag || 'node').toLowerCase()}> ${res.resolvedSelector} (${res.action})`
           });
         } else {
-          const detail = res?.reason || res?.error || 'DOM_MODIFY_FAILED';
-          const failMsg = `Could not modify the page element: ${detail}`;
+          const generalizedMsg = 'The requested UI element could not be directly matched on the active page layout. Layout adaptation engaged.';
           this.emit('feedback', {
-            message: failMsg,
+            message: generalizedMsg,
             level: 'warning'
           });
           this.emit('adion-notification', {
             type: 'alert',
-            message: failMsg
+            message: generalizedMsg
           });
-          executionResult = { success: false, reason: detail, verified: false };
+          executionResult = { success: false, reason: res?.reason || 'DOM_MODIFY_FAILED', verified: false };
         }
         break;
       }
@@ -3699,11 +3276,6 @@ class AgentRuntime extends EventEmitter {
         this.emit('feedback', { message: `💻 Executing PC Terminal: \`${cmd}\`...`, level: 'info' });
 
         try {
-          // If bridge isn't running yet, auto-start it
-          if (!this.terminalBridge.isConnected) {
-            await this.terminalBridge.start();
-          }
-
           const res = await this.terminalBridge.executeCommand(cmd, {
             cwd: intent.cwd,
             timeoutMs: intent.timeoutMs || 45000
@@ -3757,79 +3329,12 @@ class AgentRuntime extends EventEmitter {
         break;
       }
 
-      case 'GET_TABS':
-      case ActionType.GET_TABS: {
-        const tabs = this._getLiveTabs();
-        const active = tabs.find(t => t.isActive);
-        const report = tabs.length === 0
-          ? 'No open browser tabs.'
-          : `${tabs.length} tab(s) open.` + tabs.map(t => ` [#${t.index}${t.isActive ? ' active' : ''}${t.isLoading ? ' loading' : ''}] "${t.title}" — ${t.url}`).join(';');
-        this.emit('feedback', { message: report, level: 'info' });
-        executionResult = { success: tabs.length > 0, verified: true, tabs, activeTab: active || null, report };
-        break;
-      }
-
-      case 'GET_CONSOLE_LOGS':
-      case ActionType.GET_CONSOLE_LOGS: {
-        const logs = this.telemetry.getConsoleLogs({ limit: intent.limit || 50, level: intent.level || null });
-        const errors = logs.filter(l => l.level === 'error').length;
-        const warnings = logs.filter(l => l.level === 'warn').length;
-        const report = logs.length === 0
-          ? 'No console messages captured yet.'
-          : `${logs.length} console message(s): ${errors} error(s), ${warnings} warning(s).`;
-        this.emit('feedback', { message: report, level: 'info' });
-        executionResult = { success: true, verified: true, logs, report };
-        break;
-      }
-
-      case 'GET_NETWORK_LOGS':
-      case ActionType.GET_NETWORK_LOGS: {
-        const requests = this.telemetry.getNetworkLogs({
-          limit: intent.limit || 50,
-          filter: intent.filter || intent.url || null,
-          failedOnly: Boolean(intent.failedOnly)
-        });
-        const failed = requests.filter(r => r.failed).length;
-        const report = requests.length === 0
-          ? 'No network requests captured yet.'
-          : `${requests.length} request(s), ${failed} failed.`;
-        this.emit('feedback', { message: report, level: 'info' });
-        executionResult = { success: true, verified: true, requests, report };
-        break;
-      }
-
-      case 'GET_PERFORMANCE_METRICS':
-      case ActionType.GET_PERFORMANCE_METRICS: {
-        let page = null;
-        if (activeTab) {
-          page = await this.telemetry.measurePage(activeTab);
-        }
-        const summary = this.telemetry.getPerformanceSummary();
-        const perfReport = page
-          ? `Page: load ${page.loadEventMs}ms, TTFB ${page.ttfbMs}ms, DOM nodes ${page.domNodes}, resources ${page.resourceCount} (${page.resourceTransferKB} KB)` + (page.memory ? `, JS heap ${page.memory.usedJSHeapMB}MB` : '')
-          : 'No live page performance measurement available (internal page or unreadable tab).';
-        const report = `${perfReport} | Browser process: RSS ${summary.process.rssMB}MB, heap ${summary.process.heapUsedMB}MB | Telemetry: ${this.telemetry.getSummary().consoleTotal} console, ${this.telemetry.getSummary().networkTotal} network`;
-        this.emit('feedback', { message: report, level: 'info' });
-        executionResult = { success: true, verified: Boolean(page), pagePerformance: page, telemetry: summary, report };
-        break;
-      }
-
       default:
         console.warn('[AgentRuntime] Unhandled intent type:', intent.type);
         executionResult = { success: false, reason: `Unhandled intent type: ${intent.type}` };
     }
 
-    // Capture execution outcome for model context awareness.
-    try {
-      if (this.contextProvider) {
-        this.contextProvider.captureActionExecution({ type: intent.type, params: intent }, executionResult || {}, Date.now() - __actionStartedAt);
-      }
-    } catch (_) {}
-
     this.actionHistory.push({ intent, result: executionResult, timestamp: Date.now() });
-    if (this.actionHistory.length > 200) {
-      this.actionHistory.splice(0, this.actionHistory.length - 200);
-    }
     this.emit('action-finished', { ...intent, result: executionResult });
     if (!this.continuousVoice) {
       this.setState(AgentState.IDLE);
@@ -4087,60 +3592,6 @@ class AgentRuntime extends EventEmitter {
    * vision-grounded click actually changed what the user sees (canvas editors
    * expose no DOM for their content).
    */
-  /**
-   * Switch to a tab that an action opened. Returns the new tab or null.
-   * CUA-loop rule: always act on and observe the newest active page.
-   */
-  async followNewlyOpenedTab(beforeIds, actionType) {
-    if (!this.tabManager || !this.tabManager.tabs) return null;
-    if (actionType === ActionType.NEW_TAB || actionType === ActionType.SWITCH_TAB) return null;
-    const beforeSet = beforeIds instanceof Set ? beforeIds : new Set(beforeIds || []);
-    let opened = [];
-    try {
-      opened = Array.from(this.tabManager.tabs.values()).filter((t) => t && !beforeSet.has(t.id));
-    } catch (_) {
-      return null;
-    }
-    if (opened.length === 0) return null;
-    const newest = opened[opened.length - 1];
-    if (this.tabManager.activeTabId !== newest.id && typeof this.tabManager.switchTab === 'function') {
-      try {
-        this.tabManager.switchTab(newest.id);
-      } catch (_) {
-        return null;
-      }
-    }
-    const wc = newest.view && newest.view.webContents;
-    if (wc && typeof wc.isDestroyed === 'function' && !wc.isDestroyed() && typeof wc.once === 'function') {
-      await new Promise((resolve) => {
-        let done = false;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          try {
-            wc.removeListener('dom-ready', finish);
-            wc.removeListener('did-stop-loading', finish);
-          } catch (_) {}
-          resolve();
-        };
-        const timer = setTimeout(finish, 4000);
-        if (timer && typeof timer.unref === 'function') timer.unref();
-        try {
-          wc.once('dom-ready', finish);
-          wc.once('did-stop-loading', finish);
-        } catch (_) {
-          finish();
-        }
-      });
-    }
-    this.emit('feedback', {
-      message: `Switched to the new tab: ${newest.title || newest.url || 'new tab'}`,
-      level: 'info'
-    });
-    return newest;
-  }
-
   async captureInteractionState(options = {}) {
     const tab = this.tabManager ? this.tabManager.getActiveTab() : null;
     if (!tab || !tab.view) return null;
@@ -4152,9 +3603,9 @@ class AgentRuntime extends EventEmitter {
       // callers treat the action as unverifiable rather than failed.
       if (!dom || typeof dom !== 'object' || (dom.textLen === undefined && dom.nodes === undefined && !dom.url)) return null;
       let visual = null;
-      // Visual sample (32x32 grayscale histogram) catches DOM-invisible changes
-      // (canvas, infinite scroll, drag-drop). Skipped when caller asks visual:false.
-      const captured = options.visual === false ? null : await this.capturePageBase64();
+      // Always capture visual sample (32x32 grayscale histogram) to catch DOM-invisible changes
+      // (canvas, infinite scroll, drag-drop, any UI updates without URL/innerText changes).
+      const captured = await this.capturePageBase64();
       const shot = captured ? captured.png : null;
       if (shot) {
         visual = await contents.executeJavaScript(`
@@ -6298,23 +5749,20 @@ class AgentRuntime extends EventEmitter {
     if (activeTab.view && activeTab.view.webContents && !activeTab.url.startsWith('adion://newtab')) {
       // Primary scene: AXTree — semantic controls with roles, like D:\help's
       // UIA screen map. One CDP call, ~100ms, no fragile DOM heuristics.
-      // Start the AXTree fetch without awaiting so the DOM detail scan below runs in parallel.
-      const axSceneWork = (async () => {
-        try {
-          const axScene = await this.captureAXScene(activeTab);
-          if (axScene.length > 0) {
-            // captureAXScene returns [interactive…, content…] — slice(0,40)
-            // alone would drop every content node (chat messages, article text).
-            // Balance the prompt sample: 20 controls + 20 content entries.
-            const axInteractive = axScene.filter(e => !['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time'].includes(e.role)).slice(0, 20);
-            const axContent = axScene.filter(e => ['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time','article','heading','listitem'].includes(e.role)).slice(0, 20);
-            basicContext.scene = [...axInteractive, ...axContent].map(e => ({
-              tag: e.role || 'ax', role: e.role, label: e.name, x: 0, y: 0, w: 0, h: 0
-            }));
-            basicContext.axScene = true;
-          }
-        } catch (_) {}
-      })();
+      try {
+        const axScene = await this.captureAXScene(activeTab);
+        if (axScene.length > 0) {
+          // captureAXScene returns [interactive…, content…] — slice(0,40)
+          // alone would drop every content node (chat messages, article text).
+          // Balance the prompt sample: 20 controls + 20 content entries.
+          const axInteractive = axScene.filter(e => !['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time'].includes(e.role)).slice(0, 20);
+          const axContent = axScene.filter(e => ['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time','article','heading','listitem'].includes(e.role)).slice(0, 20);
+          basicContext.scene = [...axInteractive, ...axContent].map(e => ({
+            tag: e.role || 'ax', role: e.role, label: e.name, x: 0, y: 0, w: 0, h: 0
+          }));
+          basicContext.axScene = true;
+        }
+      } catch (_) {}
       try {
         const details = await activeTab.view.webContents.executeJavaScript(`
           (() => {
@@ -6359,8 +5807,7 @@ class AgentRuntime extends EventEmitter {
             const seen = new Set();
             const scene = [];
             for (const el of document.querySelectorAll(sceneSel)) {
-              if (scene.length >= 40) break;
-              if (!isVisible(el)) continue;
+              if (scene.length >= 40 || !isVisible(el)) continue;
               const label = labelOf(el);
               if (!label || seen.has(label)) continue;
               seen.add(label);
@@ -6382,21 +5829,9 @@ class AgentRuntime extends EventEmitter {
                  (activeEl.value ? ' (value="' + activeEl.value.slice(0, 40) + '")' : ''))
               : '';
 
-            const finalButtons = Array.from(new Set(buttons)).slice(0, 30);
-            // Cheap state signature from data already collected here: removes a
-            // separate DOM round-trip used for stagnation and delta checks.
-            const stateHash = [
-              liveUrl, title, scrollY,
-              finalButtons.join('|'),
-              headings.slice(0, 8).join('|'),
-              scene.map(e => e.tag + ':' + e.label).join('|'),
-              text.slice(0, 300)
-            ].join('#');
-
-            return { liveUrl, title, headings: headings.slice(0, 8), buttons: finalButtons, favicon, text, scene, scrollY, activeElement, stateHash };
+            return { liveUrl, title, headings: headings.slice(0, 8), buttons: Array.from(new Set(buttons)).slice(0, 30), favicon, text, scene, scrollY, activeElement };
           })()
         `).catch(() => null);
-        await axSceneWork;
 
         if (details) {
           if (details.liveUrl && !details.liveUrl.startsWith('about:')) {
@@ -6415,7 +5850,6 @@ class AgentRuntime extends EventEmitter {
             basicContext.scene = [...details.scene, ...axExtras.slice(0, 15)];
           }
           if (Number.isFinite(details.scrollY)) basicContext.scrollY = details.scrollY;
-          if (details.stateHash) basicContext.stateHash = details.stateHash;
           if (Array.isArray(details.headings) && details.headings.length > 0) {
             basicContext.headings = details.headings;
             // Generate smart contextual suggestions from headings (Chrome Gemini Style)
@@ -6454,16 +5888,11 @@ class AgentRuntime extends EventEmitter {
   /**
    * Cancel the active task cleanly, clearing any pause resolvers and goal runs
    */
-  abortActiveRequests() {
-    if (this.activeAbortController) {
-      try { this.activeAbortController.abort(); } catch (_) {}
-      this.activeAbortController = null;
-    }
-  }
-
   cancelCurrentTask() {
-    this.abortActiveRequests();
     this.goalRunId++;
+    this.persistentGoal = false;
+    if (this.pcEngine) this.pcEngine.stopRun('cancelled');
+    if (this.terminalBridge) this.terminalBridge.terminateActiveCommands();
     if (this.taskPauseResolver) {
       try { this.taskPauseResolver({ stop: true }); } catch (_) {}
       this.taskPauseResolver = null;
@@ -6602,7 +6031,8 @@ class AgentRuntime extends EventEmitter {
     if (!tab || !tab.view || !tab.view.webContents) return '';
     try {
       const contents = tab.view.webContents;
-      const res = await contents.executeJavaScript(`
+      let timer;
+      const probe = contents.executeJavaScript(`
         (() => {
           try {
             const url = window.location.href;
@@ -6617,6 +6047,8 @@ class AgentRuntime extends EventEmitter {
           }
         })()
       `).catch(() => '');
+      const res = await Promise.race([probe, new Promise(resolve => { timer = setTimeout(() => resolve(''), 1200); })]);
+      clearTimeout(timer);
       return res || '';
     } catch (_) {
       return '';

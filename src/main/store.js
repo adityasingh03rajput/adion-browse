@@ -38,6 +38,10 @@ class Store {
         theme: 'dark',
         showBookmarksBar: true,
         mcpServerEnabled: true, // Enabled for Claude Web and external agents
+        terminalBridgeEnabled: false,
+        pcControlEnabled: false,
+        activeAIProvider: '',
+        aiProviderConfigs: {},
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)
         diagnosticLogging: true, // Continuous structured telemetry and diagnostic monitoring
         preferLocalStt: false,   // Try on-device Whisper first so voice audio stays local
@@ -103,7 +107,18 @@ class Store {
     const settings = {};
     for (const [key, fallback] of Object.entries(defaults.settings)) {
       const value = saved.settings && typeof saved.settings === 'object' ? saved.settings[key] : undefined;
-      settings[key] = typeof value === typeof fallback ? value : fallback;
+      if (key === 'aiProviderConfigs') {
+        settings[key] = {};
+        if (value && typeof value === 'object' && !Array.isArray(value)) {
+          for (const [name, cfg] of Object.entries(value)) {
+            if (!/^[a-z0-9_-]+$/i.test(name) || !cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
+            settings[key][name] = Object.fromEntries(['apiKey', 'apiUrl', 'model', 'pageUrl']
+              .filter(field => typeof cfg[field] === 'string').map(field => [field, cfg[field]]));
+          }
+        }
+      } else {
+        settings[key] = typeof value === typeof fallback ? value : fallback;
+      }
     }
     merged.settings = settings;
 
@@ -238,7 +253,7 @@ class Store {
     if (!exists) {
       this.data.bookmarks.push({
         id: Date.now().toString(),
-        title: (item.title || url).trim(),
+        title: String(item.title || url).trim(),
         url: url,
         createdAt: Date.now()
       });
@@ -284,7 +299,18 @@ class Store {
     this.save();
   }
 
+  updateHistoryTitle(url, title) {
+    this.init();
+    if (!url || !title || !Array.isArray(this.data.history)) return;
+    const entry = this.data.history.find(item => item.url === url);
+    if (entry && entry.title !== title) {
+      entry.title = title;
+      this.save();
+    }
+  }
+
   clearHistory() {
+    this.init();
     this.data.history = [];
     this.save();
   }

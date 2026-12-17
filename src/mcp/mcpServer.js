@@ -562,12 +562,16 @@ class MCPServer extends EventEmitter {
       case 'browser_navigate': {
         const dest = args.url;
         if (!dest) throw new Error('Missing parameter: url');
+        if (!this.tabManager) throw new Error('TabManager unavailable');
         if (args.newTab || !activeTab) {
-          if (this.tabManager) this.tabManager.createTab(dest);
-          return { success: true, action: 'created_tab_and_navigated', url: dest };
+          const tab = this.tabManager.createTab(dest);
+          return { success: true, action: 'created_tab', navigationStatus: 'started', url: dest, tabId: tab.id };
         } else {
-          this.tabManager.navigateActiveTab(dest);
-          return { success: true, action: 'navigated', url: dest, tabId: activeTab.id };
+          const navigation = await this.tabManager.navigateActiveTab(dest);
+          if (!navigation || !navigation.success) {
+            return { success: false, action: 'navigate', reason: navigation?.reason || 'Navigation failed', tabId: activeTab.id };
+          }
+          return { success: true, action: 'navigated', url: activeTab.view.webContents.getURL(), tabId: activeTab.id };
         }
       }
 

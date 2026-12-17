@@ -367,6 +367,7 @@ function createPcEngine(options = {}) {
       return { ok: probe.available && input.available, report: probe.available && input.available ? 'PC control is ready' : 'the Windows sidecars did not start' };
     },
     stop() {
+      session.stop('PC control disabled');
       probe.stop();
       input.stop();
     },

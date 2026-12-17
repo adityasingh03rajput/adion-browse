@@ -291,7 +291,9 @@ async function createWindow() {
         callback({ requestHeaders });
       });
     } catch (_) {}
-    try { shield.init(sess); } catch (_) {}
+    sess.setPermissionRequestHandler((_webContents, _permission, callback) => callback(false));
+    sess.setPermissionCheckHandler(() => false);
+    shield.init(sess).catch(err => console.error('[Shields] Profile setup failed:', err.message));
   };
   tabManager.getProfilePartition = () => {
     const partition = profiles.partitionFor();
@@ -322,7 +324,12 @@ async function createWindow() {
     return p;
   });
   ipcMain.handle('profile:delete', (e, id) => {
+    const wasActive = profiles.getActive()?.id === id;
     const ok = profiles.remove(id);
+    if (ok && wasActive && tabManager) {
+      tabManager.closeAllTabs();
+      tabManager.createTab('adion://newtab');
+    }
     sendProfiles();
     return ok;
   });
@@ -527,8 +534,8 @@ function setupIPC() {
         store.removeBookmark(url);
         return { isBookmarked: false, bookmarks: store.get('bookmarks') || [] };
       } else {
-        store.addBookmark({ title, url });
-        return { isBookmarked: true, bookmarks: store.get('bookmarks') || [] };
+        const added = store.addBookmark({ title, url });
+        return { isBookmarked: added, bookmarks: store.get('bookmarks') || [], ...(added ? {} : { error: 'This page cannot be bookmarked' }) };
       }
     } catch (err) {
       console.error('[Store IPC] Error toggling bookmark:', err.message);
