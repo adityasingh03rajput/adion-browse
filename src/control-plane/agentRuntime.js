@@ -184,6 +184,13 @@ class AgentRuntime extends EventEmitter {
    */
   rearmAudioSession() {
     if (!this.continuousVoice) return;
+
+    // Cancel any previous silence watchdog before creating a new session
+    if (this._silenceWatchdog) {
+      clearTimeout(this._silenceWatchdog);
+      this._silenceWatchdog = null;
+    }
+
     this.audioSession = {
       active: true,
       chunks: [],
@@ -198,17 +205,45 @@ class AgentRuntime extends EventEmitter {
       noiseFloor: 0.003,
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
-      // RMS-based VAD thresholds (inspired by nus-companion)
-      speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
-      pauseMs: 450,          // Quiet duration to end segment
-      minSpeechMs: 350,      // Minimum speech duration
-      preRollMs: 200,        // Pre-roll buffer before speech
-      preRollBuffer: []      // Buffer to capture speech onset
+      // RMS-based VAD thresholds
+      speechRms: 30,
+      pauseMs: 450,
+      minSpeechMs: 350,
+      preRollMs: 200,
+      preRollBuffer: [],
+      // Echo suppression: ignore first 800ms of audio after re-arm so
+      // speaker ring-off and TTS tail don't get transcribed as commands.
+      echoGateUntil: Date.now() + 800
     };
+
+    const armedSession = this.audioSession;
+
+    // Tell the renderer to block PCM forwarding for 800ms (speaker ring-off).
+    // This covers the case where TTS is disabled but the speakers still produce
+    // audible audio (feedback beeps, notification sounds, prior TTS tail).
+    this.emit('shell-action', { action: 'ECHO_GATE', durationMs: 800 });
+
+    // Silence watchdog: if no speech detected within 12s, stop convo session.
+    this._silenceWatchdog = setTimeout(() => {
+      this._silenceWatchdog = null;
+      if (this.audioSession !== armedSession) return;
+      if (armedSession.speechDetected || armedSession.isSegmenting) return;
+      if (!this.continuousVoice) return;
+      console.log('[AgentRuntime Audio] Silence watchdog: no speech in 12s — stopping convo session');
+      this.continuousVoice = false;
+      this.isConvoMode = false;
+      this.isWakeMode = false;
+      armedSession.active = false;
+      this.setState(AgentState.IDLE);
+      this.emit('shell-action', { action: 'STOP_VOICE' });
+      this.emit('feedback', { message: 'Voice session ended (no speech detected).', level: 'info', voiceState: 'IDLE' });
+    }, 12000);
+    if (this._silenceWatchdog.unref) this._silenceWatchdog.unref();
+
     this.setState(AgentState.LISTENING);
     console.log('[AgentRuntime Audio] Voice session re-armed: ready for next speech command');
-    this.emit('feedback', { 
-      message: '👂 Listening... (voice active)', 
+    this.emit('feedback', {
+      message: '👂 Listening... (voice active)',
       level: 'info',
       voiceState: 'LISTENING',
       prompt: null
@@ -246,6 +281,19 @@ class AgentRuntime extends EventEmitter {
     this.audioSession.chunks.push(buffer);
     this.audioSession.totalBytes += buffer.length;
     this.audioSession.chunkCount++;
+
+    // Post-rearm echo gate: silently drop audio during the speaker ring-off
+    // window so TTS tail / notification sounds never reach Whisper.
+    if (this.audioSession.echoGateUntil && Date.now() < this.audioSession.echoGateUntil) {
+      // Keep only the last 3 chunks as a pre-roll buffer; discard the rest.
+      if (this.audioSession.chunks.length > 3) {
+        const kept = this.audioSession.chunks.slice(-3);
+        this.audioSession.chunks = kept;
+        this.audioSession.totalBytes = kept.reduce((s, c) => s + c.length, 0);
+      }
+      this.audioSession.chunkCount = 0; // reset so Frame #1 fires after gate
+      return;
+    }
 
     if (this.audioSession.chunkCount === 1) {
       console.log(`[AgentRuntime Audio] 🎙️ Speech audio frames streaming from hardware microphone`);
@@ -286,15 +334,19 @@ class AgentRuntime extends EventEmitter {
 
     // VAD Auto-Segmentation & Endpointing State Machine
     if (isSpeechActive) {
-      // Attack debounce: one hot frame is a click/pop, not speech. Buffering is
-      // unaffected (chunks accumulate regardless), so nothing is clipped.
+      // Attack debounce: require 4 consecutive hot frames to confirm real speech
+      // (not a click, breath, or speaker echo tail). Buffering is unaffected.
       S.pendingSpeechFrames = (S.pendingSpeechFrames || 0) + 1;
       S.speechFramesCount = (S.speechFramesCount || 0) + 1;
       S.consecutiveSilenceFrames = 0;
       S.strayQuietFrames = 0;
-      if (!S.speechDetected && S.pendingSpeechFrames >= 2) {
+      if (!S.speechDetected && S.pendingSpeechFrames >= 4) {
         S.speechDetected = true;
-        // Pre-roll audio is already in chunks (pushed at line 181), so no unshift needed
+        // Cancel silence watchdog — user is speaking
+        if (this._silenceWatchdog) {
+          clearTimeout(this._silenceWatchdog);
+          this._silenceWatchdog = null;
+        }
         // Clear pre-roll buffer since speech has been detected
         S.preRollBuffer = [];
         console.log(`[AgentRuntime VAD] Voice activity initiated (RMS: ${rms.toFixed(4)}, NormRMS: ${rmsNormalized.toFixed(1)})`);
@@ -634,6 +686,11 @@ class AgentRuntime extends EventEmitter {
   async stopAudioSession(providedTranscript = null) {
     this.continuousVoice = false;
     this.voiceRequiresWakeWord = false;
+    // Cancel silence watchdog on explicit stop
+    if (this._silenceWatchdog) {
+      clearTimeout(this._silenceWatchdog);
+      this._silenceWatchdog = null;
+    }
     if (!this.audioSession.active && !providedTranscript) {
       this.setState(AgentState.IDLE);
       return { transcript: '' };

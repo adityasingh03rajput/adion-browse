@@ -408,6 +408,7 @@ JSON Action Plan:
     console.log(`[ModelClient] prompt chars: ${prompt.length} (buttons/history/page budgeted)`);
     // 1. Try Active Model Provider (OpenAI ChatGPT, Anthropic Claude, Gemini, Custom, or Groq)
     const activeProvider = this.registry ? this.registry.getActiveProvider() : null;
+    let step1Succeeded = false;
     if (activeProvider && activeProvider.isConfigured()) {
       try {
         console.log(`[ModelClient] Querying active provider: ${activeProvider.displayName} (${activeProvider.model})...`);
@@ -424,16 +425,23 @@ JSON Action Plan:
           }
           return result;
         }
+        step1Succeeded = true; // provider responded but returned no usable plan
       } catch (err) {
         console.warn(`[ModelClient] Active provider "${activeProvider.name}" notice:`, err.message);
       }
     }
 
-    // 2. Direct Groq Cloud Fallback (skip when active provider is already groq — avoids double backoff)
-    if (this.groqKey && (!activeProvider || activeProvider.name !== 'groq')) {
+    // 2. Direct Groq Cloud Fallback.
+    // Skip only when Step 1 already returned a usable result (step1Succeeded).
+    // Always run when Step 1 failed/timed out, even if groq is the active provider —
+    // this ensures groq explicit selection never silently drops requests on timeout.
+    // Use the registry's live model so UI model changes take effect here too.
+    const groqProvider = this.registry ? this.registry.getProvider('groq') : null;
+    const groqModel = (groqProvider && groqProvider.model) || this.groqModel;
+    if (this.groqKey && !step1Succeeded) {
       try {
-        console.log(`[ModelClient] Querying Groq Cloud (${this.groqModel})...`);
-        const result = await this.queryGroq(prompt, historyMessages);
+        console.log(`[ModelClient] Querying Groq Cloud (${groqModel})...`);
+        const result = await this.queryGroq(prompt, historyMessages, groqModel);
         if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
           if (!Array.isArray(result.actions)) result.actions = [];
           if (result.actions.length > 0) {
@@ -448,10 +456,13 @@ JSON Action Plan:
       }
     }
 
-    // 3. Try Mercury AI
-    if (this.mercuryKey) {
+    // 3. Try Mercury AI — use live registry key/model so UI changes take effect
+    const mercuryProvider = this.registry ? this.registry.getProvider('mercury') : null;
+    const activeMercuryKey = (mercuryProvider && mercuryProvider.apiKey) || this.mercuryKey;
+    const activeMercuryModel = (mercuryProvider && mercuryProvider.model) || this.mercuryModel;
+    if (activeMercuryKey) {
       try {
-        console.log(`[ModelClient] Querying Mercury AI (${this.mercuryModel})...`);
+        console.log(`[ModelClient] Querying Mercury AI (${activeMercuryModel})...`);
         const result = await this.queryMercury(prompt, historyMessages);
         if (result && result.actions && result.actions.length > 0) {
           console.log(`[ModelClient] Mercury generated ${result.actions.length} action(s):`, result.thought);
@@ -762,9 +773,13 @@ JSON Action Plan:
     // PC planner). options.raw: return the model's text untouched instead of
     // normalising it into the browser action schema.
     const systemPrompt = options.systemPrompt || this.systemPrompt;
+    // Use live registry model if available, so UI model changes take effect
+    // in fallback paths — not just when groq is the explicit active provider.
+    const groqProvider = this.registry ? this.registry.getProvider('groq') : null;
+    const preferredModel = options.model || (groqProvider && groqProvider.model) || this.groqModel || 'openai/gpt-oss-120b';
     // Validated zero-cost models available on the active Groq account
     const zeroCostModelCandidates = [
-      this.groqModel || 'openai/gpt-oss-120b',
+      preferredModel,
       'openai/gpt-oss-120b',
       'openai/gpt-oss-20b',
       'qwen/qwen3.8-27b',
@@ -903,19 +918,24 @@ JSON Action Plan:
    */
   async queryMercury(prompt, history = [], options = {}) {
     const systemPrompt = options.systemPrompt || this.systemPrompt;
+    // Use live registry model if available
+    const mercuryProvider = this.registry ? this.registry.getProvider('mercury') : null;
+    const mercuryModel = options.model || (mercuryProvider && mercuryProvider.model) || this.mercuryModel;
+    const mercuryUrl = (mercuryProvider && mercuryProvider.apiUrl) || this.mercuryUrl;
+    const mercuryKey = (mercuryProvider && mercuryProvider.apiKey) || this.mercuryKey;
     const mercuryTimeout = new AbortController();
     const mercuryTimer = setTimeout(() => mercuryTimeout.abort(), 20000);
     let res;
     try {
       let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 4096;
-      res = await fetch(this.mercuryUrl, {
+      res = await fetch(mercuryUrl, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${this.mercuryKey}`
+          'Authorization': `Bearer ${mercuryKey}`
         },
         body: JSON.stringify({
-          model: this.mercuryModel,
+          model: mercuryModel,
           messages: [
             { role: 'system', content: systemPrompt },
             ...coalesceMessages(history),

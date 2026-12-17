@@ -3395,6 +3395,12 @@ document.addEventListener('DOMContentLoaded', () => {
       if (data.action === 'RESUME_TTS') {
         resumePausedReply();
       }
+      if (data.action === 'ECHO_GATE') {
+        // Block PCM forwarding for durationMs after re-arm (speaker ring-off).
+        const dur = (data.durationMs && data.durationMs > 0) ? data.durationMs : 800;
+        ttsEchoGateUntil = Date.now() + dur;
+        try { window.adionAPI.log(`[Voice UI] Echo gate active for ${dur}ms (post-rearm speaker ring-off)`); } catch (_) {}
+      }
       if (data.action === 'STOP_VOICE') {
         stopMicrophoneStream();
         if (voiceTts) voiceTts.stop();
