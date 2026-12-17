@@ -132,7 +132,7 @@ You are an autonomous web agent designed to help users navigate, interact with, 
 - OPEN_DASHBOARD / SHOW_METRICS_OVERLAY: telemetry
 - MODIFY_DOM: {selector, action: 'setStyle'|'setText'|'setValue'|'hide', value}
 - INSPECT_ELEMENT: inspect CSS selector or description
-- WHATSAPP_CHAT_SEND: {contact, message} (requires an explicit user request, Task Mode approval, and the exact recipient conversation already open on WhatsApp Web; never send attachments or unlock private chats).
+- WHATSAPP_CHAT_SEND: unavailable; user must verify the recipient and send manually.
 - WHATSAPP_UNREAD_CLICK: click first unread chat
 - PLAY_VIDEO_FROM_THUMBNAIL: {query} - find and play video
 - TERMINAL_EXEC: {command} - execute local system command (PC mode)
@@ -147,7 +147,8 @@ You are an autonomous web agent designed to help users navigate, interact with, 
 - THEME_TOGGLE: {} - toggle dark / light mode
 - RESEARCH_TOPIC: {topic} - run deep multi-agent research across tabs and synthesize report
 - COMPARE_PRICES: {product, targets?} - multi-agent price comparison
-- DESKTOP_SCREENSHOT: {} - capture full desktop screenshot
+- DESKTOP_SCREENSHOT: {} - capture full desktop screenshot; never use for a browser viewport.
+- CAPTURE_VIEWPORT: {} - capture the browser viewport; capture alone does not visually analyze it.
 - PAGE_ANALYSIS_OR_QA: synthesize direct answer in "thought", "actions": []
 
 ## Tool Selection Logic (AI-Driven Decision)
@@ -704,8 +705,12 @@ JSON Action Plan:
 
   providerError(provider, cause) {
     // Do not expose arbitrary upstream response bodies, prompts, or credentials.
-    console.warn(`[ModelClient] ${provider.name} request failed (${cause?.name || 'Error'}).`);
-    const error = new Error(`${provider.displayName} (${provider.model || 'default model'}) could not complete the request. No other provider was contacted.`);
+    const status = Number(cause?.status);
+    const detail = Number.isInteger(status) && status >= 100 && status <= 599
+      ? (status === 429 ? ' HTTP 429: rate or quota limit; try later or choose a different model yourself.' : ` HTTP ${status}.`)
+      : ' The provider did not return a usable response.';
+    console.warn(`[ModelClient] ${provider.name} request failed.${detail}`);
+    const error = new Error(`${provider.displayName} (${provider.model || 'default model'}) could not complete the request.${detail} No other provider was contacted.`);
     error.code = 'MODEL_FAILED';
     return error;
   }

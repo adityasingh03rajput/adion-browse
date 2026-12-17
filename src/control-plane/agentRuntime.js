@@ -81,7 +81,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
-      speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
+      speechRms: 15,       // Normalized speech threshold
       pauseMs: 450,          // Quiet duration to end segment
       minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
@@ -159,7 +159,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
-      speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
+      speechRms: 15,       // Normalized speech threshold
       pauseMs: 450,          // Quiet duration to end segment
       minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
@@ -206,7 +206,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds
-      speechRms: 30,
+      speechRms: 15,
       pauseMs: 450,
       minSpeechMs: 350,
       preRollMs: 200,
@@ -223,21 +223,18 @@ class AgentRuntime extends EventEmitter {
     // audible audio (feedback beeps, notification sounds, prior TTS tail).
     this.emit('shell-action', { action: 'ECHO_GATE', durationMs: 800 });
 
-    // Silence watchdog: if no speech detected within 12s, stop convo session.
+    // Give the user time to respond while retaining an idle privacy timeout.
     this._silenceWatchdog = setTimeout(() => {
       this._silenceWatchdog = null;
-      if (this.audioSession !== armedSession) return;
-      if (armedSession.speechDetected || armedSession.isSegmenting) return;
-      if (!this.continuousVoice) return;
-      console.log('[AgentRuntime Audio] Silence watchdog: no speech in 12s — stopping convo session');
+      if (this.audioSession !== armedSession || armedSession.speechDetected || armedSession.isSegmenting || !this.continuousVoice) return;
       this.continuousVoice = false;
       this.isConvoMode = false;
       this.isWakeMode = false;
       armedSession.active = false;
       this.setState(AgentState.IDLE);
       this.emit('shell-action', { action: 'STOP_VOICE' });
-      this.emit('feedback', { message: 'Voice session ended (no speech detected).', level: 'info', voiceState: 'IDLE' });
-    }, 12000);
+      this.emit('feedback', { message: 'Voice session ended after two minutes of silence.', level: 'info', voiceState: 'IDLE' });
+    }, 120000);
     if (this._silenceWatchdog.unref) this._silenceWatchdog.unref();
 
     this.setState(AgentState.LISTENING);
@@ -334,13 +331,13 @@ class AgentRuntime extends EventEmitter {
 
     // VAD Auto-Segmentation & Endpointing State Machine
     if (isSpeechActive) {
-      // Attack debounce: require 4 consecutive hot frames to confirm real speech
+      // Attack debounce: require 2 consecutive hot frames to confirm real speech
       // (not a click, breath, or speaker echo tail). Buffering is unaffected.
       S.pendingSpeechFrames = (S.pendingSpeechFrames || 0) + 1;
       S.speechFramesCount = (S.speechFramesCount || 0) + 1;
       S.consecutiveSilenceFrames = 0;
       S.strayQuietFrames = 0;
-      if (!S.speechDetected && S.pendingSpeechFrames >= 4) {
+      if (!S.speechDetected && S.pendingSpeechFrames >= 2) {
         S.speechDetected = true;
         // Cancel silence watchdog — user is speaking
         if (this._silenceWatchdog) {
@@ -1034,7 +1031,7 @@ class AgentRuntime extends EventEmitter {
     // Intelligent desktop app intent routing: if user mentions a native desktop application or desktop action, route to PcEngine
     if (!isComputerUse && this.pcEngine && this.pcEngine.platform === 'win32') {
       const desktopAppPattern = /(?:(?:open|launch|start|switch\s+to|bring\s+up)\s+(?:whatsapp|discord|slack|telegram|spotify|notepad|calculator|teams|code|vscode|word|excel|powerpoint|paint|terminal|cmd|powershell))|(?:(?:in|on)\s+(?:whatsapp|discord|slack|telegram|spotify|teams))|(?:(?:send\s+(?:a\s+)?message|message|text|chat)\s+(?:to\s+[a-zA-Z0-9_\s]+?\s+)?(?:on|in)\s+(?:whatsapp|discord|slack|telegram|teams))|(?:take\s+(?:a\s+)?screenshot)|(?:on\s+(?:my\s+)?(?:pc|computer|desktop))/i;
-      if (desktopAppPattern.test(exactPrompt.trim())) {
+      if (desktopAppPattern.test(exactPrompt.trim()) && !/\b(viewport|browser page|current (?:page|tab))\b/i.test(exactPrompt)) {
         isComputerUse = true;
       }
     }
@@ -1091,7 +1088,9 @@ class AgentRuntime extends EventEmitter {
           this.emit('feedback', { message: `🖥️ Driving the desktop: "${pcGoal}"...`, level: 'info' });
           const pcResult = await this.pcEngine.run(pcGoal);
           if (!pcResult || pcResult.outcome === 'unavailable') {
-            console.warn('[AgentRuntime PC] sidecars unavailable, using terminal mode:', pcResult && pcResult.report);
+            this.emit('feedback', { message: 'Desktop control is unavailable. No terminal fallback was attempted.', level: 'warning' });
+            this.setState(AgentState.IDLE);
+            return;
           } else {
             const ok = pcResult.outcome === 'ok';
             this.emit('feedback', { message: pcResult.report || 'PC run finished.', level: ok ? 'success' : 'warning' });
@@ -1113,21 +1112,17 @@ class AgentRuntime extends EventEmitter {
             return;
           }
         } catch (pcError) {
-          console.warn('[AgentRuntime PC] run failed, falling back to terminal mode:', pcError.message);
+          console.warn('[AgentRuntime PC] run failed; terminal fallback disabled.');
+          this.emit('feedback', { message: 'Desktop control failed. No terminal fallback was attempted.', level: 'warning' });
+          this.setState(AgentState.IDLE);
+          return;
         }
       }
 
-      // Computer Use environment setup: ensure local terminal bridge is active
-
       if (isComputerUse) {
-        pageContext.isComputerUse = true;
-        if (this.terminalBridge) {
-          pageContext.terminal = this.terminalBridge.getStatus();
-        }
-        this.emit('feedback', {
-          message: `🖥️ Computer Use Mode: Directing execution to local PC terminal (${pageContext.terminal?.shell || 'powershell'})`,
-          level: 'info'
-        });
+        this.emit('feedback', { message: 'Desktop control is unavailable. No terminal fallback was attempted.', level: 'warning' });
+        this.setState(AgentState.IDLE);
+        return;
       }
 
       // 1. Gather Active Page Context (including simultaneous multi-tab context if page sharing is enabled)
@@ -1335,7 +1330,11 @@ class AgentRuntime extends EventEmitter {
               finalFeedback = 'Task stopped or superseded.';
               break;
             }
-            const act = actionsInTurn[i];
+            let act = actionsInTurn[i];
+            // A browser viewport request must never silently capture the desktop.
+            if (act?.type === 'DESKTOP_SCREENSHOT' && /\b(viewport|browser page|current (?:page|tab))\b/i.test(exactPrompt)) {
+              act = { ...act, type: ActionType.CAPTURE_VIEWPORT };
+            }
             // Tolerate both planner shapes: { type, params: {...} } and
             // { type, ...fields }. Flat fields must not be dropped, otherwise a
             // flat NAVIGATE/target executes with undefined parameters.
@@ -2042,6 +2041,16 @@ class AgentRuntime extends EventEmitter {
 
     let executionResult = { success: true, intent };
 
+    // WhatsApp's visible display name is not a unique account identifier.
+    // Generic click/type actions must not bypass the dedicated send guard.
+    const currentContents = this.tabManager?.getActiveTab()?.view?.webContents;
+    let whatsappPage = false;
+    try { whatsappPage = new URL(currentContents?.getURL?.() || '').hostname === 'web.whatsapp.com'; } catch (_) {}
+    if (whatsappPage && ['CLICK_SELECTOR', 'CLICK_COORDINATE', 'INPUT_TEXT', 'WHATSAPP_UNREAD_CLICK', 'MODIFY_DOM', 'PLAY_VIDEO_FROM_THUMBNAIL', 'UPLOAD_FILE', 'ATTACH_FILE'].includes(intent.type)) {
+      const result = { success: false, verified: false, reason: 'WhatsApp automation is paused because the recipient identity cannot be verified reliably. Please interact with the chat yourself.' };
+      this.emit('action-finished', { ...intent, result });
+      return result;
+    }
     const isTerminalAction = intent.type === ActionType.TERMINAL_EXEC || intent.type === 'TERMINAL_EXEC';
     const isIndependentAction = [
       ActionType.OPEN_APP, 'OPEN_APP',
@@ -2951,9 +2960,17 @@ class AgentRuntime extends EventEmitter {
       }
 
       case ActionType.CAPTURE_VIEWPORT: {
-        const screenshotData = this.vision ? await this.vision.captureViewportFrame() : await this.cdp.captureScreenshot();
-        this.emit('feedback', { message: 'Viewport captured for visual grounding', level: 'success' });
+        if (Array.isArray(this.sharedTabIds) && !this.sharedTabIds.includes(activeTab?.id)) {
+          executionResult = { success: false, verified: false, reason: 'Share the active tab before capturing its viewport.' };
+          break;
+        }
+        const screenshotData = this.vision ? await this.vision.captureViewportFrame() : await this.cdp?.captureScreenshot();
+        if (!screenshotData) {
+          executionResult = { success: false, verified: false, reason: 'Could not capture the browser viewport.' };
+          break;
+        }
         this.emit('action-finished', { type: ActionType.CAPTURE_VIEWPORT, screenshot: screenshotData });
+        executionResult = { success: true, verified: false, message: 'Captured the browser viewport. The image has not been visually analyzed; I cannot describe it from this capture alone.' };
         break;
       }
 
@@ -4494,90 +4511,12 @@ class AgentRuntime extends EventEmitter {
    * click. An attempted click is never represented as delivery confirmation.
    */
   async sendWhatsAppChat(tab, contact = '', message = '', phone = null, secretCode = null, options = {}) {
-    if (secretCode) return { success: false, verified: false, reason: 'Unlock private chats manually; do not provide secret codes to Adion.' };
-    if (!options.checkpointApproved) return { success: false, verified: false, reason: 'Approval is required before sending.' };
-    const recipient = String(contact || phone || '').trim();
-    const text = String(message ?? '');
-    if (!recipient || !text.trim()) return { success: false, verified: false, reason: 'An explicit recipient and message are required.' };
-    if (options.file) return { success: false, verified: false, reason: 'Please attach and send files manually.' };
-    if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before sending.' };
-    const contents = tab?.view?.webContents;
-    if (!contents || typeof contents.getURL !== 'function') return { success: false, verified: false, reason: 'Open the intended WhatsApp Web conversation first.' };
-    try {
-      const url = new URL(contents.getURL());
-      if (url.protocol !== 'https:' || url.hostname !== 'web.whatsapp.com') {
-        return { success: false, verified: false, reason: 'Open the intended conversation on WhatsApp Web before sending.' };
-      }
-    } catch (_) {
-      return { success: false, verified: false, reason: 'The WhatsApp Web page could not be verified.' };
-    }
-
-    let result;
-    try {
-      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before sending.' };
-      result = await contents.executeJavaScript(`
-        (() => {
-          // A dispatched click might have sent even if the page later errors.
-          let dispatchAttempted = false;
-          try {
-            if (location.protocol !== 'https:' || location.hostname !== 'web.whatsapp.com') return { status: 'WRONG_SITE' };
-            const normalize = value => String(value || '').normalize('NFKC').replace(/\\s+/g, ' ').trim().toLocaleLowerCase();
-            const expected = normalize(${JSON.stringify(recipient)});
-            const message = ${JSON.stringify(text)};
-            const main = document.querySelector('#main');
-            const header = main && main.querySelector('header');
-            if (!main || !header) return { status: 'NO_OPEN_CHAT' };
-            const titles = Array.from(header.querySelectorAll('[data-testid="conversation-info-header-chat-title"], span[title], h1, h2'))
-              .map(el => normalize(el.getAttribute('title') || el.innerText || el.textContent));
-            // Do not infer that a substring, first search hit, or a different
-            // visible chat is the intended recipient.
-            if (!expected || !titles.includes(expected)) return { status: 'RECIPIENT_MISMATCH' };
-            const boxes = Array.from(main.querySelectorAll('footer [contenteditable="true"][role="textbox"], footer [contenteditable="true"][data-lexical-editor="true"], [data-testid="conversation-compose-box-input"][contenteditable="true"]'))
-              .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
-            const composers = [...new Set(boxes)];
-            if (composers.length !== 1) return { status: 'COMPOSER_UNAVAILABLE' };
-            const composer = composers[0];
-            const previous = String(composer.innerText || composer.textContent || '');
-            if (previous && previous !== message) return { status: 'OTHER_DRAFT' };
-            if (!previous) {
-              composer.focus();
-              const inserted = document.execCommand('insertText', false, message);
-              composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: message }));
-              if (!inserted || String(composer.innerText || composer.textContent || '') !== message) return { status: 'DRAFT_UNVERIFIED' };
-            }
-            const currentHeader = Array.from(header.querySelectorAll('[data-testid="conversation-info-header-chat-title"], span[title], h1, h2'))
-              .map(el => normalize(el.getAttribute('title') || el.innerText || el.textContent));
-            if (!currentHeader.includes(expected) || String(composer.innerText || composer.textContent || '') !== message) return { status: 'CHAT_CHANGED' };
-            const candidates = Array.from(main.querySelectorAll('footer button[aria-label="Send"], footer [data-testid="compose-btn-send"], footer span[data-icon="send"]'))
-              .map(el => el.closest('button') || el).filter(el => !el.disabled && el.getBoundingClientRect().width > 0);
-            const buttons = [...new Set(candidates)];
-            if (buttons.length !== 1) return { status: 'DRAFT_READY' };
-            dispatchAttempted = true;
-            buttons[0].click();
-            return { status: 'DISPATCHED' };
-          } catch (_) {
-            return { status: dispatchAttempted ? 'SEND_UNKNOWN' : 'PREPARATION_FAILED' };
-          }
-        })()
-      `);
-    } catch (_) {
-      return { success: false, verified: false, reason: 'The send result is unknown. Check WhatsApp before retrying; the message may have been sent.' };
-    }
-    if (result?.status === 'DISPATCHED' || result?.status === 'SEND_UNKNOWN') {
-      return { success: true, verified: false, message: 'A send was attempted, but delivery is not verified. Check the conversation before retrying; do not resend blindly.' };
-    }
-    const reasons = {
-      WRONG_SITE: 'The open page is not WhatsApp Web.',
-      NO_OPEN_CHAT: 'Open the intended WhatsApp conversation first.',
-      RECIPIENT_MISMATCH: 'The open chat does not exactly match the approved recipient. Verify the recipient yourself.',
-      COMPOSER_UNAVAILABLE: 'A unique message composer could not be found.',
-      OTHER_DRAFT: 'The open chat contains a different draft. It was left unchanged.',
-      DRAFT_UNVERIFIED: 'The message draft could not be verified. Check the composer before retrying.',
-      DRAFT_READY: 'The message was drafted but no unique Send button was found. Review and send it yourself.',
-      CHAT_CHANGED: 'The chat or draft changed; no send was attempted.',
-      PREPARATION_FAILED: 'Could not prepare the message. Check the conversation before retrying.'
-    };
-    return { success: false, verified: false, reason: reasons[result?.status] || 'The message was not confirmed. Check WhatsApp before retrying.' };
+    // The Web UI exposes display names, not an authenticated stable recipient ID.
+    // Even an approved identical name can refer to the wrong person. Never
+    // dispatch until we can bind identity and exact payload to a verified target.
+    console.warn('[AgentRuntime Messaging] Automatic send blocked: recipient identity not verifiable; no dispatch attempted.');
+    this.emit('messaging-audit', { stage: 'blocked', reason: 'recipient_identity_unverified', dispatched: false });
+    return { success: false, verified: false, reason: 'Automatic WhatsApp sending is paused: the recipient identity cannot be verified reliably. Please verify the contact and send the message yourself.' };
   }
 
   async clickWhatsAppUnreadChat(tab) {
