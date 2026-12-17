@@ -1389,6 +1389,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!sidePanelTimeline || !text) return;
     if (sidePanelEmptyState) sidePanelEmptyState.style.display = 'none';
 
+    // Identical replies to different user turns are still distinct messages.
+    lastAssistantMsgText = '';
+    lastAssistantMsgTime = 0;
     const msgEl = document.createElement('div');
     msgEl.className = 'copilot-msg-user';
     msgEl.textContent = text;
@@ -1491,6 +1494,8 @@ document.addEventListener('DOMContentLoaded', () => {
           }
           // Clear and rebuild timeline
           timeline.innerHTML = '';
+          lastAssistantMsgText = '';
+          lastAssistantMsgTime = 0;
           
           // Add conversation entries
           recent.forEach((entry) => {
@@ -2595,6 +2600,64 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnCancelAgent = document.getElementById('btnCancelAgent');
   const btnStopListening = document.getElementById('btnStopListening');
 
+  const voiceCompanion = document.getElementById('voiceCompanion');
+  const voiceCompanionLabel = document.getElementById('voiceCompanionLabel');
+  let companionPipelineState = 'IDLE';
+  let companionCaptureReady = false;
+  let companionNoticeTimer = null;
+  let companionNoticeActive = false;
+
+  function setCompanionState(state, label, detail) {
+    if (!voiceCompanion || !voiceCompanionLabel) return;
+    voiceCompanion.dataset.state = state;
+    if (voiceCompanionLabel.textContent !== label) voiceCompanionLabel.textContent = label;
+    const description = `Voice assistant: ${detail || label}. Open assistant`;
+    voiceCompanion.title = description;
+    voiceCompanion.setAttribute('aria-label', description);
+  }
+
+  function clearCompanionNotice() {
+    if (companionNoticeTimer) clearTimeout(companionNoticeTimer);
+    companionNoticeTimer = null;
+    companionNoticeActive = false;
+  }
+
+  function refreshCompanion() {
+    if (companionNoticeActive) return;
+    switch (companionPipelineState) {
+      case 'LISTENING':
+        if (companionCaptureReady) setCompanionState('listening', 'Listening', 'Microphone on, listening');
+        else if (isListening) setCompanionState('starting', 'Starting mic', 'Starting microphone');
+        else setCompanionState('off', 'Mic off', 'Microphone off');
+        break;
+      case 'PARSING_INTENT': setCompanionState('working', 'Thinking', 'Transcribing or planning'); break;
+      case 'GROUNDING_UI': case 'PLANNING_NEXT': setCompanionState('working', 'Thinking', 'Planning the next step'); break;
+      case 'EXECUTING_ACTION': case 'EXECUTING': setCompanionState('working', 'Working', 'Working on your request'); break;
+      case 'VERIFYING': setCompanionState('working', 'Checking', 'Checking the result'); break;
+      case 'PAUSED_FOR_USER': case 'AWAITING_DISAMBIGUATION': case 'AWAITING_BIOMETRICS':
+        setCompanionState('error', 'Your turn', 'Waiting for your input'); break;
+      case 'ERROR': setCompanionState('error', 'Check status', 'There was a problem'); break;
+      default:
+        if (companionCaptureReady && isListening) setCompanionState('listening', 'Listening', 'Microphone on, listening');
+        else setCompanionState('off', 'Mic off', 'Microphone off');
+    }
+  }
+
+  function showCompanionNotice(state, label, detail) {
+    clearCompanionNotice();
+    companionNoticeActive = true;
+    setCompanionState(state, label, detail);
+    companionNoticeTimer = setTimeout(() => {
+      companionNoticeTimer = null;
+      companionNoticeActive = false;
+      refreshCompanion();
+    }, 3500);
+  }
+
+  if (voiceCompanion) voiceCompanion.addEventListener('click', () => {
+    if (btnAskAdion) btnAskAdion.click();
+  });
+
   let isListening = false;
   let hudHideTimeout = null;
   let audioStream = null;
@@ -2739,6 +2802,9 @@ document.addEventListener('DOMContentLoaded', () => {
   async function startMicrophoneStream() {
     if (isStartingMicrophone) return;
     isStartingMicrophone = true;
+    clearCompanionNotice();
+    companionCaptureReady = false;
+    setCompanionState('starting', 'Starting mic', 'Starting microphone');
 
     // Clean up any stale audio stream or context before launching
     zeroLevelFrames = 0;
@@ -2942,6 +3008,8 @@ document.addEventListener('DOMContentLoaded', () => {
         scriptProcessor.connect(micMuteGain);
       }
       micMuteGain.connect(audioContext.destination);
+      companionCaptureReady = true;
+      refreshCompanion();
 
     } catch (err) {
       const errMsg = err && err.message ? err.message : String(err);
@@ -2952,6 +3020,8 @@ document.addEventListener('DOMContentLoaded', () => {
       if (audioStream) { audioStream.getTracks().forEach(t => t.stop()); audioStream = null; }
       if (audioContext && audioContext.state !== 'closed') { audioContext.close().catch(() => {}); audioContext = null; }
       isListening = false;
+      companionCaptureReady = false;
+      showCompanionNotice('error', 'Mic error', 'Microphone unavailable; check permissions or device');
       if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
       const omnibox = document.querySelector('.omnibox-wrapper');
       if (omnibox) omnibox.classList.remove('voice-active');
@@ -2971,6 +3041,8 @@ document.addEventListener('DOMContentLoaded', () => {
   function stopMicrophoneStream(transcript = '') {
     if (!isListening) return;
     isListening = false;
+    companionCaptureReady = false;
+    refreshCompanion();
     if (btnStopListening) btnStopListening.classList.remove('visible');
     if (btnVoiceAgent) btnVoiceAgent.classList.remove('listening');
     const omnibox = document.querySelector('.omnibox-wrapper');
@@ -3095,6 +3167,18 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.adionAPI.agent.onStateChange((data) => {
+      companionPipelineState = data.state;
+      if (data.state === 'COMPLETED') {
+        showCompanionNotice('done', 'Done', 'Request complete');
+      } else if (data.state === 'ERROR') {
+        clearCompanionNotice();
+        refreshCompanion();
+      } else if (!['IDLE', 'LISTENING'].includes(data.state)) {
+        clearCompanionNotice();
+        refreshCompanion();
+      } else {
+        refreshCompanion();
+      }
       if (data.state === 'LISTENING') {
         showAgentHud('LISTENING', isListening ? 'Ready for next voice command... (listening)' : 'Listening...', true);
         showListeningSubtitle();
@@ -3119,11 +3203,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     window.adionAPI.agent.onFeedback((feedback) => {
+      if (feedback.isCompletion) {
+        const failed = feedback.level === 'warning' || feedback.level === 'error';
+        showCompanionNotice(failed ? 'error' : 'done', failed ? 'Check status' : 'Done', failed ? 'Request needs attention' : 'Response complete');
+      } else if (feedback.level === 'error' || (feedback.level === 'warning' && /no clear voice|transcri|microphone/i.test(feedback.message || ''))) {
+        showCompanionNotice('error', 'Check status', 'Voice request needs attention');
+      }
       showAgentHud(feedback.level.toUpperCase(), feedback.message, isListening);
     });
 
     window.adionAPI.agent.onAudioLevel((data) => {
       if (!isListening) return;
+      if (companionCaptureReady && companionPipelineState === 'LISTENING') {
+        if (data.isSpeechActive) {
+          clearCompanionNotice();
+          setCompanionState('speech', 'Hearing you', 'Speech detected');
+        } else if (!companionNoticeActive) {
+          refreshCompanion();
+        }
+      }
       if (agentHudState) {
         if (data.isSpeechActive) {
           agentHudState.innerText = `SPEECH (${(data.rms * 100).toFixed(0)}%)`;

@@ -268,3 +268,11 @@ requests. It is not authenticated against other local processes: enable it only
 when trusted local software needs it. Commands run by the assistant use the local
 terminal directly and do not require opening this HTTP bridge. Provider settings
 saved through the UI, including API keys, are stored in the local profile file.
+
+### Voice status companion
+
+The small Adion character in the tab strip stays visible while you browse. It
+shows **Mic off**, **Starting mic**, **Listening**, **Hearing you**, **Thinking**,
+**Working**, **Checking**, **Done**, or a status needing attention. Click it to
+open the assistant panel. “Hearing you” means microphone audio crossed the
+speech-detection threshold; it does not guarantee an accurate transcription.

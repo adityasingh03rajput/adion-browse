@@ -41,14 +41,15 @@ function toTurn(entry) {
 
   const thought = oneLine(
     entry.agent ||
+    entry.assistant ||
     entry.feedback ||
     entry.thought ||
     entry.response?.thought ||
     entry.response?.feedback
   );
-  const executed = summarizeActions(
-    entry.actions || entry.response?.actions || entry.modelResponse?.actions
-  );
+  // Model plans may contain actions that were never dispatched or failed.
+  // Only explicitly recorded executed actions can be described as executed.
+  const executed = summarizeActions(entry.executedActions);
   const status = entry.status || entry.response?.status || 'success';
   const failed = status === 'failed' || status === 'error' || status === 'aborted';
 
@@ -78,6 +79,11 @@ function buildConversationMessages(interactions = [], options = {}) {
   let usedChars = 0;
   for (let i = turns.length - 1; i >= 0; i -= 1) {
     const turn = turns[i];
+    if (messages.length === 0 && turn.user.length + turn.assistant.length + 16 > maxChars) {
+      const budget = Math.max(1, Math.floor((maxChars - 16) / 2));
+      turn.user = turn.user.slice(-budget);
+      turn.assistant = turn.assistant.slice(-budget);
+    }
     const cost = turn.user.length + turn.assistant.length + 16;
     if (messages.length > 0 && usedChars + cost > maxChars) break;
     messages.unshift(
