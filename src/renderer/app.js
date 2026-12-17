@@ -41,6 +41,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const settingShieldsDefault = document.getElementById('settingShieldsDefault');
   const settingUpgradeHttps = document.getElementById('settingUpgradeHttps');
   const settingMcpServer = document.getElementById('settingMcpServer');
+  const settingTaskTrace = document.getElementById('settingTaskTrace');
+  const taskTraceHistory = document.getElementById('taskTraceHistory');
+  const btnViewTaskTrace = document.getElementById('btnViewTaskTrace');
+  const btnClearTaskTrace = document.getElementById('btnClearTaskTrace');
   const settingDiagnosticLogging = document.getElementById('settingDiagnosticLogging');
   const settingVoiceTts = document.getElementById('settingVoiceTts');
   const settingPreferLocalStt = document.getElementById('settingPreferLocalStt');
@@ -108,7 +112,7 @@ document.addEventListener('DOMContentLoaded', () => {
     tabs.forEach(tab => {
       const tabEl = document.createElement('div');
       tabEl.className = `tab-item ${tab.id === activeId ? 'active' : ''}`;
-      tabEl.title = tab.title || 'New Tab';
+      tabEl.title = tab.agentWorkspace ? `Agent-created tab: ${tab.title || 'New Tab'}` : (tab.title || 'New Tab');
 
       if (tab.isLoading) {
         const spinner = document.createElement('div');
@@ -128,7 +132,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const titleEl = document.createElement('span');
       titleEl.className = 'tab-title';
-      titleEl.textContent = tab.title || 'New Tab';
+      titleEl.textContent = `${tab.agentWorkspace ? 'Agent · ' : ''}${tab.title || 'New Tab'}`;
       tabEl.appendChild(titleEl);
 
       const closeEl = document.createElement('span');
@@ -612,6 +616,8 @@ document.addEventListener('DOMContentLoaded', () => {
     settingShieldsDefault.checked = settings.shieldsEnabled !== false;
     settingUpgradeHttps.checked = settings.upgradeHttps !== false;
     if (settingMcpServer) settingMcpServer.checked = Boolean(settings.mcpServerEnabled);
+    if (settingTaskTrace) settingTaskTrace.checked = settings.taskTraceEnabled === true;
+    if (taskTraceHistory) { taskTraceHistory.textContent = ''; taskTraceHistory.style.display = 'none'; }
     if (settingDiagnosticLogging) settingDiagnosticLogging.checked = settings.diagnosticLogging !== false;
     if (settingVoiceTts) settingVoiceTts.checked = Boolean(voiceTts && voiceTts.isEnabled());
     if (settingPreferLocalStt) settingPreferLocalStt.checked = Boolean(settings.preferLocalStt);
@@ -640,12 +646,45 @@ document.addEventListener('DOMContentLoaded', () => {
   if (settingMcpServer) {
     settingMcpServer.addEventListener('change', async () => {
       const willEnable = settingMcpServer.checked;
-      await window.adionAPI.updateSetting('mcpServerEnabled', willEnable);
       if (window.adionAPI && window.adionAPI.mcp) {
-        const res = await window.adionAPI.mcp.toggle(willEnable);
-        updateMcpUI(res.running, res.port);
-        showAdionToast(res.running ? `MCP server started on port ${res.port}` : 'MCP server stopped', res.running ? 'success' : 'alert');
+        try {
+          const res = await window.adionAPI.mcp.toggle(willEnable);
+          settingMcpServer.checked = Boolean(res.running);
+          updateMcpUI(res.running, res.port);
+          showAdionToast(res.running ? `MCP server started on port ${res.port}` : 'MCP server stopped', res.running ? 'success' : 'alert');
+        } catch (_) {
+          settingMcpServer.checked = false;
+          showAdionToast('Could not change MCP server state. Check the application logs.', 'alert');
+        }
       }
+    });
+  }
+
+  if (settingTaskTrace && window.adionAPI?.taskTrace) {
+    settingTaskTrace.addEventListener('change', async () => {
+      try { await window.adionAPI.taskTrace.setEnabled(settingTaskTrace.checked); }
+      catch (_) { settingTaskTrace.checked = !settingTaskTrace.checked; showAdionToast('Could not update task history setting.', 'alert'); }
+    });
+    btnViewTaskTrace?.addEventListener('click', async () => {
+      try {
+        const entries = await window.adionAPI.taskTrace.list();
+        const lines = entries.slice().reverse().map(entry => {
+          const notes = [entry.partial ? 'partial capture' : '', entry.truncated ? 'event limit reached' : ''].filter(Boolean).join(', ');
+          const heading = `${new Date(entry.startedAt).toLocaleString()} — reported ${entry.status}${notes ? ` (${notes})` : ''}`;
+          const events = entry.events.map(event => `  ${new Date(event.at).toLocaleTimeString()} · ${event.type} · ${event.state}`);
+          return [heading, ...events].join('\n');
+        });
+        taskTraceHistory.textContent = lines.length ? lines.join('\n\n') : 'No saved task history for this profile.';
+        taskTraceHistory.style.display = 'block';
+      } catch (_) { showAdionToast('Could not load task history.', 'alert'); }
+    });
+    btnClearTaskTrace?.addEventListener('click', async () => {
+      if (!window.confirm('Clear saved task history for the current profile? Recording remains enabled if selected.')) return;
+      try {
+        await window.adionAPI.taskTrace.clear();
+        taskTraceHistory.textContent = 'History cleared for this profile.';
+        taskTraceHistory.style.display = 'block';
+      } catch (_) { showAdionToast('Could not clear task history.', 'alert'); }
     });
   }
 
@@ -2154,6 +2193,14 @@ document.addEventListener('DOMContentLoaded', () => {
   let cachedProvidersData = null;
 
   const providerMeta = {
+    openrouter: {
+      displayName: 'OpenRouter',
+      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h7l8-8M10 12l8 8M16 4h4v4M16 20h4v-4"/></svg>',
+      hint: 'Select an OpenRouter model available to your account. No provider fallback is performed.',
+      defaultUrl: 'https://openrouter.ai/api/v1',
+      defaultModel: '',
+      suggestedModels: []
+    },
     mercury: {
       displayName: 'Mercury AI',
       icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
@@ -2227,7 +2274,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function updateActiveBadgeLabel(data) {
     if (!activeModelLabel || !data) return;
     const provider = (data.providers || []).find(p => p.name === data.activeProvider);
-    const selection = provider ? `${provider.displayName}: ${provider.currentModel || 'default'}${provider.isConfigured ? '' : ' (setup required)'}` : 'not configured';
+    const selection = provider ? `${provider.displayName}: ${provider.currentModel || 'default'}${provider.isConfigured ? '' : ' (setup required)'}` : (data.mode !== 'auto' ? `${data.mode} (unknown provider)` : 'not configured');
     activeModelLabel.textContent = data.mode === 'auto' ? `Auto: ${selection}` : selection;
     activeModelLabel.title = `Selected for future requests: ${selection}. The serving model is not independently verified.`;
   }
@@ -2293,13 +2340,13 @@ document.addEventListener('DOMContentLoaded', () => {
         <div class="model-item-main">
           <span class="model-item-icon">${meta.icon}</span>
           <div class="model-item-details">
-            <span class="model-item-name">${meta.displayName || p.displayName}</span>
-            <span class="model-item-id">${p.currentModel || 'default'}</span>
+            <span class="model-item-name">${escapeHTML(meta.displayName || p.displayName)}</span>
+            <span class="model-item-id">${escapeHTML(p.currentModel || 'default')}</span>
           </div>
         </div>
         <div class="model-item-actions">
           ${badgeHtml}
-          <button class="btn-item-config" title="Configure ${meta.displayName}">
+          <button class="btn-item-config" title="Configure ${escapeHTML(meta.displayName || p.displayName || p.name)}">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
           </button>
         </div>
@@ -2489,6 +2536,15 @@ document.addEventListener('DOMContentLoaded', () => {
       const apiUrl = configApiUrlInput ? configApiUrlInput.value.trim() : '';
       const model = configModelInput ? configModelInput.value.trim() : '';
       const apiKey = configApiKeyInput ? configApiKeyInput.value.trim() : '';
+
+      if (providerName === 'openrouter' && (!apiUrl || !model)) {
+        if (modelConfigFeedback) {
+          modelConfigFeedback.style.display = 'block';
+          modelConfigFeedback.className = 'model-config-feedback error';
+          modelConfigFeedback.textContent = 'OpenRouter requires an endpoint and an explicit model ID.';
+        }
+        return;
+      }
 
       if (providerName === 'custom' && !apiUrl) {
         if (modelConfigFeedback) {
@@ -4290,7 +4346,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const res = await window.adionAPI.mcp.toggle();
         updateMcpUI(res.running, res.port);
         if (res.running) {
-          showAdionToast(`MCP Server online on port ${res.port} (Claude/Agents connected)`, 'success');
+          showAdionToast(`MCP server ready on port ${res.port}; connect a trusted local agent.`, 'success');
         } else {
           showAdionToast('MCP Server offline. Browser running in lightweight standalone mode.', 'alert');
         }

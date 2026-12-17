@@ -37,11 +37,13 @@ class Store {
         blockScripts: false,
         theme: 'dark',
         showBookmarksBar: true,
-        mcpServerEnabled: true, // Enabled for Claude Web and external agents
+        mcpServerEnabled: false, // Privileged local automation is opt-in
+        mcpSecurityMigrationDone: false,
         terminalBridgeEnabled: false,
         pcControlEnabled: false,
         activeAIProvider: '',
         aiProviderConfigs: {},
+        taskTraceEnabled: false, // Opt-in metadata-only action timeline
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)
         diagnosticLogging: true, // Continuous structured telemetry and diagnostic monitoring
         preferLocalStt: false,   // Try on-device Whisper first so voice audio stays local

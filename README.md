@@ -99,14 +99,75 @@ npm start
 run-adion.bat
 ```
 
-### MCP Server
-```bash
-# Standalone MCP server
-npm run mcp
+### Task action history
 
-# Port forwarding for Claude Web integration
-npm run mcp:tunnel
+Settings can optionally save a metadata-only timeline for Task Mode. It is off
+by default and records action types, timestamps, and outcomes reported by the
+runtime—not prompts, URLs, targets, entered text, screenshots, or page content.
+History is limited to 30 finished tasks and 200 events per task, scoped to the
+active profile, and can be viewed or cleared in Settings. A task may be partial
+if recording started mid-run, was stopped with work in flight, or reached the
+event limit; a crash can leave an unfinished task unsaved. This is an audit
+summary, not a recording or replay, and a reported outcome is not independent
+proof of the external result. Other session and diagnostic logs have separate
+settings and retention behavior. On Windows, protect the `.data` directory
+with appropriate user-account permissions.
+
+### MCP Server
+
+MCP is disabled by default. Enable it in Settings only when connecting a trusted
+local agent; profiles from older releases must opt in again. The server listens
+on IPv4 loopback and requires a fresh session bearer token. Configure a local
+agent to launch the stdio bridge (`node` with the absolute path to
+`scripts/mcp-server.js`); the bridge reads the token from the local discovery
+file. The token rotates at restart. POSIX discovery files are created with mode
+`0600`; on Windows, keep the `.data` directory protected by your user account's
+file permissions. Do not share the discovery file.
+
+For a compatible local MCP client, add an entry like the following to that
+client's configuration, replacing the path with the actual absolute path. Adion
+does not change other applications' configuration automatically:
+
+```json
+{
+  "mcpServers": {
+    "adion-browse": {
+      "command": "node",
+      "args": ["/absolute/path/to/adion-browse/scripts/mcp-server.js"]
+    }
+  }
+}
 ```
+
+On Windows, use a properly escaped Windows path or forward slashes. Start Adion,
+enable local agent access, and then start the client. Remove the entry or turn
+MCP off to disconnect; stopping cannot undo actions already dispatched.
+
+For an experimental **agent-tab workspace**, add `"--isolated"` after the
+bridge script path in `args`. Each bridge process gets its own set of
+agent-created background tabs, labeled “Agent” in the tab strip. The workspace
+can create, select, navigate, inspect visible text, and close its own tabs.
+It does not switch the user's focused tab; navigation and closing pause while
+the user is viewing that tab. Popups are blocked. The session expires after
+30 minutes idle and leaves tabs open for the user. Clicks, typing, arbitrary
+JavaScript, other tools, and MCP resources are not yet available in this mode.
+
+This is **tab ownership, not a security sandbox**. Tabs share the active
+browser profile and signed-in sessions. A separate trusted client with the
+same MCP bearer token can still use the full MCP interface; do not use this
+mode to isolate untrusted software. Existing MCP clients without `--isolated`
+continue to use the full, active-tab interface. Profile changes invalidate the
+workspace, and network operations already dispatched may still finish.
+
+
+A connected agent can control your browser and access signed-in pages. Transport
+authentication is not per-action consent or a sandbox. Only connect clients you
+trust. LAN forwarding, public tunnels, and browser-origin clients are disabled.
+The separate optional Terminal Bridge uses its own bearer token and is not
+covered by MCP consent. Its in-process integration needs no HTTP token. For
+external local HTTP clients, set `ADION_TERMINAL_TOKEN` to a 64-character random
+hexadecimal value before launching Adion and provide it as a bearer token.
+Never share this token; authorized terminal clients can run shell commands.
 
 ---
 
@@ -117,8 +178,8 @@ Adion Browse/
 ├── .data/                     # Local session logs & profile
 ├── scripts/
 │   ├── supervisor.js          # Process resilience & stdout relay
-│   ├── mcp-server.js          # MCP server entry point
-│   ├── port-forward.js        # Tunnel manager for Claude
+│   ├── mcp-server.js          # Authenticated local MCP stdio bridge
+│   ├── port-forward.js        # Disabled legacy network forwarding
 │   └── test-mcp-e2e.js        # MCP benchmark
 ├── src/
 │   ├── control-plane/         # AI Control Plane

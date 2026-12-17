@@ -36,6 +36,37 @@ async function run() {
   assert.strictEqual(result.success, true);
   assert.strictEqual(result.verified, false);
   assert.ok(result.message.includes('not been visually analyzed'));
+  let analyses = 0;
+  runtime.model = { describeViewport: async (_image, question) => { analyses++; assert.ok(question.includes('see')); return 'A design editor.'; } };
+  result = await runtime.executeIntent({ type: 'CAPTURE_VIEWPORT', raw: 'take a shot of the viewport and see' });
+  assert.strictEqual(result.success, true);
+  assert.ok(result.message.includes('A design editor.'));
+  assert.strictEqual(analyses, 1);
+  runtime.isPageShared = false;
+  result = await runtime.executeIntent({ type: 'CAPTURE_VIEWPORT', raw: 'see the viewport' });
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(analyses, 1);
+  runtime.isPageShared = true;
+  runtime.model.describeViewport = async () => { runtime.pageSharingRevision = 1; return 'secret result'; };
+  result = await runtime.executeIntent({ type: 'CAPTURE_VIEWPORT', raw: 'see the viewport' });
+  assert.strictEqual(result.success, false);
+  assert.ok(!JSON.stringify(result).includes('secret result'));
+  runtime.pageSharingRevision = 0;
+  let deliveredSignal;
+  let startAnalysis;
+  const started = new Promise(resolve => { startAnalysis = resolve; });
+  runtime.model.describeViewport = (_image, _question, options) => {
+    deliveredSignal = options.signal;
+    startAnalysis();
+    return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { code: 'REQUEST_CANCELLED' })), { once: true }));
+  };
+  const pending = runtime.executeIntent({ type: 'CAPTURE_VIEWPORT', raw: 'see the viewport' });
+  await started;
+  runtime.viewportAnalysisAbort.abort();
+  result = await pending;
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(deliveredSignal.aborted, true);
+  assert.strictEqual(runtime.viewportAnalysisAbort, null);
   console.log('Ask Adion runtime guards passed');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

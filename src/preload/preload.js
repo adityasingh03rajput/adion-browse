@@ -140,6 +140,12 @@ contextBridge.exposeInMainWorld('adionAPI', {
     onCompleted: (callback) => ipcRenderer.on('task-mode:completed', (e, data) => callback(data))
   },
 
+  taskTrace: {
+    setEnabled: enabled => ipcRenderer.invoke('task-trace:enabled', enabled),
+    list: () => ipcRenderer.invoke('task-trace:list'),
+    clear: () => ipcRenderer.invoke('task-trace:clear')
+  },
+
   // Standalone Local PC Terminal Bridge Control
   terminal: {
     getStatus: () => ipcRenderer.invoke('terminal:get-status'),

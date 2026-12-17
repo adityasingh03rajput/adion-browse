@@ -348,36 +348,6 @@ class VisionGrounder {
   }
 
   /**
-   * Focus, highlight, and click the selected video candidate to start playback
-   */
-  async playVideoCandidate(candidate) {
-    if (!candidate) return false;
-    await this.highlightCandidates([candidate]);
-
-    const expr = `
-      (() => {
-        const x = ${candidate.x};
-        const y = ${candidate.y};
-        const el = document.elementFromPoint(x, y);
-        if (el) {
-          const clickable = el.closest('a#thumbnail, #video-title, a, ytd-thumbnail') || el;
-          clickable.focus();
-          clickable.click();
-          return true;
-        }
-        return false;
-      })()
-    `;
-    await this.cdp.evaluate(expr);
-
-    try {
-      await this.cdp.dispatchClick(candidate.x, candidate.y);
-    } catch (_) {}
-
-    return true;
-  }
-
-  /**
    * Highlight multiple disambiguation candidates on page with distinct color tags
    */
   async highlightCandidates(candidates) {

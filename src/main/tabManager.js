@@ -159,7 +159,8 @@ class TabManager {
       isLoading: false,
       canGoBack: false,
       canGoForward: false,
-      webContentsId: view.webContents.id
+      webContentsId: view.webContents.id,
+      agentWorkspace: options.agentWorkspace === true
     };
 
     this.tabs.set(id, tab);
@@ -186,6 +187,8 @@ class TabManager {
     }
 
     wc.setWindowOpenHandler(({ url, disposition }) => {
+      // Agent workspace tabs must not create unowned tabs or steal user focus.
+      if (options.blockPopups === true) return { action: 'deny' };
       const trimmed = (url || '').trim();
 
       // Block empty or blank popup window hijacking
@@ -690,6 +693,7 @@ class TabManager {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
     this.mainWindow.webContents.send('tab-updated', {
       id: tab.id,
+      agentWorkspace: tab.agentWorkspace === true,
       title: tab.title,
       url: tab.url,
       favicon: tab.favicon,
@@ -704,6 +708,7 @@ class TabManager {
     if (!this.mainWindow || this.mainWindow.isDestroyed()) return;
     const list = Array.from(this.tabs.values()).map(t => ({
       id: t.id,
+      agentWorkspace: t.agentWorkspace === true,
       title: t.title,
       url: t.url,
       favicon: t.favicon,

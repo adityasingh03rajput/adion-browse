@@ -32,6 +32,21 @@ async function run() {
   assert.strictEqual(ambiguous.reason, 'AMBIGUOUS_TARGET');
   assert.deepStrictEqual(closed, [], 'do not close multiple tabs for an ambiguous singular request');
 
+  const exceptAmbiguous = await runtime.executeIntent({ type: 'CLOSE_TAB', except: 'example', raw: 'close all tabs except example' });
+  assert.strictEqual(exceptAmbiguous.success, false);
+  assert.ok(exceptAmbiguous.reason.includes('More than one tab'));
+  assert.deepStrictEqual(closed, [], 'ambiguous keep target must not close any tab');
+
+  const unsupportedBulk = await runtime.executeIntent({ type: 'CLOSE_TAB', except: 'second', raw: 'show me the tabs' });
+  assert.strictEqual(unsupportedBulk.success, false);
+  assert.deepStrictEqual(closed, [], 'bulk closing must be explicitly requested');
+  const stopped = new AbortController(); stopped.abort();
+  runtime.commandAbortController = stopped;
+  const cancelled = await runtime.executeIntent({ type: 'CLOSE_TAB', target: 'second', raw: 'close the second tab' });
+  assert.strictEqual(cancelled.success, false);
+  assert.deepStrictEqual(closed, [], 'a cancelled automation must not dispatch');
+  runtime.commandAbortController = null;
+
   const comparison = await runtime.executeIntent({ type: 'COMPARE_PRICES', query: 'shoes' });
   assert.strictEqual(comparison.success, false);
   assert.ok(!comparison.results);
@@ -54,6 +69,29 @@ async function run() {
   assert.ok(summary.report.includes('https://other.test/'));
   assert.ok(!summary.report.includes('https://private.test/'));
   assert.strictEqual(synthCalls, 1);
+
+  // A same-domain landing at a different path must not prove the intended page loaded.
+  const navTab = { id: 3, view: { webContents: { getURL: () => 'https://example.test/login' } } };
+  const nav = Object.create(AgentRuntime.prototype);
+  nav.tabManager = { getActiveTab: () => navTab, navigateActiveTab: async () => ({ success: true, url: 'https://example.test/account' }) };
+  nav.setState = () => {}; nav.emit = () => {}; nav.actionHistory = [];
+  const redirected = await nav.executeIntent({ type: 'NAVIGATE', url: 'https://example.test/account' });
+  assert.strictEqual(redirected.verified, false);
+  assert.strictEqual(redirected.redirected, true);
+
+  // Scroll verification must use the original scroll offset, not DOM node count.
+  let y = 100;
+  const scrollContents = { getURL: () => 'https://example.test/', isDestroyed: () => false, executeJavaScript: async () => y };
+  const scrollTab = { id: 4, view: { webContents: scrollContents } };
+  const scroller = Object.create(AgentRuntime.prototype);
+  scroller.tabManager = { getActiveTab: () => scrollTab };
+  scroller.cdp = { attach: async () => {}, dispatchScroll: async () => { y = 250; } };
+  scroller.setState = () => {}; scroller.emit = () => {}; scroller.actionHistory = [];
+  scroller.captureInteractionState = async () => ({ dom: { scrollY: 100, nodes: 250 } });
+  const scrolled = await scroller.executeIntent({ type: 'SCROLL', direction: 'down', amount: 150 });
+  assert.strictEqual(scrolled.success, true);
+  assert.strictEqual(scrolled.verified, true);
+  assert.notStrictEqual(scroller.fingerprintAction({ type: 'CLICK_COORDINATE' }, { x: 1, y: 2 }), scroller.fingerprintAction({ type: 'CLICK_COORDINATE' }, { x: 3, y: 4 }));
 
   // Re-planning must occur after a pre-action completion flag, rather than
   // stopping after the first navigation of a multi-step request.

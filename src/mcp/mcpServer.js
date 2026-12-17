@@ -16,7 +16,11 @@ const url = require('url');
 const path = require('path');
 const fs = require('fs');
 const EventEmitter = require('events');
+const crypto = require('crypto');
+const { generateSessionToken, validateLocalHttpRequest } = require('../control-plane/localhostAuth');
 const { ActionType } = require('../control-plane/protocol');
+const AgentTabSessions = require('./agentTabSession');
+const profiles = require('../main/profiles');
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const DEFAULT_PORT = parseInt(process.env.ADION_MCP_PORT, 10) || 9224;
@@ -33,6 +37,12 @@ class MCPServer extends EventEmitter {
     this.server = null;
     this.isRunning = false;
     this.sseClients = new Set();
+    this.authToken = null;
+    this.tokenExpiresAt = null;
+    this.discoveryPath = options.discoveryPath || path.resolve(__dirname, '../../.data/mcp_server.json');
+    this.discoveryToken = null;
+    this.agentTabs = new AgentTabSessions(this.tabManager, options.getProfileId || (() => profiles.getActive()?.id));
+    this.tokenTtlMs = Number.isFinite(options.tokenTtlMs) && options.tokenTtlMs > 0 ? options.tokenTtlMs : 0;
 
     this.serverInfo = {
       name: 'adion-browse-mcp',
@@ -423,6 +433,36 @@ class MCPServer extends EventEmitter {
         ]
       }
     ];
+  }
+
+  /** Narrow, separately routed MCP workspace. Never falls back to legacy tools. */
+  async handleAgentTabRpc(request, sessionId) {
+    const id = request && Object.prototype.hasOwnProperty.call(request, 'id') ? request.id : null;
+    const method = request?.method;
+    const notification = request && !Object.prototype.hasOwnProperty.call(request, 'id');
+    try {
+      if (method === 'initialize') {
+        this.agentTabs.init(sessionId);
+        return { jsonrpc: '2.0', id, result: { protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: { tools: { listChanged: false } }, serverInfo: { ...this.serverInfo, name: 'adion-agent-tabs' } } };
+      }
+      this.agentTabs.get(sessionId);
+      if (method === 'notifications/initialized') return null;
+      if (method === 'ping') return notification ? null : { jsonrpc: '2.0', id, result: {} };
+      if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: AgentTabSessions.schemas } };
+      if (method === 'tools/call') {
+        try {
+          const data = await this.agentTabs.tool(sessionId, request.params?.name, request.params?.arguments || {});
+          return notification ? null : { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(data) }], isError: false } };
+        } catch (err) {
+          return notification ? null : { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: err.message }], isError: true } };
+        }
+      }
+      if (method === 'adion/session-close') { this.agentTabs.close(sessionId); return notification ? null : { jsonrpc: '2.0', id, result: {} }; }
+      return notification ? null : { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method unavailable in agent-tab workspace' } };
+    } catch (err) {
+      return notification ? null : { jsonrpc: '2.0', id, error: { code: -32600, message: err.message } };
+    }
   }
 
   /**
@@ -1173,21 +1213,34 @@ class MCPServer extends EventEmitter {
   async start(preferredPort = DEFAULT_PORT) {
     if (this.isRunning) return this.port;
 
+    this.authToken = generateSessionToken();
+    this.tokenExpiresAt = this.tokenTtlMs ? Date.now() + this.tokenTtlMs : null;
     return new Promise((resolve, reject) => {
       const server = http.createServer(async (req, res) => {
-        // CORS Headers
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-
-        if (req.method === 'OPTIONS') {
-          res.writeHead(204);
-          res.end();
+        // This endpoint is for local native clients, not pages or extensions.
+        // Validate before all endpoints, including preflight and discovery.
+        const auth = validateLocalHttpRequest(req, { expectedToken: this.authToken, port: this.port, tokenExpiresAt: this.tokenExpiresAt });
+        if (!auth.ok || req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+          res.writeHead(auth.ok ? 403 : auth.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+          res.end(JSON.stringify({ error: auth.ok ? 'Forbidden: browser origins are not accepted' : auth.error }));
           return;
         }
-
-        const parsedUrl = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
+        if (req.method === 'OPTIONS') {
+          res.writeHead(405); res.end(); return;
+        }
+        if (req.method === 'POST' && !/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type'] || '')) {
+          res.writeHead(415); res.end(); return;
+        }
+        const stillAuthorized = () => validateLocalHttpRequest(req, {
+          expectedToken: this.authToken, port: this.port, tokenExpiresAt: this.tokenExpiresAt
+        }).ok;
+        const parsedUrl = new URL(req.url, 'http://127.0.0.1');
         const pathname = parsedUrl.pathname;
+        const workspaceId = req.headers['x-adion-agent-session'];
+        // Scoped transport is deliberately supported only on the POST bridge.
+        if (workspaceId !== undefined && (req.method !== 'POST' || pathname !== '/mcp' || !this.agentTabs.validSessionId(workspaceId))) {
+          res.writeHead(400); res.end(); return;
+        }
 
         // HEAD requests
         if (req.method === 'HEAD') {
@@ -1204,7 +1257,7 @@ class MCPServer extends EventEmitter {
             'Connection': 'keep-alive'
           });
 
-          const sessionId = `mcp_sess_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`;
+          const sessionId = crypto.randomBytes(24).toString('hex');
           const endpointUrl = `/message?sessionId=${sessionId}`;
 
           // Send endpoint event with session URI per MCP specification
@@ -1222,15 +1275,17 @@ class MCPServer extends EventEmitter {
         // SSE Message Delivery: POST /message?sessionId=...
         if (pathname === '/message' && req.method === 'POST') {
           const sessionId = parsedUrl.searchParams.get('sessionId');
+          const client = Array.from(this.sseClients).find(c => c.id === sessionId);
+          if (!client) { res.writeHead(404); res.end(); return; }
           let body = '';
-          req.on('data', chunk => { body += chunk; });
+          req.on('data', chunk => { body += chunk; if (Buffer.byteLength(body) > 1024 * 1024) req.destroy(); });
           req.on('end', async () => {
             try {
+              if (!stillAuthorized() || !this.sseClients.has(client)) { res.writeHead(401); res.end(); return; }
               const json = JSON.parse(body);
               const rpcResponse = await this.handleJsonRpc(json);
 
               // Find client by sessionId and stream response via SSE
-              const client = Array.from(this.sseClients).find(c => c.id === sessionId);
               if (client && rpcResponse) {
                 client.res.write(`event: message\ndata: ${JSON.stringify(rpcResponse)}\n\n`);
               }
@@ -1248,11 +1303,12 @@ class MCPServer extends EventEmitter {
         // Universal JSON-RPC / Streamable HTTP endpoint: POST to /mcp, /sse, /, /jsonrpc
         if (req.method === 'POST') {
           let body = '';
-          req.on('data', chunk => { body += chunk; });
+          req.on('data', chunk => { body += chunk; if (Buffer.byteLength(body) > 1024 * 1024) req.destroy(); });
           req.on('end', async () => {
             try {
+              if (!stillAuthorized()) { res.writeHead(401); res.end(); return; }
               const json = JSON.parse(body);
-              const rpcResponse = await this.handleJsonRpc(json);
+              const rpcResponse = workspaceId === undefined ? await this.handleJsonRpc(json) : await this.handleAgentTabRpc(json, workspaceId);
               if (rpcResponse) {
                 res.writeHead(200, { 'Content-Type': 'application/json' });
                 res.end(JSON.stringify(rpcResponse));
@@ -1300,12 +1356,15 @@ class MCPServer extends EventEmitter {
           }
         });
 
-        const host = process.env.ADION_MCP_HOST || '0.0.0.0';
+        const host = '127.0.0.1'; // Never expose privileged browser tools on LAN or public interfaces.
         server.listen(currentPort, host, () => {
-          this.port = currentPort;
+          this.port = server.address().port;
           this.server = server;
           this.isRunning = true;
-          this.writeDiscoveryFile();
+          try { this.writeDiscoveryFile(); } catch (err) {
+            this.isRunning = false; this.server = null; this.authToken = null;
+            server.close(); reject(new Error('Could not create private MCP discovery file.')); return;
+          }
           console.log(`[MCPServer] 🚀 Model Context Protocol server online at http://127.0.0.1:${this.port}`);
           console.log(`[MCPServer] 📡 JSON-RPC endpoint: http://127.0.0.1:${this.port}/mcp`);
           console.log(`[MCPServer] 🔄 SSE stream: http://127.0.0.1:${this.port}/sse`);
@@ -1321,27 +1380,23 @@ class MCPServer extends EventEmitter {
    * Write discovery file to .data/mcp_server.json for automatic client configuration
    */
   writeDiscoveryFile() {
+    const discoveryPath = this.discoveryPath;
+    const dataDir = path.dirname(discoveryPath);
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    const temp = path.join(dataDir, `.mcp-${crypto.randomBytes(12).toString('hex')}.tmp`);
     try {
-      const dataDir = path.resolve(__dirname, '../../.data');
-      if (!fs.existsSync(dataDir)) {
-        fs.mkdirSync(dataDir, { recursive: true });
-      }
-      const discoveryPath = path.join(dataDir, 'mcp_server.json');
-      fs.writeFileSync(discoveryPath, JSON.stringify({
-        status: 'online',
-        server: this.serverInfo.name,
-        version: this.serverInfo.version,
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        port: this.port,
-        url: `http://127.0.0.1:${this.port}`,
+      const payload = JSON.stringify({
+        status: 'online', server: this.serverInfo.name, version: this.serverInfo.version,
+        protocolVersion: MCP_PROTOCOL_VERSION, port: this.port,
         endpoint: `http://127.0.0.1:${this.port}/mcp`,
         sse: `http://127.0.0.1:${this.port}/sse`,
-        pid: process.pid,
-        tools: this.tools.map(t => t.name),
-        startedAt: new Date().toISOString()
-      }, null, 2), 'utf-8');
-    } catch (err) {
-      console.warn('[MCPServer] Could not write discovery file:', err.message);
+        token: this.authToken, pid: process.pid, startedAt: new Date().toISOString()
+      }, null, 2);
+      fs.writeFileSync(temp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+      fs.renameSync(temp, discoveryPath);
+      this.discoveryToken = this.authToken;
+    } finally {
+      try { fs.unlinkSync(temp); } catch (_) {}
     }
   }
 
@@ -1350,6 +1405,8 @@ class MCPServer extends EventEmitter {
    */
   stop() {
     return new Promise((resolve) => {
+      this.authToken = null; // Revoke immediately, before waiting for sockets to close.
+      this.agentTabs.clear();
       if (!this.isRunning) {
         return resolve();
       }
@@ -1379,16 +1436,11 @@ class MCPServer extends EventEmitter {
    */
   updateDiscoveryFileOffline() {
     try {
-      const dataDir = path.resolve(__dirname, '../../.data');
-      const discoveryPath = path.join(dataDir, 'mcp_server.json');
-      if (fs.existsSync(discoveryPath)) {
-        fs.writeFileSync(discoveryPath, JSON.stringify({
-          status: 'offline',
-          server: this.serverInfo.name,
-          port: this.port,
-          stoppedAt: new Date().toISOString()
-        }, null, 2), 'utf-8');
-      }
+      const discoveryPath = this.discoveryPath;
+      const current = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
+      // Another instance may have replaced the discovery file since startup.
+      if (current.token && current.token === this.discoveryToken) fs.unlinkSync(discoveryPath);
+      this.discoveryToken = null;
     } catch (_) {}
   }
 }

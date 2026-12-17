@@ -94,6 +94,31 @@ async function run() {
   result = await f.runtime.executeIntent({ type: 'CLICK_SELECTOR', target: 'Open', raw: 'open this' });
   assert.strictEqual(result.verified, false);
   assert.strictEqual(fallbacks, 0, 'never retry a click whose effect is uncertain');
+  // Visual fallback must observe only an explicitly shared active tab and
+  // ask the selected model, then still pass through the single click guard.
+  f = fixture();
+  f.tab.view.webContents.executeJavaScript = async script => script.includes('window.innerWidth')
+    ? { width: 1000, height: 800 }
+    : { label: 'Open', tag: 'BUTTON', type: '', id: 'target', role: '', href: '', disabled: false };
+  f.runtime.cdp.captureScreenshot = async () => 'viewport-png';
+  let modelCalls = 0;
+  f.runtime.model = { describeViewport: async () => { modelCalls++; return JSON.stringify({ found: true, label: 'Open', x: 10, y: 20, confidence: 0.9 }); } };
+  f.runtime.isPageShared = false;
+  result = await f.runtime.attemptVisionClick('Open', false, { intent: { raw: 'open this' } });
+  assert.strictEqual(result.success, false);
+  assert.strictEqual(modelCalls, 0);
+  f.runtime.isPageShared = true;
+  result = await f.runtime.attemptVisionClick('Open', false, { intent: { raw: 'open this' } });
+  assert.strictEqual(result.dispatched, true);
+  assert.strictEqual(result.verified, false);
+  assert.strictEqual(modelCalls, 1);
+  assert.strictEqual(f.events.filter(e => e.type === 'mouseDown').length, 1);
+  assert.strictEqual(f.cdpClicks(), 0);
+
+  f = fixture();
+  result = await f.runtime.executeIntent({ type: 'PLAY_VIDEO_FROM_THUMBNAIL', query: 'A specific video' });
+  assert.strictEqual(result.success, false, 'video playback must not silently navigate or select an unrelated result');
+  assert.strictEqual(f.events.length, 0);
   console.log('Ask Adion click safety tests passed');
 }
 run().catch(error => { console.error(error); process.exitCode = 1; });

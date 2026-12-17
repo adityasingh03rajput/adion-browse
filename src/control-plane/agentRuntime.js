@@ -1417,7 +1417,7 @@ class AgentRuntime extends EventEmitter {
               break;
             }
             const priorAttempt = stepHistory.find(s => s.fingerprint === fingerprint &&
-              (s.status === 'SUCCESS' || s.status === 'FAILED'));
+              (s.status === 'SUCCESS' || s.status === 'FAILED' || s.status === 'UNVERIFIED'));
             const isDuplicate = Boolean(priorAttempt) && this.isRepeatGuardedType(act.type);
             const isFailedDuplicate = Boolean(priorAttempt) && priorAttempt.status === 'FAILED';
             if (isDuplicate) {
@@ -1554,7 +1554,7 @@ class AgentRuntime extends EventEmitter {
             const execRes = await this.executeIntent(intent);
             if (runId !== this.goalRunId) return;
             const isSuccess = Boolean(execRes && execRes.success === true);
-            const stepStatus = !isSuccess ? 'FAILED' : execRes.verified === false ? 'UNVERIFIED' : 'SUCCESS';
+            const stepStatus = !isSuccess ? 'FAILED' : (execRes.verified === false || execRes.verified === 'dispatched') ? 'UNVERIFIED' : 'SUCCESS';
 
             // Gemini Task Mode: Post-Action State Observation & Delta Verification
             if (this.taskModeEnabled && this.currentTask) {
@@ -1635,7 +1635,7 @@ class AgentRuntime extends EventEmitter {
               goalAborted = true;
               finalFeedback = execRes.report;
               break;
-            } else if (execRes.verified === false && !execRes.redirected) {
+            } else if ((execRes.verified === false || execRes.verified === 'dispatched') && !execRes.redirected) {
               goalAccomplished = true;
               goalAborted = true;
               finalFeedback = execRes.message || `${act.type} was dispatched, but its outcome could not be verified.`;
@@ -1968,15 +1968,15 @@ class AgentRuntime extends EventEmitter {
       return 'The target UI element is currently unavailable or has shifted dynamically. Adaptive layout analysis active.';
     }
     if (raw.includes('503') || raw.includes('service unavailable') || raw.includes('rate limit') || raw.includes('429')) {
-      return 'The model inference service is operating under high load. Automated backoff and retry engaged.';
+      return 'The model provider reported a rate or service limit. The request was not completed; try again later or select another provider.';
     }
     if (raw.includes('network') || raw.includes('timeout') || raw.includes('econnreset') || raw.includes('fetch')) {
-      return 'A transient network delay was detected. Browser process and tab states remain fully safeguarded.';
+      return 'A network error or timeout prevented the request from completing. Check your connection and try again.';
     }
     if (raw.includes('cdp') || raw.includes('target') || raw.includes('session')) {
-      return 'Viewport synchronization active: aligning DevTools bridge with the current page.';
+      return 'The browser could not complete the requested page operation. Check the active tab and try again.';
     }
-    return 'The autonomous agent encountered a temporary system condition. Session memory and application state remain intact.';
+    return 'The agent could not complete the request. Check the page before retrying.';
   }
 
   /**
@@ -2034,12 +2034,18 @@ class AgentRuntime extends EventEmitter {
   }
 
   async executeIntent(intent) {
+    const traceTaskId = this.currentTask?.id || null;
     const checkpointApproved = this.approvedCheckpointIntent === intent;
     this.approvedCheckpointIntent = null;
     this.setState(AgentState.EXECUTING_ACTION, { action: intent });
-    this.emit('action-started', intent);
+    this.emit('action-started', { ...intent, traceTaskId });
 
     let executionResult = { success: true, intent };
+    if (this.commandAbortController?.signal.aborted) {
+      const result = { success: false, verified: false, reason: 'Task cancelled before dispatch.' };
+      this.emit('action-finished', { ...intent, result, traceTaskId });
+      return result;
+    }
 
     // WhatsApp's visible display name is not a unique account identifier.
     // Generic click/type actions must not bypass the dedicated send guard.
@@ -2048,7 +2054,7 @@ class AgentRuntime extends EventEmitter {
     try { whatsappPage = new URL(currentContents?.getURL?.() || '').hostname === 'web.whatsapp.com'; } catch (_) {}
     if (whatsappPage && ['CLICK_SELECTOR', 'CLICK_COORDINATE', 'INPUT_TEXT', 'WHATSAPP_UNREAD_CLICK', 'MODIFY_DOM', 'PLAY_VIDEO_FROM_THUMBNAIL', 'UPLOAD_FILE', 'ATTACH_FILE'].includes(intent.type)) {
       const result = { success: false, verified: false, reason: 'WhatsApp automation is paused because the recipient identity cannot be verified reliably. Please interact with the chat yourself.' };
-      this.emit('action-finished', { ...intent, result });
+      this.emit('action-finished', { ...intent, result, traceTaskId });
       return result;
     }
     const isTerminalAction = intent.type === ActionType.TERMINAL_EXEC || intent.type === 'TERMINAL_EXEC';
@@ -2087,6 +2093,12 @@ class AgentRuntime extends EventEmitter {
       ActionType.ATTACH_FILE
     ].includes(intent.type)) {
       await this.cdp.attach(activeTab.view.webContents);
+      if (this.commandAbortController?.signal.aborted || this.tabManager?.getActiveTab()?.id !== activeTab.id ||
+          (this.cdp.currentWebContents && this.cdp.currentWebContents !== activeTab.view.webContents)) {
+        const result = { success: false, verified: false, reason: 'The task or active tab changed before dispatch.' };
+        this.emit('action-finished', { ...intent, result, traceTaskId });
+        return result;
+      }
     }
 
     switch (intent.type) {
@@ -2380,6 +2392,16 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.SCROLL: {
         const scrollBefore = await this.captureInteractionState({ visual: false });
+        const beforeY = scrollBefore?.dom?.scrollY;
+        const curWc = activeTab?.view?.webContents;
+        if (this.commandAbortController?.signal.aborted || this.tabManager?.getActiveTab()?.id !== activeTab?.id) {
+          executionResult = { success: false, verified: false, reason: 'The task or active tab changed before scrolling.' };
+          break;
+        }
+        if (intent.direction === 'top' && Number.isFinite(beforeY) && beforeY === 0) {
+          executionResult = { success: true, verified: true, message: 'The page is already at the top.' };
+          break;
+        }
         if (intent.direction === 'top') {
           await this.cdp.evaluate('window.scrollTo({ top: 0, behavior: "smooth" })');
         } else if (intent.direction === 'bottom') {
@@ -2387,24 +2409,20 @@ class AgentRuntime extends EventEmitter {
         } else {
           await this.cdp.dispatchScroll(intent.amount);
         }
-        // State-driven scroll verification via DOM scroll offset delta
-        let scrollChanged = false;
-        const curWc = activeTab?.view?.webContents;
-        if (curWc && !curWc.isDestroyed()) {
-          const scrollRes = await waitForScrollChange(curWc, scrollBefore?.dom?.nodes || 0, { timeoutMs: 1500 });
-          scrollChanged = scrollRes.ok;
-        } else if (scrollBefore) {
-          const now = await this.captureInteractionState({ visual: false });
-          scrollChanged = this.interactionStateChanged(scrollBefore, now);
-        } else {
-          scrollChanged = true;
+        if (!Number.isFinite(beforeY) || !curWc || curWc.isDestroyed?.()) {
+          executionResult = { success: true, verified: false, message: 'Scroll was dispatched, but the initial position was unavailable. Check the page before retrying.' };
+          break;
         }
-
-        if (scrollChanged) {
-          this.emit('feedback', { message: `Scrolled ${intent.direction}`, level: 'success' });
+        // Compare scroll position with the original scroll position, never DOM
+        // node count; the latter can report a change on a stationary page.
+        const scrollRes = await waitForScrollChange(curWc, beforeY, { timeoutMs: 1500 });
+        if (this.commandAbortController?.signal.aborted || this.tabManager?.getActiveTab()?.id !== activeTab?.id) {
+          executionResult = { success: true, verified: false, message: 'Scroll was dispatched, but the task or active tab changed before verification.' };
+        } else if (scrollRes.ok) {
+          this.emit('feedback', { message: `Scrolled ${intent.direction || ''}`.trim(), level: 'success' });
           executionResult = { success: true, verified: true };
         } else {
-          this.emit('feedback', { message: `Scroll ${intent.direction} had no effect — page may already be at that position or not scrollable`, level: 'warning' });
+          this.emit('feedback', { message: 'Scroll had no verified effect; the page may already be at the boundary.', level: 'warning' });
           executionResult = { success: false, reason: 'SCROLL_NO_EFFECT', verified: false };
         }
         break;
@@ -2449,19 +2467,29 @@ class AgentRuntime extends EventEmitter {
         if (exceptTarget) {
           const exLower = exceptTarget.toLowerCase().trim();
           const allTabs = Array.from(this.tabManager.tabs.values());
-          const keepTab = allTabs.find(t =>
+          const matches = exLower ? allTabs.filter(t =>
             (t.title || '').toLowerCase().includes(exLower) ||
             (t.url || '').toLowerCase().includes(exLower)
-          );
+          ) : [];
+          if (matches.length > 1) {
+            executionResult = { success: false, verified: false, reason: `More than one tab matches "${exceptTarget}". No tabs were closed; specify the tab to keep.` };
+            break;
+          }
+          const keepTab = matches[0];
+          if (keepTab && !(/\b(close|shut)\b/i.test(String(intent.raw || '')) && /\b(all|other|others|rest)\b/i.test(String(intent.raw || '')))) {
+            executionResult = { success: false, verified: false, reason: 'Closing multiple tabs requires an explicit request. No tabs were closed.' };
+            break;
+          }
 
           if (keepTab) {
             let closedCount = 0;
             for (const t of allTabs) {
               if (t.id === keepTab.id) continue;
+              if (this.commandAbortController?.signal.aborted) break;
               this.tabManager.closeTab(t.id);
               closedCount++;
             }
-            this.tabManager.switchTab(keepTab.id);
+            if (!this.commandAbortController?.signal.aborted) this.tabManager.switchTab(keepTab.id);
             const remaining = allTabs.filter(t => t.id !== keepTab.id && this.tabManager.tabs.has(t.id));
             closedCount -= remaining.length;
             const msg = remaining.length
@@ -2498,6 +2526,7 @@ class AgentRuntime extends EventEmitter {
           }
           if (matching.length > 0) {
             for (const t of matching) {
+              if (this.commandAbortController?.signal.aborted) break;
               this.tabManager.closeTab(t.id);
             }
             const remaining = matching.filter(t => this.tabManager.tabs.has(t.id));
@@ -2625,6 +2654,10 @@ class AgentRuntime extends EventEmitter {
       case ActionType.NAVIGATE: {
         const destination = intent.url || intent.query || '';
         this.emit('feedback', { message: `Navigating to: ${destination}`, level: 'info' });
+        if (this.commandAbortController?.signal.aborted || this.tabManager?.getActiveTab()?.id !== activeTab?.id) {
+          executionResult = { success: false, verified: false, reason: 'The task or active tab changed before navigation.' };
+          break;
+        }
         // loadURL's promise tracks this particular navigation, including failures.
         // A timeout is inconclusive, not proof that the old page is the target.
         let timer;
@@ -2645,14 +2678,23 @@ class AgentRuntime extends EventEmitter {
           executionResult = { success: false, reason, verified: false };
           break;
         }
+        if (this.commandAbortController?.signal.aborted || this.tabManager?.getActiveTab()?.id !== activeTab?.id) {
+          executionResult = { success: true, verified: false, message: 'Navigation was dispatched, but the task or active tab changed before the result could be checked.' };
+          break;
+        }
         const landed = activeTab?.view?.webContents?.getURL() || '';
         let sameDestination = false;
         try {
           const expected = new URL(navigation.url);
           const actual = new URL(landed);
-          sameDestination = expected.hostname
-            ? expected.hostname === actual.hostname && ['http:', 'https:'].includes(actual.protocol)
-            : expected.protocol === actual.protocol && expected.pathname === actual.pathname;
+          const normalizePath = path => (path || '/').replace(/\/+$/, '') || '/';
+          const requestedQueryMatches = [...expected.searchParams.keys()].every(key => {
+            const a = actual.searchParams.getAll(key), e = expected.searchParams.getAll(key);
+            return a.length === e.length && e.every((value, index) => value === a[index]);
+          });
+          sameDestination = expected.protocol === actual.protocol && expected.host === actual.host &&
+            normalizePath(expected.pathname) === normalizePath(actual.pathname) && requestedQueryMatches &&
+            (!expected.hash || expected.hash === actual.hash);
         } catch (_) {}
         if (!sameDestination) {
           const message = landed ? `Page loaded at ${landed} after a redirect from ${navigation.url}; destination not independently verified.` : 'Navigation completed but the final URL is unavailable.';
@@ -2960,17 +3002,58 @@ class AgentRuntime extends EventEmitter {
       }
 
       case ActionType.CAPTURE_VIEWPORT: {
-        if (Array.isArray(this.sharedTabIds) && !this.sharedTabIds.includes(activeTab?.id)) {
+        const revision = this.pageSharingRevision || 0;
+        const signal = this.commandAbortController?.signal;
+        const tabId = activeTab?.id;
+        const initialUrl = activeTab?.view?.webContents?.getURL?.() || '';
+        const stillShared = () => this.isPageShared !== false && (this.pageSharingRevision || 0) === revision &&
+          (!Array.isArray(this.sharedTabIds) || this.sharedTabIds.includes(tabId)) &&
+          this.tabManager?.getActiveTab()?.id === tabId &&
+          (!this.cdp?.currentWebContents || this.cdp.currentWebContents === activeTab?.view?.webContents) &&
+          (!initialUrl || activeTab?.view?.webContents?.getURL?.() === initialUrl) && !signal?.aborted;
+        if (!stillShared()) {
           executionResult = { success: false, verified: false, reason: 'Share the active tab before capturing its viewport.' };
           break;
         }
         const screenshotData = this.vision ? await this.vision.captureViewportFrame() : await this.cdp?.captureScreenshot();
+        if (!stillShared()) {
+          executionResult = { success: false, verified: false, reason: 'Sharing, the active page, or the task changed during capture; the image was discarded.' };
+          break;
+        }
         if (!screenshotData) {
           executionResult = { success: false, verified: false, reason: 'Could not capture the browser viewport.' };
           break;
         }
-        this.emit('action-finished', { type: ActionType.CAPTURE_VIEWPORT, screenshot: screenshotData });
-        executionResult = { success: true, verified: false, message: 'Captured the browser viewport. The image has not been visually analyzed; I cannot describe it from this capture alone.' };
+        const request = String(intent.raw || intent.query || '');
+        const wantsAnalysis = /\b(see|look|describe|analy[sz]e|inspect|what|read|tell|explain|identify|show me)\b/i.test(request);
+        if (!wantsAnalysis) {
+          executionResult = { success: true, verified: false, message: 'Captured the browser viewport. The image has not been visually analyzed.' };
+          break;
+        }
+        if (!this.model || typeof this.model.describeViewport !== 'function') {
+          executionResult = { success: false, verified: false, reason: 'Captured the viewport, but image analysis is unavailable for the selected provider.' };
+          break;
+        }
+        const imageAbort = new AbortController();
+        const onTaskAbort = () => imageAbort.abort();
+        this.viewportAnalysisAbort?.abort();
+        this.viewportAnalysisAbort = imageAbort;
+        if (signal?.aborted) imageAbort.abort();
+        else signal?.addEventListener('abort', onTaskAbort, { once: true });
+        try {
+          const description = await this.model.describeViewport(screenshotData, request, { signal: imageAbort.signal });
+          if (!stillShared() || imageAbort.signal.aborted) {
+            executionResult = { success: false, verified: false, reason: 'Sharing, the active page, or the task changed during image analysis; the result was discarded.' };
+            break;
+          }
+          executionResult = { success: true, verified: false, message: `Based on the captured viewport: ${description}` };
+        } catch (error) {
+          executionResult = { success: false, verified: false, reason: error.code === 'REQUEST_CANCELLED' || imageAbort.signal.aborted ? 'Image analysis was cancelled.' :
+            `The viewport was captured, but the selected model could not analyze the image. ${error.code === 'VISION_UNSUPPORTED' ? 'Choose a vision-capable provider and model.' : 'No other provider was contacted.'}` };
+        } finally {
+          signal?.removeEventListener('abort', onTaskAbort);
+          if (this.viewportAnalysisAbort === imageAbort) this.viewportAnalysisAbort = null;
+        }
         break;
       }
 
@@ -2991,59 +3074,20 @@ class AgentRuntime extends EventEmitter {
       }
 
       case ActionType.PLAY_VIDEO_FROM_THUMBNAIL: {
-        const query = intent.query || intent.target || 'video';
-        this.emit('feedback', { message: `Vision Router: Evaluating thumbnail requirements for "${query}" (Cost Policy: $0.00 Free Tier)`, level: 'info' });
-
-        // 1. If not currently on YouTube, navigate to search results
-        if (!activeTab.url.includes('youtube.com')) {
-          const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
-          this.tabManager.navigateActiveTab(searchUrl);
-          this.emit('feedback', { message: `Navigating to YouTube: ${query}...`, level: 'info' });
-          await this.cdp.waitForElement('ytd-video-renderer, ytd-rich-item-renderer, #contents', { timeoutMs: 6000, throwOnTimeout: false });
+        // Resolve the requested title through the same single-dispatch, actual
+        // target consent checks as other clicks; never guess the first video.
+        const query = String(intent.query || intent.target || '').trim();
+        let host = '';
+        try { host = new URL(activeTab?.view?.webContents?.getURL?.() || '').hostname; } catch (_) {}
+        if (!query || !(host === 'youtube.com' || host.endsWith('.youtube.com'))) {
+          executionResult = { success: false, verified: false, reason: 'Open YouTube results and specify the exact video title before playing.' };
+          break;
         }
-
-        await this.cdp.attach(activeTab.view.webContents);
-
-        // 2. Extract visible video card renderers & thumbnails from page
-        let candidates = this.vision ? await this.vision.extractYouTubeVideoCandidates() : [];
-        if (!candidates || candidates.length === 0) {
-          await this.cdp.waitForElement('ytd-video-renderer, #video-title', { timeoutMs: 3000, throwOnTimeout: false });
-          candidates = this.vision ? await this.vision.extractYouTubeVideoCandidates() : [];
-        }
-
-        // 3. Capture high-definition viewport screenshot
-        const screenshot = await this.cdp.captureScreenshot();
-
-        // 4. Query Vision Router (Qwen-VL / Groq Llama 3.2 Vision Free Tier)
-        const analysis = await this.router.analyzeThumbnailVision(screenshot, query, candidates);
-        console.log('[AgentRuntime Vision] Analysis output:', analysis);
-
-        // 5. Ground and play the matched video candidate.
-        // Bounds-check the model's index — an out-of-range matchedIndex must
-        // NOT silently play candidates[0] (arbitrary wrong video = real-world
-        // side effect). Only auto-pick the top candidate when the model gave
-        // no index at all.
-        let target = null;
-        const midx = analysis && Number(analysis.matchedIndex);
-        if (Number.isInteger(midx) && midx >= 1 && midx <= candidates.length) {
-          target = candidates[midx - 1];
-        } else if (analysis && analysis.matchedIndex == null && candidates.length === 1) {
-          target = candidates[0]; // single candidate: unambiguous
-        } else if (analysis && analysis.matchedIndex == null && analysis.confidence >= 0.8 && candidates.length > 0) {
-          target = candidates[0]; // high-confidence no-index pick
-        }
-
-        if (target && this.vision) {
-          await this.vision.playVideoCandidate(target);
-          this.emit('feedback', {
-            message: `Playing: "${target.title}" (${target.channel || 'YouTube'}) - Grounded via ${this.router.accounting.lastAssignedModel}!`,
-            level: 'success'
-          });
-          executionResult = { success: true, verified: true, target: target.title };
-        } else {
-          this.emit('feedback', { message: `Could not confidently identify video thumbnail matching: "${query}"`, level: 'warning' });
-          executionResult = { success: false, reason: 'NO_CONFIDENT_VIDEO_MATCH', verified: false };
-        }
+        executionResult = await this.groundClickAX(activeTab, query, {
+          intent, checkpointApproved, signal: this.commandAbortController?.signal
+        });
+        if (!executionResult?.success) executionResult = { ...executionResult, verified: false,
+          reason: executionResult?.reason || 'Could not identify a unique video. Please choose it yourself.' };
         break;
       }
 
@@ -3057,7 +3101,7 @@ class AgentRuntime extends EventEmitter {
           break;
         }
         const rawPrompt = String(intent.raw || '').toLowerCase().trim();
-        const textVal = String(intent.text || intent.value || '').trim();
+        const textVal = String(intent.text ?? intent.value ?? '');
 
         // Anti-Unintended-Input Guard:
         // Do not type into page inputs unless user command explicitly intended to type/input/write text,
@@ -3234,7 +3278,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     this.actionHistory.push({ intent, result: executionResult, timestamp: Date.now() });
-    this.emit('action-finished', { ...intent, result: executionResult });
+    this.emit('action-finished', { ...intent, result: executionResult, traceTaskId });
     if (!this.continuousVoice) {
       this.setState(AgentState.IDLE);
     }
@@ -3424,46 +3468,57 @@ class AgentRuntime extends EventEmitter {
    * Returns a result shaped like executeIntent's executionResult.
    */
   async attemptVisionClick(targetQuery, isNonInteractive = false, options = {}) {
-    if (!this.vision) return { success: false, reason: 'vision-unavailable' };
-
-    const shot = await this.capturePageBase64();
-    let match = null;
+    const tab = this.tabManager?.getActiveTab();
+    const contents = tab?.view?.webContents;
+    const signal = options.signal;
+    const revision = this.pageSharingRevision || 0;
+    const url = contents?.getURL?.() || '';
+    const safeToObserve = () => Boolean(contents && this.isPageShared !== false &&
+      (!Array.isArray(this.sharedTabIds) || this.sharedTabIds.includes(tab.id)) &&
+      (this.pageSharingRevision || 0) === revision && this.tabManager?.getActiveTab()?.id === tab.id &&
+      (!url || contents.getURL?.() === url) && !signal?.aborted);
+    if (!safeToObserve()) return { success: false, reason: 'Sharing or active tab does not permit visual grounding.' };
+    if (!this.model || typeof this.model.describeViewport !== 'function' || !this.cdp) return { success: false, reason: 'Visual grounding is unavailable for the selected model.' };
+    let image, viewport;
     try {
-      match = typeof this.vision.groundElementVisually === 'function'
-        ? await this.vision.groundElementVisually(
-            targetQuery,
-            shot && shot.png,
-            shot && { width: shot.width, height: shot.height },
-            shot && { width: shot.imageWidth, height: shot.imageHeight }
-          )
-        : await this.vision.groundElement(targetQuery);
-    } catch (err) {
-      return { success: false, reason: `vision-error: ${err.message}` };
+      await this.cdp.attach(contents);
+      if (this.cdp.currentWebContents && this.cdp.currentWebContents !== contents) return { success: false, reason: 'The active tab changed.' };
+      viewport = await contents.executeJavaScript('({ width: window.innerWidth, height: window.innerHeight })');
+      image = await this.cdp.captureScreenshot();
+    } catch (_) { return { success: false, reason: 'Could not capture the shared viewport.' }; }
+    if (!safeToObserve() || (this.cdp.currentWebContents && this.cdp.currentWebContents !== contents) || !image || !viewport || !Number.isFinite(viewport.width) || !Number.isFinite(viewport.height)) {
+      return { success: false, reason: 'Sharing or page state changed during visual grounding.' };
     }
-
-    if (!match || match.success === false || match.found === false) {
-      console.warn('[AgentRuntime Vision] Visual grounding unavailable:', match?.reason || 'not-found');
-      return { success: false, reason: match?.reason || 'vision-not-found' };
+    const imageAbort = new AbortController();
+    const onAbort = () => imageAbort.abort();
+    this.viewportAnalysisAbort?.abort();
+    this.viewportAnalysisAbort = imageAbort;
+    if (signal?.aborted) imageAbort.abort();
+    else signal?.addEventListener('abort', onAbort, { once: true });
+    let answer;
+    try {
+      const prompt = `Find the visible control matching ${JSON.stringify(String(targetQuery).slice(0, 240))}. Viewport is ${viewport.width} by ${viewport.height} CSS pixels. Return only JSON: {"found":true,"label":"exact visible label","x":number,"y":number,"confidence":number} using viewport CSS pixel coordinates, or {"found":false}. Never infer hidden controls.`;
+      answer = await this.model.describeViewport(image, prompt, { signal: imageAbort.signal });
+    } catch (_) {
+      return { success: false, reason: 'The selected model could not ground the target visually; no other provider was contacted.' };
+    } finally {
+      signal?.removeEventListener('abort', onAbort);
+      if (this.viewportAnalysisAbort === imageAbort) this.viewportAnalysisAbort = null;
     }
-
-    const targetTokens = String(targetQuery || '').toLowerCase().split(/[^a-z0-9]+/).filter(t => t.length > 2);
-    const matchLabel = String(match.label || match.text || '').toLowerCase();
-    const genericLabel = !matchLabel || matchLabel.length < 3 ||
-      /^(icon|button|control|element|ui|unknown|toolbar)$/i.test(matchLabel.trim());
-    const relevant = targetTokens.length === 0 ||
-      targetTokens.some(t => matchLabel.includes(t)) ||
-      (genericLabel && Number(match.confidence ?? 0) >= 0.7);
-    const minConfidence = isNonInteractive ? 0.6 : 0.35;
-    if (!relevant || Number(match.confidence ?? 1) < minConfidence) {
-      return { success: false, reason: 'vision-low-confidence', label: match.label, confidence: match.confidence };
+    if (!safeToObserve() || (this.cdp.currentWebContents && this.cdp.currentWebContents !== contents) || imageAbort.signal.aborted) return { success: false, reason: 'Sharing, page state, or task changed before clicking.' };
+    let match;
+    try {
+      const raw = String(answer || '');
+      match = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
+    } catch (_) { return { success: false, reason: 'The selected model did not return usable visual coordinates.' }; }
+    if (match?.found !== true || typeof match.label !== 'string' || !match.label.trim() ||
+        !Number.isFinite(match.x) || !Number.isFinite(match.y) || !Number.isFinite(match.confidence) ||
+        match.x < 0 || match.y < 0 || match.x >= viewport.width || match.y >= viewport.height ||
+        match.confidence < (isNonInteractive ? 0.6 : 0.7)) {
+      return { success: false, reason: 'The visual target was not identified confidently.' };
     }
-
-    const tab = this.tabManager ? this.tabManager.getActiveTab() : null;
-    const contents = tab && tab.view ? tab.view.webContents : null;
-    if (!contents) return { success: false, reason: 'no-active-tab' };
-
     const result = await this.dispatchGroundedClick(tab, match.x, match.y, { ...options, query: targetQuery });
-    return { ...result, visualGrounding: Boolean(result.dispatched), visionModel: match.model, confidence: match.confidence };
+    return { ...result, visualGrounding: Boolean(result.dispatched), confidence: match.confidence };
   }
 
   /**
@@ -3535,9 +3590,8 @@ class AgentRuntime extends EventEmitter {
       // callers treat the action as unverifiable rather than failed.
       if (!dom || typeof dom !== 'object' || (dom.textLen === undefined && dom.nodes === undefined && !dom.url)) return null;
       let visual = null;
-      // Always capture visual sample (32x32 grayscale histogram) to catch DOM-invisible changes
-      // (canvas, infinite scroll, drag-drop, any UI updates without URL/innerText changes).
-      const captured = await this.capturePageBase64();
+      // Visual capture is optional; DOM-only observations must not take screenshots.
+      const captured = options.visual === false ? null : await this.capturePageBase64();
       const shot = captured ? captured.png : null;
       if (shot) {
         visual = await contents.executeJavaScript(`
@@ -3603,13 +3657,18 @@ class AgentRuntime extends EventEmitter {
     if (!contents) return { success: false, reason: 'No webContents' };
 
     const shouldSubmit = options.submit === true;
+    const startingUrl = contents.getURL?.() || '';
+    const samePage = () => !options.signal?.aborted &&
+      (!this.tabManager || this.tabManager.getActiveTab()?.id === tab.id) &&
+      (!startingUrl || contents.getURL?.() === startingUrl);
     const { SENSITIVE_NAME_RE, PRIVACY_REFUSAL } = require('./sensitiveGuard');
     const marker = `adion_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before text entry.' };
+    if (!samePage()) return { success: false, verified: false, reason: 'The task or active page changed before text entry.' };
 
     // Step 1: Locate target element and type via DOM
     const pageScript = `
       (() => {
+        let mutationAttempted = false;
         try {
         const sel = ${JSON.stringify(targetSelectorOrQuery || '')};
         const txt = ${JSON.stringify(text || '')};
@@ -3629,116 +3688,41 @@ class AgentRuntime extends EventEmitter {
           return rect.width > 4 && rect.height > 4 && style.display !== 'none' && style.visibility !== 'hidden';
         };
         const allEditables = Array.from(document.querySelectorAll(editableSelector)).filter(isVisible);
-        // Sequential INPUT_TEXT actions fill successive fields: prefer the first
-        // empty control inside the matched container.
-        const firstEmpty = (list) => list.find(el => !String(el.value || el.innerText || '').trim()) || list[0] || null;
-
+        // Resolve exactly one visible editable. A container or generic CSS
+        // selector that matches multiple fields is ambiguous, not permission
+        // to fill the first (or first empty) one.
         let targetEl = null;
+        const unique = items => [...new Set(items)].filter(isVisible);
+        let selected = [];
         if (sel) {
-          try { targetEl = document.querySelector(sel); } catch(_) {}
+          try {
+            const matches = Array.from(document.querySelectorAll(sel));
+            for (const el of matches) {
+              if (isTextInput(el)) selected.push(el);
+              else selected.push(...el.querySelectorAll(editableSelector));
+            }
+          } catch (_) {}
         }
+        selected = unique(selected);
+        if (selected.length > 1) return { found: false, reason: 'AMBIGUOUS_EDITABLE_TARGET' };
+        if (selected.length === 1) targetEl = selected[0];
 
-        // Selector matched a container rather than an editable: descend to a field.
-        if (targetEl && !isTextInput(targetEl)) {
-          const inner = Array.from(targetEl.querySelectorAll(editableSelector)).filter(isVisible);
-          targetEl = inner.length ? firstEmpty(inner) : null;
-        }
-
-        // 2. If selector not found directly, or if selector was a description/fuzzy name
-        if (!targetEl && sel) {
-          const sLower = sel.toLowerCase();
-          const allInputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"], [role="textbox"], div[contenteditable="true"]'));
-          
-          // WhatsApp-specific search box patterns
-          if (sLower.includes('search') || sLower.includes('start new chat')) {
-            targetEl = allInputs.find(el => {
-              const p = (el.placeholder || el.getAttribute('placeholder') || '').toLowerCase();
-              const a = (el.getAttribute('aria-label') || '').toLowerCase();
-              const t = (el.getAttribute('title') || '').toLowerCase();
-              const dataTab = el.getAttribute('data-tab');
-              return p.includes('search') || a.includes('search') || t.includes('search') || dataTab === '3';
-            });
-          }
-          
-          // Match by name or type or id
-          if (!targetEl) {
-            targetEl = allInputs.find(el => {
-              const n = (el.name || el.getAttribute('name') || '').toLowerCase();
-              const tp = (el.type || '').toLowerCase();
-              const id = (el.id || '').toLowerCase();
-              const p = (el.placeholder || el.getAttribute('placeholder') || '').toLowerCase();
-              const a = (el.getAttribute('aria-label') || '').toLowerCase();
-
-              if (sLower.includes('pass')) return tp === 'password' || n.includes('pass') || id.includes('pass');
-              if (sLower.includes('user') || sLower.includes('email') || sLower.includes('login') || sLower.includes('account')) {
-                return (tp === 'text' || tp === 'email') || n.includes('user') || n.includes('email') || id.includes('user') || id.includes('email');
-              }
-              return n.includes(sLower) || id.includes(sLower) || p.includes(sLower) || a.includes(sLower);
-            });
-          }
-        }
-
-        if (!targetEl) {
-          // Search across standard DOM and Shadow DOM for editable elements
-          const editables = Array.from(document.querySelectorAll(
-            'input[type="text"], input[type="password"], input[type="email"], input[type="search"], input:not([type]), textarea, [contenteditable="true"], [role="textbox"], [data-lexical-editor="true"], [data-slate-editor="true"]'
-          )).filter(el => {
-            const rect = el.getBoundingClientRect();
-            return rect.width > 20 && rect.height > 10 && window.getComputedStyle(el).display !== 'none' && window.getComputedStyle(el).visibility !== 'hidden';
-          });
-
-          if (sel) {
-            const sLower = sel.toLowerCase();
-            targetEl = editables.find(el => {
-              const p = (el.placeholder || el.getAttribute('placeholder') || '').toLowerCase();
-              const a = (el.getAttribute('aria-label') || '').toLowerCase();
-              const t = (el.getAttribute('title') || '').toLowerCase();
-              const n = (el.name || el.getAttribute('name') || '').toLowerCase();
-              const id = (el.id || '').toLowerCase();
-              const tp = (el.type || '').toLowerCase();
-              return p.includes(sLower) || a.includes(sLower) || t.includes(sLower) || n.includes(sLower) || id.includes(sLower) || (sLower.includes('pass') && tp === 'password');
-            });
-          }
-
-          // Never type blindly into "the first field on the page" when the
-          // planner named a specific target: that silently fills the wrong box.
-          const selText = String(sel || '').trim().toLowerCase();
-          const genericTarget = !sel || ['input', 'textarea', 'select', '[contenteditable', '[role=textbox', '[role="textbox"', '[data-lexical', '[data-slate']
-            .some((prefix) => selText.startsWith(prefix));
-          if (!targetEl && genericTarget) {
-            targetEl = firstEmpty(allEditables);
-          }
-        }
-
-        // Semantic fallback: token coverage (order-independent), so a target
-        // like "elements search bar" resolves aria-label "Search elements"
-        // instead of failing on substring equality.
         if (!targetEl && sel) {
           const tokenScore = ${scoreTokenOverlap.toString()};
-          const labelOf = (el) => {
-            if (el.id) {
-              try {
-                const forLabel = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-                if (forLabel) return forLabel.innerText || '';
-              } catch (_) {}
-            }
+          const normalize = value => String(value || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          const wanted = normalize(sel);
+          const candidates = allEditables.map(el => {
+            const labels = el.labels ? Array.from(el.labels).map(label => label.innerText || label.textContent || '') : [];
             const wrapping = el.closest('label');
-            return wrapping ? (wrapping.innerText || '') : '';
-          };
-          let best = null;
-          for (const el of allEditables) {
-            const haystack = [
-              el.getAttribute('aria-label'),
-              el.getAttribute('placeholder'),
-              el.getAttribute('title'),
-              el.name,
-              el.id,
-              labelOf(el)
-            ].filter(Boolean).join(' ');
-            const score = tokenScore(sel, haystack);
-            if (!best || score > best.score) best = { el, score };
+            const parts = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title'), el.name, el.id, ...labels, wrapping?.innerText].filter(Boolean).map(normalize);
+            const exact = parts.some(part => part === wanted);
+            const score = exact ? 2 : Math.max(0, ...parts.map(part => tokenScore(wanted, part)));
+            return { el, score };
+          }).filter(item => item.score >= 0.7).sort((a, b) => b.score - a.score);
+          if (candidates.length > 1 && candidates[0].score - candidates[1].score < 0.15) {
+            return { found: false, reason: 'AMBIGUOUS_EDITABLE_TARGET' };
           }
-          if (best && best.score >= 0.6) targetEl = best.el;
+          if (candidates.length) targetEl = candidates[0].el;
         }
 
         if (!targetEl) {
@@ -3760,21 +3744,19 @@ class AgentRuntime extends EventEmitter {
           return { found: false, reason: 'FIELD_NOT_EDITABLE' };
         }
         targetEl.setAttribute('data-adion-input-token', ${JSON.stringify(marker)});
+        mutationAttempted = true;
 
         // Focus & select
         try { targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' }); } catch(_) {}
         targetEl.focus();
-        targetEl.click();
 
         const isContentEditable = targetEl.isContentEditable || targetEl.getAttribute('contenteditable') === 'true';
 
-        // Hardware-level character input for better React/Electron compatibility
-        // First set the value via DOM, then dispatch hardware keystrokes for real framework state
+        // Set the control once and emit the corresponding input notification.
         if (isContentEditable) {
           document.execCommand('selectAll', false, null);
           document.execCommand('insertText', false, txt);
-          targetEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: txt }));
-          targetEl.dispatchEvent(new Event('input', { bubbles: true }));
+          // execCommand emits the browser's input event; do not emit it twice.
           targetEl.dispatchEvent(new Event('change', { bubbles: true }));
         } else {
           // React 18+ controlled component native value setter support
@@ -3790,18 +3772,7 @@ class AgentRuntime extends EventEmitter {
             targetEl.value = txt;
           }
           targetEl.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: txt }));
-          targetEl.dispatchEvent(new Event('input', { bubbles: true }));
           targetEl.dispatchEvent(new Event('change', { bubbles: true }));
-        }
-
-        // Check for adjacent or form send/submit button
-        let submitBtn = null;
-        if (targetEl.form) {
-          submitBtn = targetEl.form.querySelector('button[type="submit"], input[type="submit"]');
-        }
-        if (!submitBtn) {
-          const parentContainer = targetEl.closest('form, div[role="region"], #main, section, div') || document.body;
-          submitBtn = parentContainer.querySelector('button[aria-label*="send" i], button[title*="send" i], span[data-icon="send"], button[type="submit"]')?.closest('button');
         }
 
         return {
@@ -3810,35 +3781,40 @@ class AgentRuntime extends EventEmitter {
           field: (targetEl.getAttribute('aria-label') || targetEl.getAttribute('placeholder') || labels || targetEl.name || targetEl.id || '').slice(0, 160),
           fieldMeta: fieldMeta.slice(0, 300), fieldType,
           isContentEditable,
-          typedValue: (isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')),
-          verified: String(isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')) === String(txt),
-          hasSubmitBtn: Boolean(submitBtn && !submitBtn.disabled)
+          verified: String(isContentEditable ? (targetEl.innerText || '') : (targetEl.value || '')) === String(txt)
         };
         } catch (err) {
-          return { found: false, error: String((err && err.stack) || err) };
+          return { found: false, reason: mutationAttempted ? 'DISPATCH_UNCERTAIN' : 'PAGE_EXECUTION_ERROR' };
         }
       })()
     `;
     try { new Function(pageScript); } catch (syntaxErr) {
       console.log(`[AgentRuntime Type] Generated page script syntax error: ${syntaxErr.message}`);
     }
-    const runDomLookup = () => contents.executeJavaScript(pageScript).catch(err => ({ found: false, error: err.message }));
+    const runDomLookup = () => contents.executeJavaScript(pageScript).catch(() => ({ found: false, reason: 'DISPATCH_UNCERTAIN' }));
 
     // Async UIs (side panels, drawers, lazy shape libraries) mount their
     // fields after the triggering click. State-driven poll: observe DOM settling rather than blind sleeping.
     let domResult = null;
     const lookupDeadline = Date.now() + 8000;
     do {
+      if (!samePage()) return { success: false, verified: false, reason: 'The task or active page changed before text entry.' };
       domResult = await runDomLookup();
-      if (domResult && (domResult.found || domResult.reason === 'SENSITIVE_TARGET' || domResult.reason === 'FIELD_NOT_EDITABLE')) break;
-      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Cancelled before text entry.' };
+      if (domResult && (domResult.found || ['SENSITIVE_TARGET', 'FIELD_NOT_EDITABLE', 'AMBIGUOUS_EDITABLE_TARGET', 'DISPATCH_UNCERTAIN', 'PAGE_EXECUTION_ERROR'].includes(domResult.reason))) break;
+      if (!samePage()) return { success: false, verified: false, reason: 'The task or active page changed before text entry.' };
       await waitForDOMSettled(contents, { timeoutMs: 400, quietMs: 50 });
     } while (Date.now() < lookupDeadline);
     if (!domResult || !domResult.found) {
       const why = domResult?.error ? 'page execution error' : `reason: ${domResult?.reason || 'not found'}`;
-      console.log(`[AgentRuntime Type] Field never appeared for "${targetSelectorOrQuery}" after 8s (${why})`);
+      console.log(`[AgentRuntime Type] Field lookup stopped (${why}).`);
     }
 
+    if (domResult?.reason === 'DISPATCH_UNCERTAIN') {
+      return { success: true, verified: false, dispatched: true, message: 'Text entry may have occurred. Check the field before retrying.' };
+    }
+    if (domResult?.reason === 'AMBIGUOUS_EDITABLE_TARGET') {
+      return { success: false, verified: false, reason: 'More than one field matches. Please specify the target field.' };
+    }
     if (domResult?.reason === 'SENSITIVE_TARGET') {
       this.emit('feedback', { message: PRIVACY_REFUSAL, level: 'warning' });
       return { success: false, verified: false, refused: true, reason: PRIVACY_REFUSAL };
@@ -3858,8 +3834,21 @@ class AgentRuntime extends EventEmitter {
       return { success: false, verified: false, reason: warnMsg };
     }
 
+    // Re-read the marked control in a separate page round trip. An immediate
+    // setter result alone can miss a framework replacing or reverting the field.
+    const persisted = await contents.executeJavaScript(`(() => {
+      const el = document.querySelector('[data-adion-input-token="' + ${JSON.stringify(marker)} + '"]');
+      if (!el || !el.isConnected) return false;
+      const value = el.isContentEditable || el.getAttribute('contenteditable') === 'true' ? (el.innerText || '') : (el.value || '');
+      return String(value) === ${JSON.stringify(String(text ?? ''))};
+    })()`).catch(() => false);
+    if (!persisted || !samePage()) {
+      return { success: true, verified: false, dispatched: true, message: 'Text was entered, but the field or page changed before verification. Check it before retrying.' };
+    }
+
     // Active Dual Tracking: Render Chrome Inspect Overlay on target input
     await this.renderChromeInspectOverlay(tab, targetSelectorOrQuery, 'TYPE', 2200);
+    if (!samePage()) return { success: true, verified: false, message: 'Text was entered, but the task or active page changed before completion.' };
 
     // Step 2: authorize the actual resolved field and submit only once.
     let submitVerified = null;
@@ -3871,30 +3860,26 @@ class AgentRuntime extends EventEmitter {
         this.emit('feedback', { message: reason, level: 'warning' });
         return { success: false, verified: false, reason };
       }
-      if (options.signal?.aborted) return { success: false, verified: false, reason: 'Text was entered; submission was cancelled.' };
-      const preSubmitState = await this.captureInteractionState({ visual: false });
+      if (!samePage()) return { success: true, verified: false, message: 'Text was entered; submission was cancelled or the active page changed.' };
       const focused = await contents.executeJavaScript(`(() => {
         const active = document.activeElement;
-        return Boolean(active && active.getAttribute('data-adion-input-token') === ${JSON.stringify(marker)});
+        if (!active || active.getAttribute('data-adion-input-token') !== ${JSON.stringify(marker)} || !active.isConnected) return false;
+        const value = active.isContentEditable || active.getAttribute('contenteditable') === 'true' ? (active.innerText || '') : (active.value || '');
+        return String(value) === ${JSON.stringify(String(text ?? ''))};
       })()`).catch(() => false);
-      if (!focused || options.signal?.aborted) {
-        return { success: false, verified: false, reason: 'Text was entered, but the target lost focus or submission was cancelled.' };
+      if (!focused || !samePage()) {
+        return { success: true, verified: false, message: 'Text was entered, but the field, focus, or active page changed before submission. Check it before retrying.' };
       }
-      contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-      contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-      contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-
-      // A page reaction is weak evidence of a submission, not proof of the
-      // remote outcome; never click a second unrelated submit button.
-      if (preSubmitState) {
-        const submitDeadline = Date.now() + 1600;
-        submitVerified = false;
-        while (Date.now() < submitDeadline && !options.signal?.aborted) {
-          await new Promise(r => setTimeout(r, 140));
-          const now = await this.captureInteractionState({ visual: false });
-          if (now && this.interactionStateChanged(preSubmitState, now)) { submitVerified = true; break; }
-        }
+      try {
+        // Once keyDown is attempted, an error cannot prove Enter was not sent.
+        contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+        contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+        contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+      } catch (_) {
+        return { success: true, verified: false, dispatched: true, message: 'Enter may have been sent. Check the page before retrying.' };
       }
+      // A changed page does not prove the intended submission or delivery.
+      submitVerified = false;
     }
     const fieldLabel = domResult.field ? ` into "${domResult.field}"` : '';
     const feedbackMsg = shouldSubmit ? `Entered text${fieldLabel} and pressed Enter; check the page to confirm the result.` : `Entered text${fieldLabel}.`;
@@ -4320,13 +4305,14 @@ class AgentRuntime extends EventEmitter {
    */
   fingerprintAction(act = {}, intent = {}) {
     const type = String(act.type || intent.type || '').toUpperCase();
-    const key = intent.target || intent.selector || intent.url || intent.query ||
-      intent.text || intent.command || intent.value || intent.contact || '';
+    const key = type === 'CLICK_COORDINATE' ? `${intent.x},${intent.y}` :
+      (intent.target || intent.selector || intent.url || intent.query ||
+      intent.text || intent.command || intent.value || intent.contact || '');
     return `${type}|${String(key).toLowerCase().replace(/\s+/g, ' ').trim()}`;
   }
 
   isRepeatGuardedType(type) {
-    return ['CLICK_SELECTOR', 'INPUT_TEXT', 'NAVIGATE', 'NEW_TAB', 'SWITCH_TAB', 'WHATSAPP_CHAT_SEND', 'WHATSAPP_SEND']
+    return ['CLICK_SELECTOR', 'CLICK_COORDINATE', 'INPUT_TEXT', 'NAVIGATE', 'NEW_TAB', 'SWITCH_TAB', 'WHATSAPP_CHAT_SEND', 'WHATSAPP_SEND']
       .includes(String(type || '').toUpperCase());
   }
 

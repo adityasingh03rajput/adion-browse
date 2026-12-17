@@ -12,23 +12,26 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const readline = require('readline');
+const crypto = require('crypto');
+const isolatedSession = process.argv.includes('--isolated') ? crypto.randomBytes(24).toString('hex') : null;
 
 const discoveryPath = path.resolve(__dirname, '../.data/mcp_server.json');
 
-function getMcpEndpoint() {
-  if (fs.existsSync(discoveryPath)) {
-    try {
-      const data = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
-      if (data && data.endpoint) {
-        return data.endpoint;
-      }
-    } catch (_) {}
+function getMcpConfig() {
+  try {
+    const data = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
+    const endpoint = new URL(data.endpoint);
+    if (data.status !== 'online' || endpoint.protocol !== 'http:' || endpoint.hostname !== '127.0.0.1' ||
+        endpoint.username || endpoint.password || endpoint.pathname !== '/mcp' || endpoint.search || endpoint.hash ||
+        !endpoint.port || !/^[a-f0-9]{64}$/.test(data.token || '')) throw new Error('Invalid discovery data');
+    return { endpoint: endpoint.toString(), token: data.token };
+  } catch (_) {
+    return null;
   }
-  const defaultPort = parseInt(process.env.ADION_MCP_PORT, 10) || 9224;
-  return `http://127.0.0.1:${defaultPort}/mcp`;
 }
 
-function forwardRequest(endpoint, requestObj) {
+function forwardRequest(config, requestObj) {
+  const { endpoint, token } = config;
   return new Promise((resolve) => {
     try {
       const url = new URL(endpoint);
@@ -41,6 +44,8 @@ function forwardRequest(endpoint, requestObj) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+          ...(isolatedSession ? { 'X-Adion-Agent-Session': isolatedSession } : {}),
           'Content-Length': Buffer.byteLength(postData)
         },
         timeout: 10000
@@ -49,7 +54,9 @@ function forwardRequest(endpoint, requestObj) {
         res.on('data', chunk => { body += chunk; });
         res.on('end', () => {
           try {
-            if (res.statusCode === 204 || !body.trim()) {
+            if (res.statusCode !== 200 && res.statusCode !== 204) {
+              resolve({ jsonrpc: '2.0', id: requestObj.id ?? null, error: { code: -32603, message: `Browser MCP server rejected the request (HTTP ${res.statusCode}).` } });
+            } else if (res.statusCode === 204 || !body.trim()) {
               resolve(null);
             } else {
               resolve(JSON.parse(body));
@@ -116,11 +123,20 @@ async function main() {
       return;
     }
 
-    const endpoint = getMcpEndpoint();
-    const response = await forwardRequest(endpoint, parsed);
+    const config = getMcpConfig();
+    const response = config ? await forwardRequest(config, parsed) : {
+      jsonrpc: '2.0', id: parsed.id ?? null, error: { code: -32603, message: 'Adion MCP is not running or its private discovery file is unavailable.' }
+    };
     if (response) {
       process.stdout.write(JSON.stringify(response) + '\n');
     }
+  });
+
+  // Releasing the workspace leaves tabs open for the user to inspect.
+  rl.on('close', async () => {
+    if (!isolatedSession) return;
+    const config = getMcpConfig();
+    if (config) await forwardRequest(config, { jsonrpc: '2.0', id: 0, method: 'adion/session-close' });
   });
 
   process.on('SIGINT', () => process.exit(0));

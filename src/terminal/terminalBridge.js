@@ -18,13 +18,18 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const EventEmitter = require('events');
+const { generateSessionToken, validateLocalHttpRequest } = require('../control-plane/localhostAuth');
 
 const DEFAULT_BRIDGE_PORT = parseInt(process.env.ADION_TERMINAL_PORT, 10) || 9225;
 
 class TerminalBridge extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.port = options.port || DEFAULT_BRIDGE_PORT;
+    this.port = Number.isInteger(options.port) && options.port >= 0 ? options.port : DEFAULT_BRIDGE_PORT;
+    this.requestedToken = Object.prototype.hasOwnProperty.call(options, 'authToken') ? options.authToken : (process.env.ADION_TERMINAL_TOKEN || null);
+    this.authToken = null;
+    this.tokenTtlMs = Number.isFinite(options.tokenTtlMs) && options.tokenTtlMs > 0 ? options.tokenTtlMs : 0;
+    this.tokenExpiresAt = null;
     this.cwd = options.cwd || process.cwd();
     this.server = null;
     this.isConnected = false;
@@ -47,6 +52,9 @@ class TerminalBridge extends EventEmitter {
       return { port: this.port, alreadyRunning: true };
     }
 
+    if (this.requestedToken && !/^[a-f0-9]{64}$/i.test(this.requestedToken)) throw new Error('Terminal bridge token must be 64 hexadecimal characters.');
+    this.authToken = this.requestedToken || generateSessionToken();
+    this.tokenExpiresAt = this.tokenTtlMs ? Date.now() + this.tokenTtlMs : null;
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => this.handleRequest(req, res));
 
@@ -64,6 +72,7 @@ class TerminalBridge extends EventEmitter {
       });
 
       this.server.listen(this.port, '127.0.0.1', () => {
+        this.port = this.server.address().port;
         this.isConnected = true;
         console.log(`[TerminalBridge] 🚀 Local PC Terminal Bridge connected at http://127.0.0.1:${this.port}`);
         this.emit('status-change', { connected: true, port: this.port, shell: this.defaultShell, cwd: this.cwd });
@@ -76,6 +85,7 @@ class TerminalBridge extends EventEmitter {
    * Stop the terminal bridge and clean up running child processes
    */
   async stop() {
+    this.authToken = null;
     this.terminateActiveCommands();
     if (!this.server) {
       this.isConnected = false;
@@ -366,14 +376,16 @@ class TerminalBridge extends EventEmitter {
    * Handle incoming HTTP API and JSON-RPC requests
    */
   async handleRequest(req, res) {
-    // This is a local native-client API, not a web API. Never allow a page
-    // from the internet (including a DNS-rebinding host) to execute commands.
-    const host = String(req.headers.host || '').toLowerCase();
-    const allowedHosts = new Set([`127.0.0.1:${this.port}`, `localhost:${this.port}`]);
-    if (!allowedHosts.has(host) || req.headers.origin || req.headers['sec-fetch-site']) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Browser-origin requests are not allowed' }));
+    // Only trusted native clients holding the session token may use this API.
+    // Browser-origin and DNS-rebinding requests are rejected before any route.
+    const auth = validateLocalHttpRequest(req, { expectedToken: this.authToken, port: this.port, tokenExpiresAt: this.tokenExpiresAt });
+    if (!auth.ok || req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined) {
+      res.writeHead(auth.ok ? 403 : auth.status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ error: auth.ok ? 'Browser-origin requests are not allowed' : auth.error }));
       return;
+    }
+    if (req.method === 'POST' && !/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type'] || '')) {
+      res.writeHead(415); res.end(); return;
     }
 
     const parsedUrl = new URL(req.url, `http://127.0.0.1:${this.port}`);
@@ -417,6 +429,8 @@ class TerminalBridge extends EventEmitter {
             return;
           }
 
+          const stillAuthorized = validateLocalHttpRequest(req, { expectedToken: this.authToken, port: this.port, tokenExpiresAt: this.tokenExpiresAt });
+          if (!stillAuthorized.ok) { res.writeHead(stillAuthorized.status); res.end(); return; }
           const result = await this.executeCommand(command, {
             cwd: payload.cwd || this.cwd,
             timeoutMs: payload.timeoutMs || 45000

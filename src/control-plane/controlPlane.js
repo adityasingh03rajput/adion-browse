@@ -1,4 +1,4 @@
-const { ipcMain } = require('electron');
+const { ipcMain, dialog } = require('electron');
 const CDPBridge = require('./cdpBridge');
 const AgentRuntime = require('./agentRuntime');
 const ContextEngine = require('./contextEngine');
@@ -8,6 +8,9 @@ const MultiAgentPool = require('./multiAgentPool');
 const DataSynthesizer = require('./dataSynthesizer');
 const ZKPMesh = require('./zkpMesh');
 const MCPServer = require('../mcp/mcpServer');
+const TaskTrace = require('./taskTrace');
+const profiles = require('../main/profiles');
+const path = require('path');
 const TerminalBridge = require('../terminal/terminalBridge');
 const { createPcEngine } = require('../pc');
 const store = require('../main/store');
@@ -21,6 +24,7 @@ const { IPCChannels, AgentState } = require('./protocol');
 class ControlPlane {
   constructor(mainWindow, tabManager) {
     this.mainWindow = mainWindow;
+    this.taskTrace = new TaskTrace(path.resolve(process.cwd(), '.data'));
     this.tabManager = tabManager;
     this.cdp = new CDPBridge();
     this.context = new ContextEngine();
@@ -86,6 +90,12 @@ class ControlPlane {
 
     // MCP Server is an OPTIONAL component: do NOT force-launch on every startup.
     // Only launch if the user explicitly enabled it in the Adion GUI or Settings.
+    // Older profiles enabled MCP by default. Require a fresh opt-in once
+    // after the security migration instead of treating that default as consent.
+    if (!store.getSetting('mcpSecurityMigrationDone')) {
+      store.setSetting('mcpServerEnabled', false);
+      store.setSetting('mcpSecurityMigrationDone', true);
+    }
     const shouldStartMcp = Boolean(store.getSetting('mcpServerEnabled'));
     if (shouldStartMcp) {
       console.log('[ControlPlane] Launching MCP server per saved user configuration...');
@@ -125,12 +135,18 @@ class ControlPlane {
         const savedConfigs = store.getSetting('aiProviderConfigs') || {};
         for (const [name, cfg] of Object.entries(savedConfigs)) {
           if (cfg && typeof cfg === 'object') {
-            client.configureProvider(name, cfg);
+            try { client.configureProvider(name, cfg); }
+            catch (_) { console.warn('[ControlPlane] Skipped an unknown saved provider configuration.'); }
           }
         }
         const activeProvider = store.getSetting('activeAIProvider');
         if (activeProvider) {
-          client.setActiveProvider(activeProvider);
+          try { client.setActiveProvider(activeProvider); }
+          catch (_) {
+            // Do not silently replace a stale explicit choice with another model.
+            if (client.registry) client.registry.activeProviderName = activeProvider;
+            console.warn('[ControlPlane] Saved AI provider is unavailable; choose a provider in settings.');
+          }
         }
       }
     } catch (err) {
@@ -147,10 +163,14 @@ class ControlPlane {
     });
 
     this.runtime.on('action-started', (data) => {
+      try { this.taskTrace.action(data?.traceTaskId, data, 'started', profiles.getActive().id, store.getSetting('taskTraceEnabled') === true); }
+      catch (_) { console.warn('[TaskTrace] Could not record action metadata.'); }
       this.sendToUI(IPCChannels.AGENT_ACTION_STARTED, data);
     });
 
     this.runtime.on('action-finished', (data) => {
+      try { this.taskTrace.action(data?.traceTaskId, data, 'finished', profiles.getActive().id, store.getSetting('taskTraceEnabled') === true); }
+      catch (_) { console.warn('[TaskTrace] Could not record action metadata.'); }
       this.sendToUI(IPCChannels.AGENT_ACTION_FINISHED, data);
     });
 
@@ -190,6 +210,8 @@ class ControlPlane {
 
     // Gemini Task Mode Events
     this.runtime.on('task-mode:update', (data) => {
+      try { this.taskTrace.update(data, profiles.getActive().id, store.getSetting('taskTraceEnabled') === true); }
+      catch (_) { console.warn('[TaskTrace] Could not save task metadata.'); }
       this.sendToUI('task-mode:update', data);
     });
     this.runtime.on('task-mode:paused', (data) => {
@@ -299,12 +321,14 @@ class ControlPlane {
     });
 
     ipcMain.handle('agent:set-page-sharing', (event, isShared) => {
+      this.runtime.viewportAnalysisAbort?.abort();
       this.runtime.isPageShared = Boolean(isShared);
       this.runtime.pageSharingRevision = (this.runtime.pageSharingRevision || 0) + 1;
       return { success: true, isShared: this.runtime.isPageShared };
     });
 
     ipcMain.handle('agent:set-shared-tabs', (event, tabIds) => {
+      this.runtime.viewportAnalysisAbort?.abort();
       this.runtime.sharedTabIds = Array.isArray(tabIds) ? tabIds : null;
       this.runtime.pageSharingRevision = (this.runtime.pageSharingRevision || 0) + 1;
       return { success: true, sharedTabIds: this.runtime.sharedTabIds };
@@ -365,6 +389,24 @@ class ControlPlane {
       return this.synthesizer.exportSynthesizedTelemetry();
     });
 
+    // Metadata-only task history is opt-in, profile-scoped and never replays actions.
+    const trustedHistorySender = event => this.mainWindow && event.sender === this.mainWindow.webContents;
+    ipcMain.handle('task-trace:enabled', (event, enabled) => {
+      if (!trustedHistorySender(event) || typeof enabled !== 'boolean') throw new Error('Invalid request');
+      store.setSetting('taskTraceEnabled', enabled);
+      if (!enabled) this.taskTrace.discardActive();
+      return { enabled };
+    });
+    ipcMain.handle('task-trace:list', event => {
+      if (!trustedHistorySender(event)) throw new Error('Invalid request');
+      return this.taskTrace.list(profiles.getActive().id);
+    });
+    ipcMain.handle('task-trace:clear', event => {
+      if (!trustedHistorySender(event)) throw new Error('Invalid request');
+      this.taskTrace.clear(profiles.getActive().id);
+      return { cleared: true };
+    });
+
     // Optional Model Context Protocol (MCP) Server Status & Toggle
     ipcMain.handle('mcp:get-status', () => {
       return {
@@ -378,17 +420,32 @@ class ControlPlane {
     });
 
     ipcMain.handle('mcp:toggle', async (event, requestedState) => {
+      const revision = this.mcpToggleRevision = (this.mcpToggleRevision || 0) + 1;
       const willEnable = requestedState !== undefined ? Boolean(requestedState) : !this.mcpServer.isRunning;
-      store.setSetting('mcpServerEnabled', willEnable);
-
       if (willEnable && !this.mcpServer.isRunning) {
+        // MCP clients can inspect signed-in pages and invoke browser actions.
+        // Require a fresh, explicit decision before opening this local endpoint.
+        const decision = await dialog.showMessageBox(this.mainWindow, {
+          type: 'warning', title: 'Enable local agent access?',
+          message: 'Allow trusted local agents to control Adion?',
+          detail: 'Connected agents can read signed-in pages and use browser tools. Only connect software you trust. This is not per-action approval.',
+          buttons: ['Cancel', 'Enable local access'], defaultId: 0, cancelId: 0, noLink: true
+        });
+        if (decision.response !== 1 || revision !== this.mcpToggleRevision) {
+          return { running: Boolean(this.mcpServer.isRunning), port: this.mcpServer.port, cancelled: true, toolsCount: this.mcpServer.tools.length };
+        }
         console.log('[ControlPlane] Starting MCP Server on demand via Adion GUI...');
         await this.mcpServer.start();
+        if (revision !== this.mcpToggleRevision) {
+          await this.mcpServer.stop();
+          return { running: false, port: this.mcpServer.port, cancelled: true, toolsCount: this.mcpServer.tools.length };
+        }
       } else if (!willEnable && this.mcpServer.isRunning) {
         console.log('[ControlPlane] Stopping MCP Server via Adion GUI...');
         await this.mcpServer.stop();
       }
 
+      store.setSetting('mcpServerEnabled', Boolean(this.mcpServer.isRunning));
       const status = {
         running: Boolean(this.mcpServer.isRunning),
         port: this.mcpServer.port,

@@ -1036,6 +1036,24 @@ JSON Action Plan:
     }
   }
 
+  async describeViewport(pngBase64, question, options = {}) {
+    const provider = this.requireActiveProvider();
+    if (typeof provider.describeImage !== 'function') {
+      const error = new Error('The selected provider cannot analyze viewport images. Choose a vision-capable provider and model.');
+      error.code = 'VISION_UNSUPPORTED';
+      throw error;
+    }
+    try {
+      return await callWithAbort(
+        signal => provider.describeImage(pngBase64, question, { signal }),
+        options.signal, 30000
+      );
+    } catch (error) {
+      if (['REQUEST_CANCELLED', 'VISION_UNSUPPORTED', 'VISION_INVALID_IMAGE'].includes(error.code)) throw error;
+      throw this.providerError(provider, error);
+    }
+  }
+
   /**
    * Synthesize a conversational answer without performing any action.
    * Used for PAGE_ANALYSIS_OR_QA tool when user asks for information or for conversational turns.

@@ -342,6 +342,21 @@
           </div>
         </div>
         <div class="settings-group">
+          <label class="settings-label">Task action history</label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="settingTaskTrace">
+            <span>Save a metadata-only task timeline on this device</span>
+          </label>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+            Opt-in. Stores action types, times and reported outcomes for up to 30 finished Task Mode tasks in this profile. Tasks interrupted by a crash may not be saved. No prompts, page content, URLs, inputs or screenshots. This does not change other conversation or diagnostic logs. It cannot replay actions.
+          </div>
+          <div style="display:flex; gap:8px; margin-top:8px;">
+            <button type="button" class="btn-sm" id="btnViewTaskTrace">View history</button>
+            <button type="button" class="btn-sm" id="btnClearTaskTrace">Clear this profile's history</button>
+          </div>
+          <pre id="taskTraceHistory" style="display:none; white-space:pre-wrap; max-height:240px; overflow:auto; font-size:11px;" aria-live="polite"></pre>
+        </div>
+        <div class="settings-group">
           <label class="settings-label">System Diagnostics & Monitoring</label>
           <label class="checkbox-row">
             <input type="checkbox" id="settingDiagnosticLogging" checked>
@@ -457,6 +472,7 @@
           <select id="configProviderSelect" class="config-select">
             <option value="mercury">Mercury AI (mercury-3, mercury-decide)</option>
             <option value="freemodel">FreeModel (deepseek-v4.1-flash)</option>
+            <option value="openrouter">OpenRouter</option>
             <option value="custom">Custom Model (OpenAI-Compatible: DeepSeek, Ollama, OpenRouter)</option>
             <option value="gemini">Google Gemini (gemini-2.0-flash, gemini-1.5-pro)</option>
             <option value="openai">OpenAI (gpt-4o, gpt-4o-mini, o1, o3-mini)</option>

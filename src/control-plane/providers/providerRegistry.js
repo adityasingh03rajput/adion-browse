@@ -16,6 +16,7 @@ const OpenAIProvider = require('./openaiProvider');
 const AnthropicProvider = require('./anthropicProvider');
 const GeminiProvider = require('./geminiProvider');
 const CustomProvider = require('./customProvider');
+const OpenRouterProvider = require('./openrouterProvider');
 const GroqProvider = require('./groqProvider');
 const FreeModelProvider = require('./freemodelProvider');
 const MercuryProvider = require('./mercuryProvider');
@@ -42,6 +43,12 @@ class ProviderRegistry {
       apiKey: config.geminiApiKey,
       apiUrl: config.geminiApiUrl,
       model: config.geminiModel
+    }));
+
+    this.register(new OpenRouterProvider({
+      apiKey: config.openrouterApiKey,
+      apiUrl: config.openrouterApiUrl,
+      model: config.openrouterModel
     }));
 
     this.register(new CustomProvider({
@@ -96,13 +103,12 @@ class ProviderRegistry {
     // 1. Explicit provider chosen by user (always honor explicit selection)
     if (this.activeProviderName && this.activeProviderName !== 'auto') {
       const explicit = this.providers.get(this.activeProviderName);
-      if (explicit) {
-        return explicit;
-      }
+      // Unknown configured selections must fail closed, never use Auto.
+      return explicit || null;
     }
 
     // 2. Auto-prioritize configured 3rd-party models over default
-    const priority = ['mercury', 'freemodel', 'openai', 'anthropic', 'gemini', 'custom', 'groq'];
+    const priority = ['mercury', 'freemodel', 'openai', 'anthropic', 'gemini', 'custom', 'groq', 'openrouter'];
     for (const name of priority) {
       const p = this.providers.get(name);
       if (p && p.isConfigured()) {
