@@ -19,6 +19,29 @@ class BaseProvider {
     return Boolean(this.apiKey && this.apiUrl);
   }
 
+  /**
+   * Context budget advertised to the planner so history trimming adapts to the
+   * active model instead of hardcoding one small window for every provider.
+   */
+  getContextBudget() {
+    const defaults = {
+      mercury: 128000,
+      groq: 32768,
+      openai: 128000,
+      anthropic: 200000,
+      gemini: 128000,
+      custom: 128000,
+      freemodel: 128000
+    };
+    const maxContextTokens = Number(this.contextWindowTokens) > 0
+      ? Number(this.contextWindowTokens)
+      : (defaults[this.name] || 32768);
+    return {
+      maxContextTokens,
+      reservedOutputTokens: 2048
+    };
+  }
+
   setApiKey(key) {
     this.apiKey = String(key || '').trim();
   }

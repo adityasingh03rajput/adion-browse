@@ -1,0 +1,453 @@
+/* ============================================================
+   ADION BROWSE — TWO-TONE LIQUID GEL DESIGN SYSTEM
+   Turquoise Gel x Midnight Cobalt Gel
+   Overrides base styles. Linked last in index.html.
+   ============================================================ */
+
+:root {
+  /* ---- Gel Color Tokens - Minimal ---- */
+  --gel-turquoise:        #888888;
+  --gel-turquoise-hi:     #aaaaaa;
+  --gel-turquoise-sh:     #666666;
+  --gel-cobalt:           #1a1a1a;
+  --gel-cobalt-hi:        #333333;
+  --gel-cobalt-sh:        #0a0a0a;
+
+  /* ---- Foundation (minimal) ---- */
+  --bg-primary:           #111111;
+  --bg-secondary:         #1a1a1a;
+  --bg-tertiary:          #222222;
+  --bg-elevated:          #2a2a2a;
+  --bg-hover:             rgba(255, 255, 255, 0.06);
+  --bg-active:            rgba(255, 255, 255, 0.1);
+
+  /* ---- Text ---- */
+  --text-main:            #e0e0e0;
+  --text-secondary:       #a0a0a0;
+  --text-muted:           #666666;
+  --text-dim:             #444444;
+
+  /* ---- Borders (minimal) ---- */
+  --border-color:         rgba(255, 255, 255, 0.08);
+  --border-strong:        rgba(255, 255, 255, 0.12);
+
+  /* ---- Gel brand colors - Minimal ---- */
+  --ghost-blue:           #888888;
+  --ghost-blue-bright:    #aaaaaa;
+  --ghost-blue-dark:      #666666;
+  --ghost-aqua:           #888888;
+  --ghost-aqua-bright:    #aaaaaa;
+  --ghost-aqua-dark:      #666666;
+
+  /* ---- Brand blue/cobalt - Minimal ---- */
+  --brand-blue-core:      #888888;
+  --brand-blue-bright:    #aaaaaa;
+  --brand-blue-deep:      #666666;
+  --brand-teal-vibrant:   #888888;
+  --brand-teal-bright:    #aaaaaa;
+  --brand-teal-deep:      #666666;
+  --brand-midpoint:       #888888;
+
+  /* ---- Accent - Minimal ---- */
+  --accent-primary:       #888888;
+  --accent-primary-hover: #aaaaaa;
+  --accent-primary-dim:   rgba(255, 255, 255, 0.06);
+  --accent-secondary:     #666666;
+  --accent-success:       #888888;
+  --accent-warning:       #888888;
+  --accent-danger:        #888888;
+
+  /* ---- Legacy aliases - Minimal ---- */
+  --brave-orange:         #888888;
+  --brave-orange-hover:   #aaaaaa;
+  --brave-orange-glow:    rgba(255, 255, 255, 0.05);
+  --accent-blue:          #888888;
+  --accent-green:         #888888;
+  --accent-red:           #888888;
+
+  /* ---- Gradients (minimal) ---- */
+  --gradient-primary:     none;
+  --gradient-accent:      none;
+  --gradient-brand-blue:  none;
+  --gradient-brand-teal:  none;
+  --gradient-surface:     none;
+  --gradient-ghost:       none;
+
+  /* ---- Glows (minimal) ---- */
+  --shadow-glow-blue:     none;
+  --shadow-glow-teal:     none;
+  --shadow-glow-mid:      none;
+  --shadow-glow:          none;
+
+  /* ---- Gel material ---- */
+  --gel-blur:             blur(20px) saturate(170%);
+  --gel-surface:          linear-gradient(180deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.02) 40%, rgba(0,0,0,0.08) 100%);
+  --gel-highlight:        inset 0 2px 0 rgba(255,255,255,0.28);
+  --gel-shadow:           inset 0 -2px 0 rgba(0,0,0,0.12);
+  --gel-depth:            0 8px 24px rgba(2,8,36,0.45);
+}
+
+/* ---- Global body background (minimal) ---- */
+body {
+  background: var(--bg-primary) !important;
+  color: var(--text-main) !important;
+}
+
+/* ---- Browser header: cobalt gel slab ---- */
+.browser-header {
+  background: linear-gradient(180deg, rgba(7,20,91,0.92) 0%, rgba(2,8,36,0.97) 100%) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+  box-shadow: var(--gel-depth), var(--gel-highlight), var(--shadow-glow-teal) !important;
+  backdrop-filter: var(--gel-blur);
+  -webkit-backdrop-filter: var(--gel-blur);
+}
+
+/* ---- Tab strip: cobalt gel ---- */
+.chrome-tabs-bar {
+  background: linear-gradient(180deg, rgba(7,20,91,0.85) 0%, rgba(2,8,36,0.9) 100%) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+  backdrop-filter: var(--gel-blur);
+}
+
+/* ---- Tab item: translucent cobalt gel ---- */
+.tab-item {
+  background: linear-gradient(180deg, rgba(7,20,91,0.55) 0%, rgba(2,8,36,0.45) 100%) !important;
+  color: var(--text-secondary) !important;
+  border: 1px solid var(--border-color) !important;
+  border-bottom: none !important;
+  border-radius: 10px 10px 0 0 !important;
+  box-shadow: var(--gel-highlight), var(--gel-shadow) !important;
+  backdrop-filter: blur(12px) !important;
+  transition: all 0.2s ease !important;
+}
+.tab-item:hover {
+  background: linear-gradient(180deg, rgba(0,169,144,0.18) 0%, rgba(7,20,91,0.5) 100%) !important;
+  color: var(--text-main) !important;
+  box-shadow: var(--gel-highlight), var(--shadow-glow-teal) !important;
+  transform: translateY(-1px) !important;
+}
+.tab-item.active {
+  background: linear-gradient(180deg, rgba(0,169,144,0.22) 0%, rgba(7,20,91,0.6) 100%) !important;
+  color: var(--gel-turquoise-hi) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-bottom-color: transparent !important;
+  box-shadow: var(--gel-highlight), var(--shadow-glow-teal), inset 0 0 12px rgba(0,169,144,0.15) !important;
+  font-weight: 600 !important;
+}
+.tab-item.active::before {
+  background: linear-gradient(90deg, var(--gel-turquoise), var(--gel-cobalt-hi)) !important;
+  opacity: 1 !important;
+  height: 3px !important;
+}
+
+/* ---- Nav bar: cobalt gel ---- */
+.chrome-nav-bar,
+.nav-bar {
+  background: linear-gradient(180deg, rgba(7,20,91,0.7) 0%, rgba(2,8,36,0.85) 100%) !important;
+  border-top: 1px solid var(--border-color) !important;
+  backdrop-filter: var(--gel-blur);
+}
+
+/* ---- Nav buttons: gel discs ---- */
+.chrome-nav-btn,
+.btn-icon {
+  background: linear-gradient(180deg, rgba(0,169,144,0.18) 0%, rgba(7,20,91,0.35) 100%) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: 50% !important;
+  color: var(--text-secondary) !important;
+  box-shadow: var(--gel-highlight), var(--gel-shadow) !important;
+  backdrop-filter: blur(10px) !important;
+  transition: all 0.2s ease !important;
+}
+.chrome-nav-btn:hover:not(:disabled),
+.btn-icon:hover:not(:disabled) {
+  background: linear-gradient(180deg, rgba(0,169,144,0.32) 0%, rgba(7,20,91,0.45) 100%) !important;
+  color: var(--gel-turquoise-hi) !important;
+  box-shadow: var(--gel-highlight), var(--shadow-glow-teal) !important;
+  transform: translateY(-1px) scale(1.05) !important;
+}
+
+/* ---- Omnibox: gel pill ---- */
+.chrome-omnibox-wrapper,
+.omnibox-wrapper {
+  background: linear-gradient(180deg, rgba(2,8,36,0.7) 0%, rgba(7,20,91,0.55) 100%) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 18px !important;
+  box-shadow: var(--gel-highlight), var(--gel-shadow), var(--gel-depth) !important;
+  backdrop-filter: var(--gel-blur) !important;
+  transition: all 0.2s ease !important;
+}
+.chrome-omnibox-wrapper:focus-within,
+.omnibox-wrapper:focus-within {
+  border-color: var(--gel-turquoise) !important;
+  box-shadow: var(--gel-highlight), var(--shadow-glow-teal) !important;
+  background: linear-gradient(180deg, rgba(0,169,144,0.12) 0%, rgba(7,20,91,0.6) 100%) !important;
+}
+.chrome-omnibox-input,
+.omnibox-input {
+  color: var(--text-main) !important;
+}
+.chrome-omnibox-input::placeholder,
+.omnibox-input::placeholder {
+  color: var(--text-muted) !important;
+}
+
+/* ---- Omnibox action buttons ---- */
+.chrome-omnibox-btn,
+.btn-omnibox-action {
+  background: transparent !important;
+  color: var(--text-secondary) !important;
+  border-radius: 50% !important;
+  transition: all 0.15s ease !important;
+}
+.chrome-omnibox-btn:hover,
+.btn-omnibox-action:hover {
+  background: rgba(0,169,144,0.18) !important;
+  color: var(--gel-turquoise-hi) !important;
+}
+
+/* ---- Shield badge ---- */
+.chrome-shield-badge,
+.shield-badge {
+  background: var(--gradient-brand-teal) !important;
+  color: #020824 !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+  border: 1px solid var(--border-strong) !important;
+}
+
+/* ---- Menu controls / ask button ---- */
+.chrome-menu-btn {
+  background: linear-gradient(180deg, rgba(0,169,144,0.16) 0%, rgba(7,20,91,0.3) 100%) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: 50% !important;
+  color: var(--text-secondary) !important;
+  box-shadow: var(--gel-highlight), var(--gel-shadow) !important;
+  backdrop-filter: blur(10px) !important;
+}
+.chrome-menu-btn:hover {
+  background: linear-gradient(180deg, rgba(0,169,144,0.3) 0%, rgba(7,20,91,0.4) 100%) !important;
+  color: var(--gel-turquoise-hi) !important;
+  box-shadow: var(--gel-highlight), var(--shadow-glow-teal) !important;
+  transform: scale(1.08) !important;
+}
+.chrome-ask-btn {
+  background: var(--gradient-brand-teal) !important;
+  border: 1px solid var(--border-strong) !important;
+  color: #020824 !important;
+  border-radius: 50% !important;
+  box-shadow: var(--shadow-glow-teal), var(--gel-highlight) !important;
+}
+.chrome-ask-btn:hover {
+  background: var(--gradient-accent) !important;
+  box-shadow: var(--shadow-glow-mid), var(--gel-highlight) !important;
+  transform: scale(1.1) !important;
+}
+
+/* ---- Bookmarks bar: cobalt gel strip ---- */
+.bookmarks,
+.chrome-bookmarks-bar {
+  background: linear-gradient(180deg, rgba(7,20,91,0.75) 0%, rgba(2,8,36,0.85) 100%) !important;
+  border-bottom: 1px solid var(--border-color) !important;
+  backdrop-filter: var(--gel-blur);
+}
+.bookmark {
+  color: var(--text-secondary) !important;
+  border-radius: 8px !important;
+  transition: all 0.2s ease !important;
+}
+.bookmark:hover {
+  background: rgba(0,169,144,0.16) !important;
+  color: var(--gel-turquoise-hi) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+
+/* ---- Modals: gel cards ---- */
+.modal-card {
+  background: linear-gradient(180deg, rgba(7,20,91,0.92) 0%, rgba(2,8,36,0.97) 100%) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 16px !important;
+  box-shadow: var(--gel-depth), var(--shadow-glow-teal), var(--gel-highlight) !important;
+  backdrop-filter: var(--gel-blur) !important;
+}
+.modal-card::before {
+  background: var(--gradient-brand-teal) !important;
+  height: 3px !important;
+}
+.modal-header {
+  border-bottom: 1px solid var(--border-color) !important;
+}
+.filter-input,
+.settings-select,
+.task-input-field {
+  background: rgba(2,8,36,0.7) !important;
+  border: 1px solid var(--border-color) !important;
+  color: var(--text-main) !important;
+  border-radius: 8px !important;
+}
+.filter-input:focus,
+.settings-select:focus,
+.task-input-field:focus {
+  border-color: var(--gel-turquoise) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+
+/* ---- Shields popup: gel ---- */
+.shields-popup {
+  background: linear-gradient(180deg, rgba(7,20,91,0.95) 0%, rgba(2,8,36,0.98) 100%) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 14px !important;
+  box-shadow: var(--gel-depth), var(--shadow-glow-teal) !important;
+  backdrop-filter: var(--gel-blur) !important;
+}
+.shields-main-toggle-card {
+  background: linear-gradient(135deg, rgba(0,169,144,0.14) 0%, rgba(7,20,91,0.25) 100%) !important;
+  border: 1px solid var(--border-color) !important;
+  border-radius: 10px !important;
+}
+.shields-stats-box {
+  background: linear-gradient(135deg, rgba(0,169,144,0.18) 0%, rgba(7,20,91,0.2) 100%) !important;
+  border: 1px solid var(--border-strong) !important;
+  border-radius: 10px !important;
+}
+.stat-number {
+  background: var(--gradient-brand-teal) !important;
+  -webkit-background-clip: text !important;
+  -webkit-text-fill-color: transparent !important;
+  background-clip: text !important;
+}
+
+/* ---- Switches: turquoise gel ---- */
+input:checked + .slider {
+  background: var(--gradient-brand-teal) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+
+/* ---- Status bar ---- */
+.statusbar {
+  background: linear-gradient(180deg, rgba(7,20,91,0.85) 0%, rgba(2,8,36,0.95) 100%) !important;
+  border-top: 1px solid var(--border-color) !important;
+  backdrop-filter: var(--gel-blur);
+}
+.statusbar .dot {
+  background: var(--gel-turquoise) !important;
+  box-shadow: 0 0 8px var(--gel-turquoise) !important;
+}
+
+/* ---- Scrollbars: turquoise ---- */
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 169, 144, 0.3) !important;
+  border-radius: 4px !important;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 169, 144, 0.55) !important;
+}
+
+/* ---- Selection ---- */
+::selection {
+  background: rgba(0, 169, 144, 0.3) !important;
+  color: var(--gel-turquoise-hi) !important;
+}
+
+/* ---- New tab page accents (via .brave-orange overrides already mapped) ---- */
+.search-submit-btn {
+  background: var(--gradient-brand-teal) !important;
+  color: #020824 !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+.search-box:focus-within {
+  border-color: var(--gel-turquoise) !important;
+  box-shadow: 0 12px 35px rgba(0,169,144,0.3) !important;
+}
+.stat-card:hover {
+  border-color: rgba(0,169,144,0.4) !important;
+}
+.shortcut-card:hover {
+  border-color: rgba(0,169,144,0.4) !important;
+}
+.shortcut-icon {
+  background: rgba(0,169,144,0.1) !important;
+  border: 1px solid var(--border-color) !important;
+}
+
+/* ---- Task commander modal accents ---- */
+.task-modal-card {
+  border: 1px solid var(--border-strong) !important;
+  box-shadow: var(--gel-depth), var(--shadow-glow-teal) !important;
+}
+.task-input-box {
+  border: 1px solid var(--border-strong) !important;
+  background: rgba(2,8,36,0.7) !important;
+}
+.task-input-box:focus-within {
+  border-color: var(--gel-turquoise) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+.btn-task-run {
+  background: var(--gradient-brand-teal) !important;
+  color: #020824 !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+.task-sugg-pill:hover {
+  background: rgba(0,169,144,0.15) !important;
+  border-color: var(--border-strong) !important;
+  color: var(--gel-turquoise-hi) !important;
+}
+
+/* ---- AI HUD accents ---- */
+.agent-hud-card {
+  background: linear-gradient(135deg, rgba(7,20,91,0.96) 0%, rgba(2,8,36,0.98) 100%) !important;
+  border: 1px solid var(--border-strong) !important;
+  box-shadow: var(--gel-depth), var(--shadow-glow-teal) !important;
+}
+.agent-hud-card::before {
+  background: var(--gradient-brand-teal) !important;
+}
+.agent-hud-tag {
+  color: var(--gel-turquoise) !important;
+}
+.agent-hud-ring-outer {
+  border-color: rgba(0,169,144,0.5) !important;
+}
+.agent-hud-ring-inner {
+  border-color: rgba(36,77,235,0.6) !important;
+}
+.agent-hud-core-glow {
+  background: radial-gradient(circle, rgba(0,169,144,0.4) 0%, rgba(36,77,235,0.15) 50%, transparent 75%) !important;
+}
+
+/* ---- Profile avatar ---- */
+.profile-avatar {
+  background: var(--gradient-brand-teal) !important;
+  color: #020824 !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+
+/* ---- Voice subtitle label ---- */
+.voice-subtitle-label {
+  color: var(--gel-turquoise-hi) !important;
+  border-color: rgba(0,169,144,0.45) !important;
+}
+
+/* ---- Remove any purple/pink/orange leftovers (force gel identity) ---- */
+.btn-side-panel-convo-toggle.active {
+  background: rgba(0,169,144,0.25) !important;
+  color: var(--gel-turquoise-hi) !important;
+  border-color: rgba(0,169,144,0.5) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+.btn-side-panel-jarvis-toggle.active {
+  background: rgba(36,77,235,0.25) !important;
+  color: var(--gel-cobalt-hi) !important;
+  border-color: rgba(36,77,235,0.5) !important;
+  box-shadow: var(--shadow-glow-blue) !important;
+}
+.btn-text-agent:hover,
+.btn-text-agent.active {
+  color: var(--gel-turquoise-hi) !important;
+  background: rgba(0,169,144,0.18) !important;
+  box-shadow: var(--shadow-glow-teal) !important;
+}
+.btn-voice-agent:hover {
+  color: var(--gel-turquoise-hi) !important;
+  background: rgba(0,169,144,0.18) !important;
+}

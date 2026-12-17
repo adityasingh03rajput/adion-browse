@@ -1,0 +1,44 @@
+{
+  "mcpServers": {
+    "adion-browse": {
+      "command": "node",
+      "args": [
+        "scripts/mcp-server.js"
+      ],
+      "env": {
+        "ADION_MCP_PORT": "9224",
+        "ADION_MCP_ENABLE_MEDIATOR": "true",
+        "ADION_MCP_TRACE_LEVEL": "full",
+        "ADION_MCP_LOG_HALLUCINATIONS": "true",
+        "ADION_MCP_VERIFY_ACTIONS": "true"
+      },
+      "disabled": false,
+      "autoApprove": [
+        "browser.getCapabilities",
+        "browser.listTabs",
+        "browser.getActiveTab",
+        "browser.evaluateScript",
+        "browser.getCookies"
+      ]
+    },
+    "adion-task-executor": {
+      "command": "node",
+      "args": [
+        "scripts/enhanced-mcp-executor.js"
+      ],
+      "env": {
+        "ADION_MCP_PORT": "9224",
+        "ADION_ENABLE_FULL_TRACING": "true",
+        "ADION_ANALYSIS_MODE": "true",
+        "ADION_GENERATE_REPORT": "true"
+      },
+      "disabled": false,
+      "autoApprove": [
+        "task.execute",
+        "task.trace",
+        "task.verify",
+        "task.analyze"
+      ]
+    }
+  }
+}

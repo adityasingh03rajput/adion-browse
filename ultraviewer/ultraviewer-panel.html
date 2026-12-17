@@ -1,0 +1,17 @@
+<div style="border:1px solid #333;padding:12px;border-radius:8px">
+<h3>Remote Support (UltraViewer)</h3>
+<p id="uvPath">locating...</p>
+<button id="uvBtn">Launch UltraViewer</button>
+<script>
+(async()=>{
+  try{
+    const s = await window.api.ultraviewer.status();
+    document.getElementById('uvPath').textContent = s.path || 'not found';
+    document.getElementById('uvBtn').onclick = async()=>{
+      const r = await window.api.ultraviewer.launch();
+      if(!r.ok) alert(r.error);
+    };
+  }catch(e){ document.getElementById('uvPath').textContent = 'bridge missing (see ADION_INTEGRATION.md)'; }
+})();
+</script>
+</div>

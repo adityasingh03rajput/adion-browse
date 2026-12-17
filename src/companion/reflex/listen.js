@@ -20,7 +20,7 @@ const RATE = 16000;
 const BYTES_PER_MS = (RATE * 2) / 1000;
 const CFG = {
   speechRms: 400,        // a chunk louder than this is speech (Pranav's SoloCast, measured live: speech ~1500 to 2100, room ~30 to 55)
-  pauseMs: 450,          // this much quiet after speech ends the segment (320 cut Pranav's natural pauses mid-command)
+  pauseMs: 900,          // this much quiet after speech ends the segment (a 0.5s natural pause must not split the sentence)
   minSpeechMs: 350,      // ignore coughs and clicks
   firstPartialMs: 650,   // do not transcribe less than this
   partialEveryMs: 300,   // new audio needed before another partial

@@ -1,0 +1,413 @@
+Permettre le contrôle
+Dites à votre partenaire le ID et mot de passe suivant si vous voulez lui permettre le contrôle à distance
+Votre ID
+MDP
+MDP perso.
+Contrôler un ordinateur
+Insérer le ID de votre partenaire pour contrôler son ordinateur à distance
+ID partenaire
+MDP partenaire
+Connecter au partenaire
+S.V.P. redémarrer le programme pour que les changements soient effectifs.
+Fichier
+Paramètres
+Langue
+Fermer
+Options
+Prêt pour la connexion
+Connexion au partenaire impossible
+Délai de connexion écoulé
+Capture d'écran impossible pour le moment, le partenaire s'est déconnecté, a changé d'utilisateur ou à minimiser le bureau à distance.
+Mauvais mot de passe
+Le partenaire utilise une version moins récente du logiciel que vous
+Le partenaire utilise une version plus récente du logiciel que vous
+Insérer le ID du partenaire pour vous connecter
+Le ID doit être des chiffres
+Insérer le mot de passe de votre partenaire
+Vous êtes déjà connecté à votre partenaire
+Connexion au partenaire...
+Les mots de passe ne concordent pas.
+Le mot de passe doit contenir au moins 4 caractères
+Mot de passe et nom d'ordinateur personnalisés
+Paramétrer un nom et un mot de passe pour cet ordinateur.
+Nom de l'ordinateur
+Mot de passe
+Mot de passe (encore)
+Annuler
+Ok
+Qui regarde votre ordinateur
+Votre client à distance
+Journal de clavardage
+Obtention du ID ...
+Initialiser mon mot de passe ...
+Obtention du ID impossible
+Initialisation du mot de passe impossible
+Aide
+Site web de UltraViewer
+À propos
+Activation de licence
+Acheter une licence
+Version :
+Licence :
+la licence que vous utilisez ne peut contrôler plus d'ordinateurs. Pour en contrôler d'avantages, veuillez acheter un plus gros quota.
+Mauvaise clé de série!
+Mauvais courriel ou clé de série!
+Impossible de se connecter au serveur, ressayer plus tard
+Merci de vous êtes enregistré.
+Mauvais courriel!
+Courriel
+Numéro série
+Cette version a été enregistré par %1
+Retirer la licence
+Êtes-vous sûr de vouloir retirer la licence ?
+Licence retiré avec succès!
+Mauvais ID
+La licence gratuite que vous utilisez ne peut que contrôler %1 ordinateurs par mois. Pour contrôler d'avantages d'ordinateurs, veuillez acheter un plus gros quota.
+Entrer votre clé
+Acheter maintenant
+Activation de la licence
+Insérer votre clé de licence pour utilisation commerciale.
+Vous avez insérer le ID de votre propre ordinateur. Veuillez insérer le ID d'un autre ordinateur.
+Il n'est pas permis d'utiliser votre clé de licence sur cet ordinateur.
+Votre clé de licence est désactivé.
+Connexion impossible, votre partenaire n'a pas ouvert UltraViewer ou n'est pas connecté à internet pour le moment.
+Votre clé de licence est supprimé du système. Veuillez vous diriger vers Fichiers -> Activation de la licence pour retirer cette licence de l'ordinateur et en insérer une nouvelle.
+Raccourcis clavier personnalisés
+Paramétrer raccourci clavier pour basculer la fenêtre de chat ouverte/fermée
+Appuyer sur le raccourci (1 touche)
+Appuyer sur %1 pour basculer la fenêtre de chat ouverte/fermée
+Votre version est vieille et pourrait ne pas fonctionner correctement, nous avons une nouvelle version, veuillez la télécharger au http://ultraviewer.net/fr/ et installer la dernière version.
+La connexion entre vous et le ID (&1) a été interrompu. Voulez-vous essayer de vous reconnecter à nouveau?
+&Oui
+&Non
+La connexion a été perdu.\r\nEn attente: %1 seconde(s) restante(s)...
+Paramètres réseau
+Paramètres de proxy
+IP du proxy
+Port
+Détecter les paramètres automatiquement (recommandé)
+Aucun proxy (directement sur internet)
+Utiliser un proxy SSL manuel
+Coopérer avec nous :
+Générer un nouveau mot de passe
+Longueur du mot de passe
+%1 chiffres
+%1 caractères
+Désactiver le mot de passe aléatoire
+Sécurité
+UltraViewer sur la fenêtre Winlogon 
+Afficher UltraViewer seulement lors de changement d'utilisateur
+Toujours afficher UltraViewer sur Winlogon
+Ne pas afficher UltraViewer sur Winlogon
+Démarrage automatique
+Exécuter UltraViewer avec Windows
+Accès
+Afficher UltraViewer
+Envoyer une frappe de touche
+Moi
+Votre partenaire ne pourra se reconnecter si vous fermez UltraViewer. Êtes-vous sur de vouloir fermer UltraViewer?
+UltraViewer est toujour en exécution. Vous pouvez toujours vous connecter à l'aide du ID et mot de passe.
+UltraViewer a été exécuté par %1
+Contrôle à distance & Réseau
+Sécurité
+(Requiert les droits administrateurs)
+Afficher UltraViewer
+Afficher le chat
+Minimiser
+Lorsque j'appuie sur le bouton (X) pour fermer UltraViewer
+Minimiser seulement si l'option 'Démarrer avec Windows' est active
+Toujours minimiser à la barre de tâche système
+Toujours me confirmer si quitter ou non
+Toujours quitter, ne jamais confirmer
+Il y a %1 an(s)
+Il y a %1 mois
+Il y a %1 jour(s)
+Il y a %1 heure(s)
+Il y a %1 minute(s)
+Maintenant
+Dernière connexion
+Gérer les phrases
+Phrase apprise
+Non.
+Phrase
+Dernière utilisation
+Paramètres du chat
+Suggestion de phrases
+Activer les suggestion du chat
+Apprendre de nouvelles phrases
+Fichier crypté (pour commodité)
+RAM (tous les mots de passes seront supprimés après la fermeture)
+Mot de passe aléatoire seulement
+Stocker tous les mots de passe, incluant ceux personnalisés
+%1 heure(s)
+Pour toujours
+Stockage de mot de passe
+
+Détection automatique
+Port 443
+Port 2112
+Stocker le mot de passe dans
+Option de stockage de mot de passe
+Durée du stockage de mot de passe
+Effacer mots de passe 
+Effacer histo. connexion
+Êtes-vous sûr de vouloir supprimer les mots de passe stockés?
+Êtes-vous sûr de vouloir supprimer l'historique de connexion?
+N'activer ce raccourci clavier que lorsque je suis en contrôle à distance
+   Actions
+   Affichage
+   Écran
+   Chat
+Qualité
+Sélection automatique
+Optimiser la vitesse
+Optimiser la qualité
+Paramètres personnalisés
+Éditer les paramètres personnalisés
+Grandeur de l'écran
+Plein écran
+Meilleure échelle
+Afficher le fond d'écran
+Afficher le curseur
+capture d'écran
+Ouvrir le dossier de contenu
+%1 est en train d'écrire...
+Paramètre de connexion
+Sélectionner comment UltraViewer se connecte à internet
+Se connecter en utilisant le port
+Afficher le curseur
+Supprimer
+Écran capturé et sauvegardé à %1
+Couleurs
+256 Couleurs
+Haute couleur
+Qualité
+Basse qualité
+Haute qualité
+Réinitiliser à l'état original
+Selectionner la session
+Vous devez sélectionner une session pour vous connecter
+Connecter
+Utilisateur
+ID de la session
+Session
+Voir le journal du chat
+Veuillez réinstaller le programme. Si cet erreur persiste, envoyez le message d'erreur à support@ultraviewer.net.
+Extra
+Manipulation d'exception
+En cas d'erreur
+Continuer si possible et ne pas afficher d'erreur
+Afficher la boîte de message d'erreur
+Extensible
+Utiliser votre quota pour payer
+Paie de votre client (destinataire du support)
+
+
+Licence
+
+Sélectionner une méthode de paiement
+Licence pour supporteur
+Cet ordinateur n'a pas été enregistré. Si vous êtes un utilisateur supporteur, appuyer sur le bouton Enregistrer plus bas.
+Enregistrer
+Activer le crochet d'entrée DLL (DLL Input Hook)
+L'ordinateur %1 ( %2 ) essaie de se connecter à vous, mais votre licence UltraViewer est expiré. Pour continuer de recevoir du support de vos partenaires utilisant UltraViewer, veuillez enregistrer votre licence UltraViewer.
+
+Supporteur
+Gratuit
+Jour(s) restant : %1 jour(s)
+La clé de licence de l'ordinateur de votre partenaire est expirée. Veuillez informer votre partenaire d'enregistrer une clé de licence pour continuer de recevoir du support à distance.
+Information additionnelle
+Fermer
+Licence expirée
+Votre licence UltraViewer est expirée. Si vous voulez recevoir du support à distance d'autres utilisateurs, veuillez acheter une licence UltraViewer.
+Ne plus afficher ce message
+Ne plus afficher d'invitation de paiement lorsque la licence expire
+Acheter plus
+Mise à jour UltraViewer
+Permettre à  UltraViewer d'installer les mises à jour automatiquement?
+Oui
+Non
+Code Affilié
+Insérer votre ID
+Si vous êtes supporteur, insérez votre ID de compte obtenu depuis la page administrateur pour supporteur.
+ID du compte
+Le ID du compte inséré est invalide, veuillez vérifier le numéro.
+La licence pour le destinataire du support expirera le %1.
+La licence pour le destinataire du support est expirée depuis le %1.
+renouveler votre licence
+Récupéré depuis le nom original de l'ordinateur
+Récupéré depuis le nom du compte
+Donner votre propre nom
+Le nom de l'ordinateur ne doit pas être vide et ne doit pas excéder 20 caractères.
+Le nom de l'ordinateur ne doit pas contenir de caractères spéciaux  tels que / \ *,. " @ $ & <> ...
+L'ordinateur %1 vient de se connecter à vous.
+Voir journaux
+Moniteur actif
+Moniteur %1
+Afficher tous les moniteurs
+Partagez uniquement mon presse-papiers
+Désactiver le partage du presse-papiers
+Filtre et retirer le presse-papiers trop court (<= 2 char)
+Activer le partage du presse-papiers pour les deux PC
+L'ordinateur% 1 vient de perdre la connexion avec vous. Peut être la connexion Internet dans 1 des 2 côtés a des problèmes. Veuillez vérifier votre connexion Internet et dire ou attendre votre partenaire pour vous reconnecter.
+Aborter Connect ...
+Historique discussion
+Stockage des Discussions Journalières
+Enregistrement Auto du Journal des discussions sur le disque
+Chemin fichier
+Inscrit
+Accès sans surveillance
+Vous devez avoir les droits administratifs de votre ordinateur pour configurer cela. Veuillez éteindre Ultraviewer et l'ouvrir à nouveau en cliquant avec le bouton droit et en sélectionnant «Exécuter comme administrateur», puis réessayez
+Nouvelle version disponible. La connexion sera interrompue pendant environ 10 secondes pour terminer la mise à niveau, êtes-vous sûr de vouloir mettre à niveau maintenant?
+Redémarrer
+Voulez-vous redémarrer Ultraviewer?
+Fermer bureau à distance
+Enregistrer une vidéo
+Commencer
+Arrêt
+Enregistrer une vidéo
+Enregistrer la vidéo du partenaire
+Compress Auto à l'aide de Winrar (nécessite Winrar installé)
+Supprimer automatiquement l'ancien fichier d'enregistrement après x jours (remplissez 0 pour jamais)
+jours
+Fonctionnalité premium
+Cette fonctionnalité disponible uniquement sur la version sous licence ou non disponible dans la version que vous utilisez
+AVIS: Vous utilisez Windows XP et installé BKAV dans la machine, cela peut provoquer un ultraviewer qui ne fonctionne pas, vous pouvez temporairement supprimer BKAV de l'ordinateur pour utiliser Ultraviewer.
+Empêcher les fenêtres de se fermer
+Partenaire a bloqué la connexion provenant de votre ordinateur
+(Pour continuer la connexion, veuillez dire au partenaire d'aller aux paramètres> Configuration> Sécurité> Liste de blocs et débloquer les connexions à partir de l'ID / IP de votre ordinateur)
+Entrez l'adresse ID que vous souhaitez bloquer
+Entrez l'adresse d'ID que vous souhaitez autoriser
+Exécutez Ultraviewer en administrateur pour configurer tous les utilisateurs de la machine
+Autorisations standard des utilisateurs distants
+Autoriser l'obtention du fichier de mon appareil
+Vous n'êtes pas autorisé à transférer des fichiers car l'administrateur de la machine a configuré pour ne pas envoyer de fichiers. Accédez à Paramètres> Configuration> Autoriser à obtenir des fichiers de mon appareil pour l'édition
+Le mot de passe doit être au moins% 1 caractères
+Le mot de passe doit contenir au moins 1 caractère spécial
+Cette fonctionnalité a été désactivée par l'administrateur de votre appareil, veuillez contacter l'administrateur réseau de votre entreprise pour plus d'informations
+Impossible de capturer l'écran pour le moment, le partenaire se déconnecte ou changez l'utilisateur ou minimisé le bureau à distance. \ R \ n \ r \ nif Votre partenaire utilise le bureau à distance pour vous connecter plus tôt, veuillez dire à votre partenaire pour vous connecter à nouveau avec Remote Desktop, Ensuite, accédez à Ultraviewer Sélectionnez Fichier> Sortez Remote Desktop au lieu d'appuyer sur la touche X pour quitter le bureau à distance ou il verra l'écran verrouillé.
+Vérifiez la nouvelle version
+Êtes-vous sûr de vouloir se déconnecter du partenaire% 1?
+Le partenaire% 1 a clôturé la connexion.
+Votre partenaire veut redémarrer l'ordinateur. L'ordinateur sera redémarré, êtes-vous d'accord?
+Redémarrage à distance
+Le mot de passe aléatoire n'a pas été modifié après le redémarrage de l'ordinateur, votre partenaire peut toujours se connecter avec l'ancien mot de passe. Voulez-vous modifier votre mot de passe aléatoire?
+Votre partenaire (% 1) redémarre l'ordinateur, vous pouvez vous reconnecter avec l'ancien mot de passe une fois votre partenaire terminé le démarrage.
+Attendre le partenaire
+Le partenaire (% 1) a redémarré l'ordinateur, voulez-vous vous reconnecter?
+Contrat d'utilisateur gratuit
+La version gratuite d'Ultraviewer peut apparaître des annonces. Si vous utilisez la version gratuite, vous pouvez acheter Ultraviewer pour supprimer les annonces et obtenir la meilleure expérience utilisateur.
+Annonces sponsorisées
+Sponsorisé
+Sponsorisé par
+Afficher l'aperçu de la bannière
+Veuillez saisir votre code de bannière
+Cde bannière
+Veuillez saisir votre code de bannière ici pour afficher la démo de la bannière
+Copie
+Sauvegarder
+Route inversée (pour international)
+Autoriser l'allumage à distance de l'ordinateur (sommeil / hibernate)
+Jamais
+
+
+
+
+
+
+
+% 1 minute (s)
+L'ordinateur sera activé après une période de temps pour vérifier le signal de réveil. Plus longtemps, l'ordinateur permet d'économiser de l'énergie, mais vous devrez attendre plus longtemps pour l'activer.
+Lundi vendredi
+Samedi
+Dimanche
+Nuit (0 h à 7 h)
+Contrôle d'intervalle de réveil
+Activer PC à distance
+L'ID de périphérique% 1 sera activé en% 2 secondes (s)
+Allumez l'ordinateur distant
+Incapable d'arrêter d'allumer l'ordinateur pour le moment, l'ordinateur pourrait démarrer
+Arrêtez d'allumer
+Arrêté d'allumer l'ID de périphérique% 1
+Soirée (18 h -> 0 h)
+Pouvoir
+Sommeil (permettez le réveil à distance)
+Hibernate (permettez le réveil à distance)
+L'appareil% 1 s'allume ...
+Le partenaire (% 1) a commencé l'ordinateur, voulez-vous vous connecter?
+Automatique
+Dormir
+Hiberner
+Dormir ou hiberner
+Autoriser l'activation de l'ordinateur à distance
+Capturer une partie de l'écran
+Une autre instance d'Ultraviewer est déjà en cours d'exécution. Veuillez fermer cette instance avant de redémarrer Ultraviewer.
+Partenaire déjà en ligne
+Partenaire pas attendre le signal de réveil
+Modifier le nom de l'ordinateur
+Le nom de l'ordinateur ne peut pas compter plus de 50 caractères
+Le nom de l'ordinateur ne peut pas contenir! @ # $%
+Ajouter
+Groupe
+Description
+Cet ordinateur ou contact est déjà dans votre liste.
+Voulez-vous vraiment supprimer «% 1» de votre liste?
+Modifier
+Connectez-vous '% 1'
+Ajouter un ordinateur distant
+Ajouter un nouveau groupe
+Créez votre premier groupe et contactez
+Votre liste de contacts est vide, veuillez cliquer sur le bouton Ajouter pour créer le premier groupe
+La licence% 1 que vous utilisez ne peut qu'ajouter jusqu'à% 2 élément (s) à votre liste
+Le nom d'utilisateur et le mot de passe que vous avez entrés ne correspondent à aucun compte enregistré
+Recherche
+Se souvenir de moi
+Mot de passe oublié
+S'inscrire
+Vous n'avez pas besoin de vous souvenir de l'ID et du mot de passe de vos partenaires
+Connectez-vous avec votre compte Ultraviewer pour utiliser la fonction de contacts en ligne
+Le nom du groupe ne peut pas être plus de 50 caractères
+Le nom du groupe ne peut pas être laissé vide
+Impossible d'économiser des résultats. Erreurs de connexion. Veuillez réessayer plus tard.
+Le nom de l'ordinateur ne peut pas compter plus de 50 caractères
+La description ne peut pas compter plus de 1024 caractères
+Référer automatiquement Ultraviewer lorsqu'il y a une erreur de sortie inexpliquée
+Ultraviewer vient d'être rouvert automatiquement après une sortie soudaine inexpliquée. Si vous souhaitez désactiver la fonctionnalité automatique d'Ultraviewer, veuillez décocher les paramètres> Configuration> Accès>% 1
+version payante
+Redémarrage Auto après Plantage
+La licence ou la version d'Ultraviewer que vous utilisez peut désormais envoyer jusqu'à% 1 Mo par fichier.
+Vous pouvez passer à un package de licence plus élevé pour pouvoir envoyer des fichiers plus grands
+Votre partenaire utilise l'ancienne version (<% 1), vous ne pouvez envoyer des fichiers qu'à <1999 MB au partenaire. Veuillez informer votre partenaire de télécharger une version plus récente d'Ultraviewer pour pouvoir envoyer des fichiers supérieurs à 1999 Mo
+Son de l'ordinateur
+
+La version UltraViewer de l'ordinateur partenaire est inférieure à% 1. Veuillez dire à votre partenaire de télécharger la dernière version pour utiliser cette fonctionnalité.
+L'ordinateur partenaire doit avoir .NET Framework 4 ou supérieur pour utiliser cette fonctionnalité.
+Votre ordinateur doit avoir .NET Framework 4 ou supérieur pour utiliser cette fonctionnalité.
+Télécommande
+Liste noire et liste blanche
+Ne permettez pas à ces numéros d'ID de se connecter à votre appareil
+Permettez à ces numéros d'ID de se connecter à votre appareil
+Clair
+Utilisez la liste noire et la liste blanche dans le compte ultraviewer
+Acheter ultraviewer pour supprimer les annonces
+Votre licence UltraViewer a expiré, veuillez renouveler UltraViewer pour continuer à utiliser les fonctionnalités avancées.
+Outils
+Éteindre les moniteurs
+Trier de a à z
+Afficher une notification lorsque quelqu'un se connecte/se déconnecte
+Copié !
+Mode vue uniquement (verrouiller les commandes)
+Le mode Vue uniquement est actuellement activé par votre partenaire
+Se souvenir des paramètres d'affichage individuels pour chaque PC
+Microphone/Périphérique d'entrée
+Périphérique de communication par défaut
+Périphérique de sortie audio
+Périphérique audio par défaut
+Sourdine microphone
+Chat vocal
+Serveur relais
+IP du serveur relais personnalisé
+Utilisez votre propre serveur relais
+Êtes-vous sûr de vouloir activer le Microphone ? Votre partenaire vous entendra parler dans le Microphone.\r\n\r\nNote : Seuls les utilisateurs accédant directement à l'ordinateur peuvent cliquer sur le bouton 'Accepter'
+Afficher une confirmation chaque fois que le microphone doit être activé
+Aucun microphone détecté

@@ -1,0 +1,396 @@
+Uzaktan Kontrole İzin Ver
+Uzaktan kontrole izin vermek istiyorsanız, lütfen bağlantı yapacağınız kişiye aşağıdaki ID ve Parolayı veriniz.
+ID'niz
+Parola
+Özel Parola
+Uzaktaki Bilgisayarı Kontrol Et
+Karşıdaki bilgisayarı uzaktan kontrol etmek için lütfen ID ve Parolayı girin
+ID
+Parola
+Karşıya Bağlan
+Etkili olması için yazılımı yeniden başlatın.
+Dosya
+Ayarlar
+Dil
+Çıkış
+Seçenekler
+Bağlantı için hazır (Güvenli Bağlantı)
+Karşıdaki kişiyle bağlanıtı kurulamıyor
+Bağlantı zaman aşımına uğradı
+Şu anda ekran kaydı yapılamıyor. Karşıdaki kişi oturumu kapatıyor, kullanıcı hesabı değiştiriyor veya uzak masaüstünü simge durumuna küçültüyor olabilir
+Parola yanlış
+Bağlantı yapacağınız kişi sizden daha eski bir versiyon kullanıyor
+Bağlantı yapacağınız kişi sizden daha yeni bir versiyon kullanıyor
+Bağlanmak için lütfen karşıdaki kişinin ID'sini girin
+ID numarası bir sayıdan oluşur
+Lütfen bağlantı kuracağınız kişinin parolasını girin
+Bu kişiye zaten bağlandınız
+Karşıdaki kişiye bağlanılıyor...
+Her iki parola malesef eşleşmedi.
+
+Özel parola ve özel bilgisayar adı
+Bu bilgisayar için bir ad ve kişisel parola belirleyin.
+Bilgisayar Adı
+Parola
+Parola (tekrar)
+İptal
+Tamam
+Bilgisayarınızı kim görüntülüyor?
+Bağlantı Yapılan Bilgisayar
+Sohbet Günlüğü
+Bağlantı için hazırlanıyor...
+Parolamı gir...
+ID Alınamıyor
+Parola başlatılamıyor
+Yardım
+UltraViewer web sitesi
+Hakkında
+Aktif Lisans
+Lisans Satın Al
+Sürüm :
+Lisans :
+Kullanmakta olduğunuz lisans daha fazla bilgisayarı uzaktan kontrol edemez. Bilgisayarı uzaktan kontrol etmek için lütfen ek kullanıcı satın alın.
+Yanlış seri numarası!
+Yanlış e-posta!
+Sunucuya bağlanılamıyor, lütfen daha sonra tekrar deneyin
+Kayıt olduğunuz için teşekkür ederiz.
+Yanlış e-posta!
+E-Posta
+Seri Numarası
+Bu sürüm %1 tarafından kaydedildi
+Lisansı kaldır
+Lisansı kaldırmak istediğinizden emin misiniz?
+Lisans başarıyla kaldırıldı!
+Yanlış ID
+Kullanmakta olduğunuz ücretsiz lisans ayda %1 bilgisayarı uzaktan kontrol edebilmektedir. Daha fazla bilgisayarı uzaktan kontrol etmek için lütfen lisans satın alınız.
+Giriş anahtarı
+Şimdi Satın Al
+Lisans Aktivasyonu
+Ticari hesabı kullanmak için lisans anahtarınızı girin.
+Kendi bilgisayarınızın ID'sini girdiniz. Lütfen uzaktaki bir bilgisayarın ID'sini giriniz.
+Lisans anahtarınızın bu bilgisayarda kullanılmasına izin verilmiyor.
+Lisans anahtarınız devre dışı bırakıldı.
+Karşıdaki kişi ile bağlantı kurulamıyor. UltraViewer programını çalıştırmıyor veya internete bağlı değil.
+Lisans anahtarınız sistemden silinecektir. Lütfen bu lisansı bilgisayarınızdan kaldırmak ve yeni bir lisans anahtarı yüklemek için Yardım -> Aktif lisans'a gidin. 
+Özel Kısayol Tuşu
+Sohbeti açmak/kapatmak için kısayol tuşunu ayarla
+Kısayol tuşuna basın (1 tuş)
+Sohbeti aç/kapat için %1 tuşuna basın
+Sürümünüz eski ve iyi çalışmıyor olabilir, yeni bir sürümümüz var, lütfen http://ultraviewer.net/en/ adresinden indirin ve en son sürümü yükleyin.
+Size bağlanan ve ID'si ( %1 ) olan bağlantı kesildi. Yeniden bağlanmayı denemek ister misiniz?
+&Evet
+&Hayır
+Bağlantınız kesildi.\r\nTekrar bağlanmak %1 saniye kaldı...
+Ağ Ayarları
+Proksi Ayarları
+Proksi IP
+Port
+Ayarları otomatik olarak algıla (önerilir)
+Proksi Yok (doğrudan internet)
+Manuel SSL proksi kullan
+İşbirliği :
+Yeni parola oluştur
+Parola uzunluğu
+%1 basamak
+%1 karakter
+Devre dışı (Rastgele parola yok)
+Güvenlik
+Kilit ekranında UltraViewer
+UltraViewer'ı sadece kilit ekranın'da 'Kullanıcı Değiştir' yapıldığında göster
+Kilit ekranın'da her zaman UltraViewer'ı göster
+Kilit ekranın'da UltraViewer'ı gösterme
+Otomatik başlat
+Windows başladığında UltraViewer'ı çalıştır
+Giriş
+UltraViewer'ı Göster
+Tuş Vuruşu Gönder
+Ben
+Karşıdaki kişi UltraViewer'ı kapattıktan sonra yeniden bağlanamayacak. UltraViewer'dan çıkmak istediğinizden emin misiniz?
+UltraViewer hala çalışıyor. Aşağıdaki ID ve Parola ile bağlanabilirsiniz
+UltraViewer %1 tarafından başlatıldı
+Bağlantı
+Güvenlik
+(Yönetici ayrıcalığı gerektirir)
+UltraViewer'ı Göster
+Sohbeti göster
+Küçült
+UltraViewer'ı kapatmak için (X) düğmesine basınız
+Yalnızca 'Windows ile Çalıştır'ı etkinleştirirsem sistem tepsisine küçült
+Her zaman sistem tepsisine küçült
+Her zaman çıkış onayı sor
+Hemen çıkış yap ve bana bir daha sorma
+%1 yıl önce
+%1 ay önce
+%1 gün önce
+%1 saat önce
+%1 dakika önce
+Şu anda
+Son Bağlantı
+İfadeyi Yönet
+Öğrenilmiş İfade
+No.
+İfade et
+En son kullan tarih
+Sohbet Ayarları
+Kelime öbeği önerisi
+Sohbet önerisini etkinleştir
+Yeni ifadeleri otomatik öğren
+Şifreli dosya (kolaylık olması için)
+RAM (UltraViewer kapatılınca tüm parolalar hemen temizlenir)
+Rastgele parolayı sadece depola
+Özel parola dahil tüm parolaları saklayın
+%1 saat
+Sonsuza kadar
+Parola Depolama
+
+Otomatik algıla
+Port 443
+Port 2112
+Parolayı İçeride Sakla
+Parola saklama seçenekleri
+Parola saklama süresi
+Saklanan parolayı temizle
+Bağlantı geçmişini temizle
+Saklanan tüm parolaları silmek istediğinizden emin misiniz?
+Tüm bağlantı geçmişini temizlemek istediğinizden emin misiniz?
+Bu kısayol tuşunu yalnızca uzaktan bağlantı yapıldığında, kontrol penceresinin içindeyken etkinleştir
+   İşlemler
+   Görüntüle
+   Ekran
+   Sohbet
+Kalite
+Otomatik seçim
+Hızı optimize et
+Kaliteyi optimize edin
+Özel ayarlar
+Özel ayarları düzenle
+Ekran Boyutu
+Tam Ekran
+En iyi ölçeklendirilen
+Uzak Bağlantıdaki Duvar Kağıdını Göster
+Uzak Bağlantıdaki Fare İmlecini Göster
+Tam Ekran Yakala
+İçerik klasörünü aç
+%1 Yazıyor...
+Bağlantı Ayarı
+UltraViewer'ın internete nasıl bağlanacağını seçin
+Port numarası kullanarak bağlan
+Uzak imleci göster
+Sil
+Ekran yakalandı ve % kaydedildi
+Renkler
+256 Renk
+Yüksek Renk
+Kalite
+Düşük kalite
+Yüksek kalite
+Orijinal haline sıfırla
+Oturum Seç
+Bağlanmak için bir oturum seçmelisiniz
+Bağlan
+Kullanıcı
+Otorum ID
+Oturum
+Sohbet günlüğünü görüntüle
+Lütfen yazılımı yeniden yüklemeyi deneyin. Bu hata hala devam ediyorsa, lütfen bu hata mesajını support@ultraviewer.net adresine gönderin.
+Ekstra
+İstisna Yönetimi
+Hata yönetimi
+Mümkünse devam et ve hata gösterme
+Hata mesajı kutusunu göster
+Gerilebilir
+Ödeme yapmak için lisansınızı kullanın
+Müşteri (destek alıcısı) ödemesi
+
+
+Lisans
+
+Ödeme metodunuzu seçin
+Destekçi lisansı
+Bu bilgisayar henüz desteklenmedi. Desteklenen bir kullanıcıysanız, aşağıdaki kayıt düğmesine tıklayın.
+Kayıt
+DLL Giriş Kancasını Aç
+ %1 bilgisayarı ( %2 ) size bağlanmaya çalışıyor, ancak UltraViewer lisansınızın süresi doldu. UltraViewer kullanan karşıdaki kişiden, destek almaya devam etmek için lütfen UltraViewer lisansını satın  için kaydolun.
+
+
+Ücretsiz
+Kalan gün sayısı : %1 gün
+Karşıdaki bilgisayarının lisans süresi doldu. Uzaktan destek oturumlarını almaya devam etmek için lütfen karşıdaki kişiye bir lisans satın alması konusunda bilgilendirin.
+Daha fazla bilgi
+Kapat
+Lisans süresi doldu
+UltraViewer lisansınızın süresi doldu. Diğer kişilerden uzaktan destek oturumları almak istiyorsanız lütfen UltraViewer lisansı satın alın.
+Bu iletişim kutusunu bir daha gösterme
+Süresi dolduğunda destek alıcısı için ödeme istemi gösterme
+Çevrimiçi satın al
+UltraViewer güncellemeleri
+UltraViewer'ın güncellemeleri otomatik olarak yüklemesine izin verilsin mi?
+Evet
+Hayır
+Satış ortaklığı kodu
+ID numaranızı girin
+Destekleyen sizseniz, lütfen destekçi için yönetici sayfasında aldığınız hesap kimliğini girin.
+Hesap Kimliği
+Girdiğiniz hesap kimliği geçerli değil, lütfen kimlik numarasını kontrol edin.
+Destek alıcısının lisans süresi, %1 tarihinde sona erecek.
+Destek alıcısının lisans süresi, %1 tarihinde doldu.
+Lisansınızı uzatın
+Orijinal bilgisayar adından otomatik olarak alındı
+Hesap adından otomatik olarak alındı
+Kendi adınızı verin
+Bilgisayar adı boş olmamalı ve 20 karakteri geçmemelidir.
+Bilgisayar adları  / \ *,. " @ $ & <>... gibi özel karakterler içeremez.
+ %1 bilgisayarı az önce size bağlandı.
+Günlükleri Görüntüle
+Aktif monitör
+ %1 izle
+Tüm monitörleri göster
+Yalnızca panomu paylaş
+Pano paylaşımını kapat
+Çok kısa, panoyu filtreleyin ve kaldırın (<=2 karakter)
+Her iki bilgisayar için Pano paylaşımını etkinleştir
+ %1 bilgisayarı sizinle olan bağlantısı koptu. İnternet bağlantılarında sorun olabilir. Lütfen internet bağlantınızı kontrol edin ve karşıdaki kişiye, size yeniden bağlanmasını söyleyin
+Bağlantıyı iptal et...
+Sohbet Geçmişi
+Sohbet Günlüğünü Depola
+Sohbet günlüğünü otomatik olarak diske kaydet
+Kayıt yeri
+Kayıtlı
+Gözetimsiz erişim
+Bunu ayarlamak için bilgisayarınızın Yönetici haklarına sahip olmanız gerekir. Lütfen UltraViewer'ı kapatın ve sağ tıklayıp 'Yönetici olarak çalıştır'ı seçerek tekrar deneyin
+Yeni sürüm mevcut. Yükseltmeyi tamamlamak için bağlantınız yaklaşık 10 saniye kesilecektir, şimdi yükseltmek istediğinizden emin misiniz?
+UltraViewer'ı Yeniden Başlat
+UltraViewer'ı yeniden başlatmak istiyor musunuz?
+Uzak Masaüstünü Kapat
+Video Kaydet
+Başlat
+Dur
+Video Kaydet
+Bağlantı kurulacak bilgisayarın videosunu kaydet
+WinRar kullanarak otomatik sıkıştır (Winrar'ın kurulu olmasını gerektirir)
+Eski kayıt dosyalarını otomatik olarak sil (0 hiç bir zaman).
+gün
+Premium özellik
+Bu özellik sadece lisanslı sürümde mevcuttur. Lütfen Ultraviewer lisansı satın alınız.
+Uyarı: Windows XP kullanıyorsunuz ve cihaza antivirüs progamı yüklüyorsunuz, bu UltraViewer'ın çalışmasına engel olabilir, UltraViewer'ı kullanmak için antivirüs programını bilgisayardan geçici olarak kaldırabilirsiniz.
+Windows'un uyku moduna geçmesini engelleyin
+Karşıdaki kişi, bilgisayarınızdan gelen bağlantıyı engelledi
+(Bağlantıya devam etmek için lütfen karşıdaki kişiye Ayarlar> Yapılandırma> Güvenlik> Engelle listesine gitmesini ve bilgisayarınızın kimliğinden / IP'sinden bağlantıların engellemesini kaldırmasını söyleyin)
+Engellemek istediğiniz ID adresini girin
+İzin vermek istediğiniz ID adresini girin
+Cihazdaki tüm Kullanıcıları yapılandırmak için UltraViewer'ı yönetici olarak çalıştırın
+Uzak Kullanıcıların Standart İzinleri
+Dosyayı cihazımdan almaya izin ver
+Cihaz yöneticisi dosya göndermeyecek şekilde yapılandırıldığı için dosya aktarmanıza izin verilmiyor. Ayarlar> Yapılandırma> Bölümünde Cihazımdan dosya almaya izin ver seçeneğine gidin.
+Parola en az %1 karakter olmalıdır
+Parola en az 1 özel karakter içermelidir
+Bu özellik, Cihaz Yöneticisi tarafından devre dışı bırakıldı, daha fazla bilgi için lütfen şirketinizin ağ yöneticisi ile iletişime geçin.
+Şu anda ekran yakalanamıyor, karşıdaki kişi oturumu kapatıyor, kullanıcı hesabı değiştiriyor veya Uzak Masaüstü'nü simge durumuna küçültüyor.\r\n\r\nKarşıdaki kişi daha önce bağlanmak için Uzak Masaüstü'nü kullanıyorsa, lütfen karşıdaki kişiye Uzak Masaüstü ile tekrar oturum açmasını söyleyin, daha sonra Uzak Masaüstü'nden çıkmak için X tuşuna basmak yerine UltraViewer'a gidin Dosya> Uzak Masaüstünden Çık'ı seçin, aksi takdirde ekran kilitlenir.
+Yeni sürümü kontrol edin
+ %1 kişiyle bağlantıyı kesmek istediğinizden emin misiniz?
+ %1 kişi bağlantıyı kapattı.
+Karşıdaki kişi bilgisayarı yeniden başlatmak istiyor. Bilgisayarınız yeniden başlatılacak, kabul ediyor musunuz?
+Uzaktan Yeniden Başlatma
+Bilgisayarı yeniden başlattıktan sonra rastgele parola değiştirilmedi, karşıdaki kişi hala eski parola ile bağlantı kurabilir. Rastgele parolanızı değiştirmek ister misiniz?
+Karşıdaki kişi ( %1 ) bilgisayarı yeniden başlatıyor. Başlatma işlemi bittikten sonra eski parola ile tekrar bağlanabilirsiniz.
+Karşıdaki kişi bekleniyor
+Karşıdaki kişi ( %1 ) bilgisayarı yeniden başlattı, yeniden bağlanmak istiyor musunuz?
+Ücretsiz Kullanıcı Sözleşmesi
+UltraViewer'ın ücretsiz sürümünde reklam görünebilir. Ücretsiz sürümü kullanıyorsanız, reklamları kaldırmak ve en iyi kullanıcı deneyimini elde etmek için UltraViewer satın alabilirsiniz.
+Sponsorlu Reklamlar
+Sponsorlu
+Sponsorluğunda
+Banner Önizlemesini Göster
+Lütfen banner kodunuzu giriniz
+Banner kodu
+Banner demosunu göstermek için lütfen banner kodunuzu buraya girin
+Kopyala
+Kaydet
+Reverse Route (For International)
+PC'yi uzaktan açmaya izin ver (Uyku/Hazırda Beklet)
+Asla
+
+
+
+
+
+
+
+ %1 dakika
+Uyandırma sinyalini kontrol etmek için bilgisayar bir süre sonra açılacaktır. Bilgisayar daha uzun süre güç tasarrufu yapacak, ancak onu açmak için daha uzun süre beklemeniz gerekecek.
+Pazartesi-Cuma
+Cumartesi
+Pazar
+Gece (0 AM - 7 AM)
+Uyandırma Aralığı Kontrolü
+Bilgisayarı Uzaktan Aç
+Aygıt Kimliği %1 , %2 saniye içinde açılacak
+Uzak bilgisayarı aç
+Şu anda bilgisayar açılmayı durduramıyor, bilgisayar açılıyor olabilir
+Açmayı durdur
+ %1 aygıt kimliğinin açılması durduruldu
+Akşam (18 PM -> 0 AM)
+Güç
+Uyku (Uzaktan uyandırmaya izin ver)
+Hazırda Beklet (Uzaktan uyandırmaya izin ver)
+ %1 aygıtı açılıyor...
+Karşıdaki kişi ( %1 ) bilgisayarı başlattı, bağlanmak istiyor musunuz?
+Otomatik
+Uyku
+Hazırda bekletme
+Uyku ve Hazırda bekletme
+Bilgisayarı uzaktan açmaya izin ver
+Ekranın bir bölümünü yakalayın
+UltraViewer'ın başka bir örneği zaten çalışıyor. Lütfen UltraViewer'ı yeniden başlatmadan önce bu örneği kapatın.
+Karşıdaki kişi zaten çevrimiçi
+Karşıdaki kişi uyandırma sinyalini beklemiyor
+Bilgisayar adını düzenle
+Bilgisayar adı 50 karakterden uzun olamaz
+Bilgisayar adı şunları içeremez! @ # $ %
+Ekle
+Grup
+Açıklama
+Bu bilgisayar veya kişi zaten listenizde.
+ '%1' grubunu ve içerisindeki tüm bilgisayar ve kişileri gerçekten silmek istiyor musun?
+Düzenle
+Oturumu Kapat '%1' 
+Uzak bilgisayar ekle
+Yeni grup ekle
+Grup oluşturarak bağlantı kurun
+Kişi listeniz boş, ilk grubunuzu oluşturmak için lütfen buraya veya Ekle düğmesine tıklayın.
+Kullanmakta olduğunuz %1 lisansı, listenize en fazla %2 öğe ekleyebilir
+Girdiğiniz kullanıcı adı ve parola kayıtlı hiçbir hesapla eşleşmiyor
+Ara
+Oturumu açık tut
+Parolamı Unuttum
+Üye Ol
+Bağlantı kurulacak bilgisayarın kimliğini ve şifresini hatırlamanıza gerek yok
+Çevrimiçi kişiler özelliğini kullanmak için UltraViewer hesabınızla oturum açın
+Grup Adı 50 karakterden fazla olamaz
+Grup Adı boş bırakılamaz
+Bağlantı hatası olduğundan sonuçlar kaydedilemedi. Lütfen daha sonra tekrar deneyiniz.
+Bilgisayar adı 50 karakterden uzun olamaz
+Açıklama 1024 karakterden uzun olamaz
+Bir çıkış hatası olduğunda, UltraViewer'ı otomatik yeniden başlasın
+UltraViewer, açıklanamayan ani bir çıkış hatasından sonra otomatik olarak yeniden açıldı. UltraViewer'ın Otomatik Yeniden Açma özelliğini devre dışı bırakmak istiyorsanız, lütfen Ayarlar > Yapılandırma > Erişim > %1 seçeneğinin işaretini kaldırın.
+ücretli sürüm
+Kilitlendiğinde otomatik yeniden başlat
+Kullanmakta olduğunuz UltraViewer lisansı veya sürümü dosya başına en fazla %1 MB gönderebilir.
+Daha büyük dosyalar gönderebilmek için bir üst lisans paketine yükseltebilirsiniz.
+Karşıdaki kişi eski sürümü kullanıyor (<%1), karşı tarafa sadece <1999 MB'a kadar olan dosyaları gönderebilirsiniz. 1999 MB'tan büyük dosyaları gönderebilmek için lütfen karşıdaki kullanıcıya UltraViewer'ın daha yeni bir sürümünü indirmesini bildirin.
+Bilgisayar Sesi
+
+Karşıdaki bilgisayarın UltraViewer sürümü %1 den eski. Bu özelliği kullanmak için lütfen karşıdaki kullanıcıya UltraViewer'ın en son sürümü indirmesini söyleyin.
+Bu özelliği kullanmak için karşıdaki bilgisayarda .NET Framework 4 veya üzeri yükü olmalıdır.
+Bu özelliği kullanmak için bilgisayarınızda .NET Framework 4 veya üzeri yüklü olmalıdır.
+Uzaktan kontrol
+Kara Liste ve Güvenli Liste Yapılandır
+Bu ID numaraların cihazınıza bağlanmasını engeleyin
+Bu ID numaraların cihazınıza bağlanmasına izin verin
+Temizle
+UltraViewer hesabında Kara Liste ve Güvenli Listeyi kullanın
+
+
+
+
+
