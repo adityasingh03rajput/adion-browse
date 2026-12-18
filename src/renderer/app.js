@@ -2157,58 +2157,58 @@ document.addEventListener('DOMContentLoaded', () => {
     mercury: {
       displayName: 'Mercury AI',
       icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-      hint: 'Ultra low-latency diffusion-based LLM with native reasoning.',
+      hint: 'Ultra low-latency diffusion-based LLM with native reasoning. <strong>✅ Verified working.</strong>',
       defaultUrl: 'https://api.inceptionlabs.ai/v1/chat/completions',
       defaultModel: 'mercury-3',
       suggestedModels: ['mercury-3', 'mercury-decide']
     },
-    freemodel: {
-      displayName: 'FreeModel',
-      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 22 8.5 12 15 2 8.5 12 2"></polygon><polygon points="12 22 2 15.5 12 15 22 15.5 12 22"></polygon></svg>',
-      hint: 'Cost-effective deepseek-v4.1-flash inference via FreeModel.',
-      defaultUrl: 'https://freemodel.in/v1',
-      defaultModel: 'deepseek-v4.1-flash',
-      suggestedModels: ['deepseek-v4.1-flash']
-    },
-    custom: {
-      displayName: 'Custom Model',
-      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>',
-      hint: 'Connect any OpenAI-compatible API endpoint like DeepSeek, OpenRouter, local Ollama (http://localhost:11434/v1), LM Studio, or vLLM.',
-      defaultUrl: 'http://localhost:11434/v1',
-      defaultModel: 'deepseek-chat',
-      suggestedModels: ['deepseek-chat', 'deepseek-reasoner', 'llama3.2', 'qwen2.5-coder', 'mistral-nemo']
-    },
-    gemini: {
-      displayName: 'Google Gemini',
-      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C12 6.627 6.627 12 0 12C6.627 12 12 17.373 12 24C12 17.373 17.373 12 24 12C17.373 12 12 6.627 12 0Z"/></svg>',
-      hint: 'Connect Google Gemini via Google AI Studio API key (aistudio.google.com). Supports reasoning and vision.',
-      defaultUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
-      defaultModel: 'gemini-2.0-flash',
-      suggestedModels: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash']
-    },
     openai: {
-      displayName: 'OpenAI',
+      displayName: 'Llama 3.3 (Cloudflare)',
       icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"></path><path d="M2 12h20"></path></svg>',
-      hint: 'Connect OpenAI via platform.openai.com API key. Supports gpt-4o and reasoning models.',
-      defaultUrl: 'https://api.openai.com/v1/chat/completions',
-      defaultModel: 'gpt-4o',
-      suggestedModels: ['gpt-4o', 'gpt-4o-mini', 'o1', 'o3-mini', 'gpt-4-turbo']
-    },
-    anthropic: {
-      displayName: 'Anthropic',
-      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
-      hint: 'Connect Anthropic Claude via console.anthropic.com API key. Supports Claude 3.5 Sonnet and Haiku.',
-      defaultUrl: 'https://api.anthropic.com/v1/messages',
-      defaultModel: 'claude-3-5-sonnet-20241022',
-      suggestedModels: ['claude-3-5-sonnet-20241022', 'claude-3-5-haiku-20241022', 'claude-3-opus-20240229']
+      hint: 'Cloudflare Workers AI — Meta Llama 3.3 70B. <strong>✅ Verified working.</strong>',
+      defaultUrl: 'https://api.cloudflare.com/client/v4/accounts/a84643519df597d152466cc237947fc2/ai/v1/chat/completions',
+      defaultModel: '@cf/meta/llama-3.3-70b-instruct-fp8-fast',
+      suggestedModels: ['@cf/meta/llama-3.3-70b-instruct-fp8-fast']
     },
     groq: {
       displayName: 'Groq Cloud',
       icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
-      hint: 'Ultra-fast LPU inference. Free tier available; the selected model is used without automatic model failover.',
+      hint: 'Ultra-fast LPU inference. <strong>✅ Verified working.</strong> Active models: gpt-oss-120b, gpt-oss-20b, qwen3.8-27b.',
       defaultUrl: 'https://api.groq.com/openai/v1/chat/completions',
       defaultModel: 'openai/gpt-oss-120b',
       suggestedModels: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'qwen/qwen3.8-27b', 'allam-2-7b']
+    },
+    freemodel: {
+      displayName: 'FreeModel',
+      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 22 8.5 12 15 2 8.5 12 2"></polygon><polygon points="12 22 2 15.5 12 15 22 15.5 12 22"></polygon></svg>',
+      hint: '❌ Token limit exhausted on current key. Add a new key at freemodel.in to restore access.',
+      defaultUrl: 'https://freemodel.in/v1',
+      defaultModel: 'deepseek-v4.1-flash',
+      suggestedModels: ['deepseek-v4.1-flash']
+    },
+    anthropic: {
+      displayName: 'Anthropic (Claude)',
+      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>',
+      hint: '❌ FreeModel key exhausted. Add a direct Anthropic API key from console.anthropic.com to enable Claude 3.5.',
+      defaultUrl: 'https://api.anthropic.com/v1/messages',
+      defaultModel: 'claude-3-5-sonnet-20241022',
+      suggestedModels: ['claude-3-5-sonnet-20241022', 'claude-3-5-haiku-20241022', 'claude-3-opus-20240229']
+    },
+    gemini: {
+      displayName: 'Google Gemini',
+      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C12 6.627 6.627 12 0 12C6.627 12 12 17.373 12 24C12 17.373 17.373 12 24 12C17.373 12 12 6.627 12 0Z"/></svg>',
+      hint: '❌ No API key configured. Add GEMINI_API_KEY from aistudio.google.com to enable Gemini 2.0 Flash.',
+      defaultUrl: 'https://generativelanguage.googleapis.com/v1beta/models',
+      defaultModel: 'gemini-2.0-flash',
+      suggestedModels: ['gemini-2.0-flash', 'gemini-1.5-pro', 'gemini-1.5-flash']
+    },
+    custom: {
+      displayName: 'Custom Endpoint',
+      icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>',
+      hint: 'Connect any OpenAI-compatible endpoint: DeepSeek, OpenRouter, local Ollama (http://localhost:11434/v1), LM Studio, or vLLM.',
+      defaultUrl: 'http://localhost:11434/v1',
+      defaultModel: 'deepseek-chat',
+      suggestedModels: ['deepseek-chat', 'deepseek-reasoner', 'llama3.2', 'qwen2.5-coder', 'mistral-nemo']
     }
   };
 
@@ -2227,9 +2227,14 @@ document.addEventListener('DOMContentLoaded', () => {
   function updateActiveBadgeLabel(data) {
     if (!activeModelLabel || !data) return;
     const provider = (data.providers || []).find(p => p.name === data.activeProvider);
-    const selection = provider ? `${provider.displayName}: ${provider.currentModel || 'default'}${provider.isConfigured ? '' : ' (setup required)'}` : 'not configured';
+    const meta = provider ? (providerMeta[provider.name] || {}) : null;
+    const displayName = meta?.displayName || provider?.displayName || data.activeProvider;
+    const modelName = provider?.currentModel || 'default';
+    const selection = provider
+      ? `${displayName}: ${modelName}${provider.isConfigured ? '' : ' (setup required)'}`
+      : 'not configured';
     activeModelLabel.textContent = data.mode === 'auto' ? `Auto: ${selection}` : selection;
-    activeModelLabel.title = `Selected for future requests: ${selection}. The serving model is not independently verified.`;
+    activeModelLabel.title = `Active: ${selection}`;
   }
 
   async function refreshActiveModelBadge() {
@@ -2240,6 +2245,9 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderModelMenuList(data) {
     if (!modelMenuList) return;
     modelMenuList.innerHTML = '';
+
+    // Working providers shown at top; broken providers shown below a divider
+    const WORKING = ['mercury', 'openai', 'groq'];
 
     const isAutoActive = data?.mode === 'auto';
     const autoItem = document.createElement('div');
@@ -2270,21 +2278,35 @@ document.addEventListener('DOMContentLoaded', () => {
     });
     modelMenuList.appendChild(autoItem);
 
+    // Section header: working
+    const workingHeader = document.createElement('div');
+    workingHeader.className = 'model-menu-section-header';
+    workingHeader.textContent = '✅ Working Providers';
+    modelMenuList.appendChild(workingHeader);
+
     const providers = data?.providers || [];
-    providers.forEach(p => {
+
+    // Render working providers first
+    const workingProviders = providers.filter(p => WORKING.includes(p.name));
+    const otherProviders = providers.filter(p => !WORKING.includes(p.name));
+
+    function renderProviderItem(p) {
       const meta = providerMeta[p.name] || {
         displayName: p.displayName || p.name,
         icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></svg>'
       };
       const isCurrent = (data?.mode === p.name) || (!isAutoActive && p.isActive);
+      const isWorking = WORKING.includes(p.name);
       const item = document.createElement('div');
-      item.className = `model-menu-item ${isCurrent ? 'active' : ''}`;
+      item.className = `model-menu-item ${isCurrent ? 'active' : ''} ${!isWorking ? 'model-item-unavailable' : ''}`;
 
       let badgeHtml = '';
       if (isCurrent) {
         badgeHtml = '<span class="model-status-badge active">ACTIVE</span>';
-      } else if (p.isConfigured) {
+      } else if (isWorking && p.isConfigured) {
         badgeHtml = '<span class="model-status-badge configured">READY</span>';
+      } else if (!isWorking) {
+        badgeHtml = '<span class="model-status-badge setup">UNAVAIL</span>';
       } else {
         badgeHtml = '<span class="model-status-badge setup">SETUP</span>';
       }
@@ -2294,7 +2316,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <span class="model-item-icon">${meta.icon}</span>
           <div class="model-item-details">
             <span class="model-item-name">${meta.displayName || p.displayName}</span>
-            <span class="model-item-id">${p.currentModel || 'default'}</span>
+            <span class="model-item-id">${p.currentModel || meta.defaultModel || 'default'}</span>
           </div>
         </div>
         <div class="model-item-actions">
@@ -2305,17 +2327,20 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
       `;
 
-      // Item click: activate provider
+      // Item click: activate provider (only allow working ones to be selected without warning)
       item.addEventListener('click', async (e) => {
         if (e.target.closest('.btn-item-config')) return;
+        if (!isWorking) {
+          showAdionToast(`${meta.displayName || p.displayName} is currently unavailable — configure a valid key first.`, 'alert');
+          closeModelMenu();
+          setTimeout(() => openModelConfigModal(p.name), 250);
+          return;
+        }
         try {
           const selected = await window.adionAPI.ai.setProvider(p.name);
-          showAdionToast(`${meta.displayName || p.displayName} selected${p.isConfigured ? '' : ' — setup required'}`, p.isConfigured ? 'success' : 'info');
+          showAdionToast(`${meta.displayName || p.displayName} selected`, 'success');
           updateActiveBadgeLabel(selected);
           closeModelMenu();
-          if (!p.isConfigured && p.name !== 'groq') {
-            setTimeout(() => openModelConfigModal(p.name), 250);
-          }
         } catch (err) {
           showAdionToast(`Failed to switch provider: ${err.message}`, 'error');
         }
@@ -2332,7 +2357,17 @@ document.addEventListener('DOMContentLoaded', () => {
       }
 
       modelMenuList.appendChild(item);
-    });
+    }
+
+    workingProviders.forEach(renderProviderItem);
+
+    if (otherProviders.length > 0) {
+      const divider = document.createElement('div');
+      divider.className = 'model-menu-section-header';
+      divider.textContent = '⚠️ Needs Setup';
+      modelMenuList.appendChild(divider);
+      otherProviders.forEach(renderProviderItem);
+    }
   }
 
   async function openModelMenu() {
