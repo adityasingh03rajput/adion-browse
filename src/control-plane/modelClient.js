@@ -238,9 +238,11 @@ Use this JSON schema:
   * NEVER write third-person robotic monologue like "User greeted with hi" or "No action is required" in "response" or "thought". Always address the user directly as a helpful AI assistant.
 - "memory" must summarize key progress (e.g., "Form submitted, confirmation page loaded")
 - "next_goal" must state immediate next step
-- For single-step tasks (e.g. closing tabs, switching tab, pressing a shortcut, navigation) or when the dispatched actions conclude the user's entire request, set "goalAccomplished": true.
+- For verified single-step tasks (e.g. closing tabs, switching tabs, pressing a shortcut, or navigation), or when observed page evidence shows the full request is finished, set "goalAccomplished": true. A browser click itself is never sufficient evidence of completion; re-observe its outcome first.
 - If all work is already finished and no further actions are needed, set "goalAccomplished": true and "actions": [].
 - Set "awaitingUser": true whenever the next step requires user input, confirmation, or direction; return "actions": [] and put one direct question in "response". Set it false otherwise. Never emit browser actions while waiting for the user.
+- A visible change after a click proves only that the page reacted; it does not prove the requested task is complete. Compare the current page with the user's intended result before setting "goalAccomplished": true.
+- For requests to open, view, edit, launch, or import an item, verify that the item/view actually opened; a checked/selected card, bulk-selection toolbar, or "N selected" indicator is evidence of selection, not completion. Do not claim an import or editor was opened unless the observed page supports that claim.
 - If an action may have been dispatched but its effect is not verified, treat the result as uncertain, not as proof it failed. Re-observe the current page before deciding; never blindly repeat a state-changing click, submit, send, purchase, delete, or upload.
 - Tasks array is optional but recommended for multi-step workflows; update task statuses as progress is verified and preserve completed tasks.
 
@@ -266,11 +268,14 @@ Use this JSON schema:
     // Interactive scene: clickable/editable elements with positions — the
     // planner's eyes for SPA UIs whose rows/cards aren't semantic buttons.
     if (Array.isArray(pageContext.scene) && pageContext.scene.length > 0) {
-      const sceneLines = pageContext.scene.slice(0, 35).map(e =>
-        e.w > 0
-          ? `${e.tag}${e.role ? '[' + e.role + ']' : ''} "${e.label}" @${e.x},${e.y}`
-          : `${e.tag}${e.role ? '[' + e.role + ']' : ''} "${e.label}"`
-      );
+      const sceneLines = pageContext.scene.slice(0, 35).map(e => {
+        const role = e.role ? `[${e.role}]` : '';
+        const selection = e.selectionState
+          ? ` {${e.selectionState}}`
+          : e.selectionControl ? ' [selection/toggle control]' : '';
+        const position = e.w > 0 ? ` @${e.x},${e.y}` : '';
+        return `${e.tag}${role}${selection} "${e.label}"${position}`;
+      });
       elementsInfo += `\n- Interactive Scene (clickable elements with positions):\n  ${sceneLines.join('\n  ')}`;
     }
     if (pageContext.activeElement) {

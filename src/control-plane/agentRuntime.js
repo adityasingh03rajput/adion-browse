@@ -25,6 +25,7 @@ const {
 const { buildDOMGroundingScript, detectSemanticCluster } = require('./universalGrounder');
 const { scoreTokenOverlap } = require('./tokenMatch');
 const { normalizeSavedMemoriesForPrompt } = require('../shared/savedMemories');
+const { isSelectionControl, shouldAvoidSelectionControls } = require('./clickIntent');
 const {
   waitForDOMCondition,
   waitForDOMSettled,
@@ -76,6 +77,27 @@ function isWaitingForUserPlan(plan = {}) {
   return /\b(?:wait|await|pause)\b[\s\S]{0,120}\b(?:user|you|your)\b/i.test(text) ||
     /\b(?:ask|request|need|require)\b[\s\S]{0,100}\b(?:user|you|your)\b/i.test(text) ||
     /\b(?:what would you like|what do you want|could you clarify|can you clarify|please clarify|please specify|need more (?:information|details))\b/i.test(text);
+}
+
+function isBrowserClickAction(type) {
+  return type === ActionType.CLICK_SELECTOR || type === ActionType.CLICK_COORDINATE;
+}
+
+function pageShowsSelectedItemInLibrary(pageContext = {}) {
+  const text = [
+    pageContext.title,
+    ...(Array.isArray(pageContext.headings) ? pageContext.headings : []),
+    pageContext.pageText
+  ].filter(Boolean).join(' ');
+  const isLibraryPage = /\b(?:all projects|all designs|all files|my projects|my designs|recent projects|recent designs|project library|design library)\b/i.test(text);
+  if (!isLibraryPage) return false;
+
+  const selectedCount = text.match(/\b(\d+)\s+(?:(?:items?|projects?|designs?|files?)\s+)?selected\b/i);
+  const hasSelectionToolbar = /\b(?:clear selection|deselect all)\b/i.test(text);
+  const hasCheckedAXControl = Array.isArray(pageContext.scene) && pageContext.scene.some((entry) =>
+    entry?.selectionControl === true && /(?:checked|pressed|selected)\s*=\s*(?:true|mixed)\b/i.test(entry.selectionState || '')
+  );
+  return Boolean((selectedCount && Number(selectedCount[1]) > 0) || hasSelectionToolbar || hasCheckedAXControl);
 }
 
 function handoffReply(plan = {}, goalCompleted = false) {
@@ -1168,7 +1190,10 @@ class AgentRuntime extends EventEmitter {
 
     if (directAction) {
       this.setState(AgentState.EXECUTING_ACTION, { action: directAction });
-      const execRes = await this.executeIntent(directAction, { conversationId: chatConversationId });
+      const execRes = await this.executeIntent(directAction, {
+        conversationId: chatConversationId,
+        userGoal: options?.userMessage || (typeof rawInput === 'string' ? rawInput : '')
+      });
       const isOk = execRes ? execRes.success !== false : true;
       this.setState(AgentState.IDLE);
       this.sessionManager.recordInteraction({
@@ -1701,8 +1726,14 @@ class AgentRuntime extends EventEmitter {
         // If model returned 0 actions: pure conversational turn, greeting, or direct Q&A
         if (initialPlan.actions.length === 0) {
           this.setState(AgentState.IDLE);
+          const selectedLibraryConflict = shouldAvoidSelectionControls(exactPrompt) &&
+            pageShowsSelectedItemInLibrary(pageContext) && initialPlan.goalAccomplished === true;
+          if (selectedLibraryConflict) initialPlan.goalAccomplished = false;
 
           let feedbackMsg = initialPlan.response || initialPlan.reply || initialPlan.message || '';
+          if (selectedLibraryConflict) {
+            feedbackMsg = 'The target is still selected in the project library; I cannot verify that it opened. Would you like me to try opening it?';
+          }
           
           // NEVER display the planner's internal chain-of-thought ("thought") to the user!
           // When no human-facing response was returned by the planner, synthesize a real conversational reply.
@@ -1728,18 +1759,21 @@ class AgentRuntime extends EventEmitter {
             return;
           }
 
-          this.emit('feedback', { message: feedbackMsg, level: 'info', isCompletion: true });
-          this.emit('adion-notification', { type: 'info', message: feedbackMsg });
+          const completionStatus = selectedLibraryConflict ? 'failed' : 'success';
+          const completionLevel = selectedLibraryConflict ? 'warning' : 'info';
+          const notificationType = selectedLibraryConflict ? 'warning' : 'info';
+          this.emit('feedback', { message: feedbackMsg, level: completionLevel, isCompletion: true });
+          this.emit('adion-notification', { type: notificationType, message: feedbackMsg });
           this.sessionManager.recordInteraction({
             source: source,
             rawPrompt: exactPrompt,
             transcription: text,
             pageContext: pageContext,
             modelResponse: initialPlan,
-            status: 'success',
+            status: completionStatus,
             feedback: feedbackMsg
           });
-          this.recordConversationTurn(source, chatConversationId, exactPrompt, feedbackMsg, pageContext, 'success');
+          this.recordConversationTurn(source, chatConversationId, exactPrompt, feedbackMsg, pageContext, completionStatus);
           return;
         }
 
@@ -2078,7 +2112,11 @@ class AgentRuntime extends EventEmitter {
               break;
             }
             console.log(`[AgentRuntime Action] Dispatching ${act.type} (step ${i + 1}/${actionsInTurn.length})`);
-            const execRes = await this.executeIntent(intent, { savedMemories, conversationId: chatConversationId });
+            const execRes = await this.executeIntent(intent, {
+              savedMemories,
+              conversationId: chatConversationId,
+              userGoal: exactPrompt
+            });
             if (runId !== this.goalRunId) return;
             const isSuccess = Boolean(execRes && execRes.success === true);
 
@@ -2121,9 +2159,12 @@ class AgentRuntime extends EventEmitter {
               const outText = ([execRes?.stdout, execRes?.stderr].filter(Boolean).join('\n').trim() || '(no output/empty)').slice(0, 1500);
               subSummary = `TERMINAL_EXEC \`${cmdText}\` (exit: ${execRes?.exitCode !== undefined ? execRes.exitCode : 'unknown'}) => ${outText}`;
             } else {
-              subSummary = isSuccess 
-                ? `${act.type} ${intent.url || intent.target || intent.text || ''}`.trim()
-                : `Failed: ${execRes?.crossQuestion || execRes?.reason || 'action unfulfilled'}`;
+              const clickEvidence = isBrowserClickAction(act.type) && execRes?.role
+                ? ` (matched control role: ${execRes.role}; interaction verified, task outcome not yet proven)`
+                : '';
+              subSummary = isSuccess
+                ? `${act.type} ${intent.url || intent.target || intent.text || ''}${clickEvidence}`.trim()
+                : `Failed: ${execRes?.message || execRes?.crossQuestion || execRes?.reason || 'action unfulfilled'}`;
             }
             if (isNativeToolCall) appendToolResult(act, execRes || { success: false, reason: 'Action returned no result.' }, handledToolCallIds);
 
@@ -2173,11 +2214,11 @@ class AgentRuntime extends EventEmitter {
               goalAborted = i < actionsInTurn.length - 1 || /\b(?:and|then|find|search|click|type|fill|send|submit)\b/i.test(exactPrompt);
               finalFeedback = `${execRes.message}${goalAborted ? ' Please confirm the destination before further actions.' : ''}`;
               break;
-            } else if (act.type === ActionType.CLICK_SELECTOR && !execRes?.visualGrounding) {
-              // No click-based goal inference: a click that opens a dialog or a
-              // panel is not proof the user's goal is complete. Only the planner
-              // may set goalAccomplished, based on the observed page state.
-              console.log(`[AgentRuntime GoalLoop] Click succeeded on "${intent.target}"; waiting for planner verification before completing the goal.`);
+            } else if (isBrowserClickAction(act.type)) {
+              // A click acknowledgement or visible page change proves only that
+              // the page reacted. Re-observe before accepting any completion
+              // claim, including vision-grounded and coordinate clicks.
+              console.log(`[AgentRuntime GoalLoop] ${act.type} succeeded; waiting for planner verification of the requested outcome before completing the goal.`);
             } else if (act.type === ActionType.CLOSE_TAB && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1 && (currentPlan.goalAccomplished || /close/i.test(exactPrompt))) {
               goalAccomplished = true;
               finalFeedback = execRes?.message || `Closed requested tabs.`;
@@ -2281,7 +2322,9 @@ class AgentRuntime extends EventEmitter {
           const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
           const allTasksCompleted = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
           const planNeedsFollowup = hasSubsequentAction && actionsInTurn.length === 1;
-          if (((currentPlan.goalAccomplished === true && !planNeedsFollowup) || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded) {
+          const lastActionType = actionsInTurn[actionsInTurn.length - 1]?.type;
+          const clickNeedsReobservation = isBrowserClickAction(lastActionType);
+          if (!clickNeedsReobservation && (((currentPlan.goalAccomplished === true && !planNeedsFollowup) || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded)) {
             goalAccomplished = true;
             break;
           }
@@ -2356,7 +2399,7 @@ class AgentRuntime extends EventEmitter {
                        (Array.isArray(livePageContext.openTabs) && livePageContext.openTabs.length > 1
                          ? `Open Tabs (${livePageContext.openTabs.length}): ` + livePageContext.openTabs.map(t => { const bg = (livePageContext.backgroundTabs || []).find(b => b.id === t.id); return `[Tab #${t.index}${t.isActive ? ' *ACTIVE*' : ''}: "${t.title}" (${t.url})]` + (bg && bg.headings && bg.headings.length ? ` (Headings: ${bg.headings.slice(0, 3).join(', ')})` : ''); }).join(' | ') + '\n'
                          : '') +
-                       `CRITICAL INSTRUCTION: If you already reached the site or clicked the requested button, DO NOT navigate back or repeat actions. If goal is satisfied, return "goalAccomplished": true, "actions": [].` +
+                       `CRITICAL INSTRUCTION: Do not repeat any action that may already have been dispatched; re-observe instead. A successful click is only interaction-level progress, not proof the user's goal is complete. Set "goalAccomplished": true only when the current page evidence matches the requested outcome. For open/view/import requests, a checked/selected card, bulk-selection toolbar, or "N selected" indicator is evidence of selection, not completion; distinguish an opened item from a merely selected item.` +
                        (this.persistentGoal
                          ? `\nONGOING ACTIVITY MODE: The goal is a sustained activity (e.g., a game or monitor). Keep executing the NEXT step of the activity on every turn. Set "goalAccomplished": true ONLY when the activity has verifiably ENDED (game over, victory, defeat, task complete) — completing a single move/step is NOT completion.`
                          : '')
@@ -2395,11 +2438,16 @@ class AgentRuntime extends EventEmitter {
 
               if (isWaitingForUserPlan(nextPlan)) {
                 const lastStep = stepHistory[stepHistory.length - 1];
-                const currentGoalVerified = nextPlan.goalAccomplished === true && (!lastStep || lastStep.status === 'SUCCESS');
+                const selectedLibraryConflict = shouldAvoidSelectionControls(exactPrompt) &&
+                  pageShowsSelectedItemInLibrary(livePageContext);
+                const currentGoalVerified = nextPlan.goalAccomplished === true &&
+                  (!lastStep || lastStep.status === 'SUCCESS') && !selectedLibraryConflict;
                 goalAccomplished = true;
                 goalAborted = false;
                 goalPausedForUser = !currentGoalVerified;
-                finalFeedback = handoffReply(nextPlan, currentGoalVerified);
+                finalFeedback = selectedLibraryConflict
+                  ? 'The target is still selected in the project library; I cannot verify that it opened. Would you like me to try opening it?'
+                  : handoffReply(nextPlan, currentGoalVerified);
                 console.log(`[AgentRuntime GoalLoop] Stopped for user input${currentGoalVerified ? ' after completing the current goal' : ' before the current goal was verified'}.`);
                 break;
               }
@@ -2420,11 +2468,16 @@ class AgentRuntime extends EventEmitter {
               }
               
               if (nextPlan.actions.length === 0) {
+                const selectedLibraryConflict = shouldAvoidSelectionControls(exactPrompt) &&
+                  pageShowsSelectedItemInLibrary(livePageContext);
                 goalAccomplished = true;
-                goalAborted = nextPlan.goalAccomplished !== true || (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
-                finalFeedback = goalAborted
-                  ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
-                  : (nextPlan.response || finalFeedback || 'The planned steps completed.');
+                goalAborted = selectedLibraryConflict || nextPlan.goalAccomplished !== true ||
+                  (stepHistory.length > 0 && stepHistory[stepHistory.length - 1].status !== 'SUCCESS');
+                finalFeedback = selectedLibraryConflict
+                  ? 'The target is still selected in the project library; I cannot verify that it opened, so I did not mark the task complete.'
+                  : goalAborted
+                    ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
+                    : (nextPlan.response || finalFeedback || 'The planned steps completed.');
                 break;
               }
               currentPlan = nextPlan;
@@ -3655,6 +3708,24 @@ class AgentRuntime extends EventEmitter {
           executionResult = { success: false, reason: `Coordinates (${px},${py}) outside viewport ${vp.w}x${vp.h}` };
           break;
         }
+        const clickGoal = options.userGoal || intent.raw || intent.rawPrompt || this.lastAuthorizingPrompt || '';
+        if (shouldAvoidSelectionControls(clickGoal)) {
+          const targetInfo = await this.inspectClickTarget(activeTab, px, py);
+          if (targetInfo && isSelectionControl(targetInfo.role, targetInfo.tag, targetInfo.inputType, targetInfo.selectionControl)) {
+            const message = `I found a selection control at the requested point, but your request asks me to open or import an item. I did not select it.`;
+            this.emit('feedback', { message, level: 'warning' });
+            executionResult = {
+              success: false,
+              verified: false,
+              status: 'NOT_PERFORMED',
+              reason: 'TARGET_ROLE_MISMATCH',
+              role: targetInfo.role,
+              label: targetInfo.label,
+              message
+            };
+            break;
+          }
+        }
         const before = await this.captureInteractionState({ visual: false });
         const dispatch = await this.dispatchBrowserClickOnce(activeTab, px, py);
         const clickResult = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1400, giveUpMs: 350 });
@@ -3709,10 +3780,15 @@ class AgentRuntime extends EventEmitter {
         // vision module. Gating this on `this.vision` made every click report
         // blind SUCCESS when vision was unavailable (WhatsApp loop bug).
         const preClickState = await this.captureInteractionState();
-        // Primary path: AXTree grounding — D:\help's UIA screen-map equivalent.
-        // One CDP call returns every semantic control; ~100ms vs seconds of
-        // DOM-grounding retries. Falls through to DOM grounding on no-match.
-        let clickRes = await this.groundClickAX(activeTab, intent.target);
+        const clickGoal = options.userGoal || intent.raw || intent.rawPrompt || this.lastAuthorizingPrompt || '';
+        const clickGroundingOptions = {
+          avoidSelectionControls: shouldAvoidSelectionControls(clickGoal)
+        };
+        let selectionControlMismatch = false;
+        // Primary path: AXTree grounding returns the semantic role as well as
+        // the label, so opening an item can avoid matching its checkbox first.
+        let clickRes = await this.groundClickAX(activeTab, intent.target, clickGroundingOptions);
+        if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
         if (clickRes?.actionDispatched) {
           // An input event may have landed even when effect verification failed.
           // Keep the result as uncertain; no coordinate, DOM or vision fallback
@@ -3725,7 +3801,8 @@ class AgentRuntime extends EventEmitter {
           };
         } else if (!clickRes?.success) {
           console.log(`[AgentRuntime Click] AXTree could not ground "${intent.target}" (${clickRes?.reason || 'unknown'}); falling back to DOM grounding`);
-          clickRes = await this.autonomousInspectAndClick(activeTab, intent.target);
+          clickRes = await this.autonomousInspectAndClick(activeTab, intent.target, clickGroundingOptions);
+          if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
         } else {
           clickRes = {
             ...clickRes,
@@ -3737,18 +3814,20 @@ class AgentRuntime extends EventEmitter {
         }
         // Asynchronously rendered UI (panels, menus, result grids) often needs
         // a beat after the click that opened it. Re-ground before failing.
-        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND') {
+        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && !selectionControlMismatch) {
           for (let attempt = 1; attempt <= 4 && !clickRes?.success; attempt++) {
             await new Promise((r) => setTimeout(r, 1000));
             console.log(`[AgentRuntime Click] Re-grounding "${intent.target}" after async render (attempt ${attempt})`);
-            clickRes = await this.autonomousInspectAndClick(activeTab, intent.target);
+            clickRes = await this.autonomousInspectAndClick(activeTab, intent.target, clickGroundingOptions);
+            if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
           }
         }
         // D:\help coordinate fallback: grounding found nothing after retries —
         // resolve the target loosely in-page and click its center coordinates
         // with real mouse events, bypassing whatever blocked DOM grounding.
-        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && activeTab?.view?.webContents) {
-          const coordRes = await this.attemptCoordinateFallback(activeTab, intent.target);
+        if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && !selectionControlMismatch && activeTab?.view?.webContents) {
+          const coordRes = await this.attemptCoordinateFallback(activeTab, intent.target, clickGroundingOptions);
+          if (coordRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
           if (coordRes && coordRes.success) {
             clickRes = { ...coordRes, tag: 'coord' };
           }
@@ -3761,6 +3840,7 @@ class AgentRuntime extends EventEmitter {
               verified: true,
               actionDispatched: true,
               label: clickRes.label || intent.target,
+              role: clickRes.role || clickRes.tag || 'unknown',
               x: clickRes.x,
               y: clickRes.y
             };
@@ -3775,6 +3855,7 @@ class AgentRuntime extends EventEmitter {
               reason: clickRes.reason || 'CLICK_UNVERIFIED',
               message,
               label: clickRes.label || intent.target,
+              role: clickRes.role || clickRes.tag || 'unknown',
               x: clickRes.x,
               y: clickRes.y
             };
@@ -3804,18 +3885,36 @@ class AgentRuntime extends EventEmitter {
             };
           }
         } else {
+          if (selectionControlMismatch || clickRes?.reason === 'TARGET_ROLE_MISMATCH') {
+            const message = `I found a selection control for "${intent.target}", but your request asks me to open or import the item. I did not select it.`;
+            this.emit('feedback', { message, level: 'warning' });
+            executionResult = {
+              success: false,
+              verified: false,
+              status: 'NOT_PERFORMED',
+              reason: 'TARGET_ROLE_MISMATCH',
+              role: clickRes?.role || 'checkbox-like selection control',
+              message
+            };
+            break;
+          }
           // If cross-questioning is recommended (e.g. Sign Up vs Sign In conflict, or multiple candidates)
           if (clickRes && clickRes.crossQuestion) {
             this.emit('feedback', { message: clickRes.crossQuestion, level: 'warning', isCrossQuestion: true });
             executionResult = { success: false, crossQuestion: clickRes.crossQuestion };
             break;
           }
-          const visionRes = await this.attemptVisionClick(intent.target, clickRes?.reason === 'NON_INTERACTIVE_TARGET');
+          const visionRes = await this.attemptVisionClick(
+            intent.target,
+            clickRes?.reason === 'NON_INTERACTIVE_TARGET',
+            clickGroundingOptions
+          );
           if (visionRes.success) {
             executionResult = visionRes;
           } else {
-            this.emit('feedback', { message: `Could not locate element matching: "${intent.target}"`, level: 'warning' });
-            executionResult = { success: false, reason: visionRes.reason || clickRes?.reason || `Could not locate element matching: "${intent.target}"` };
+            const message = visionRes.message || `Could not locate element matching: "${intent.target}"`;
+            this.emit('feedback', { message, level: 'warning' });
+            executionResult = { ...visionRes, success: false, reason: visionRes.reason || clickRes?.reason || `Could not locate element matching: "${intent.target}"`, message };
           }
         }
         break;
@@ -4178,6 +4277,33 @@ class AgentRuntime extends EventEmitter {
     };
   }
 
+  async inspectClickTarget(tab, x, y) {
+    const contents = tab?.view?.webContents;
+    if (!contents || !Number.isFinite(Number(x)) || !Number.isFinite(Number(y))) return null;
+    return contents.executeJavaScript(`
+      (() => {
+        const hit = document.elementFromPoint(${Math.round(x)}, ${Math.round(y)});
+        if (!hit) return null;
+        const selectionSelector = '[role="checkbox"], [role="menuitemcheckbox"], [role="radio"], [role="radio button"], [role="menuitemradio"], [role="switch"], input[type="checkbox"], input[type="radio"], [aria-checked], [aria-pressed], [aria-selected]:not([role="tab"])';
+        const selection = hit.closest && hit.closest(selectionSelector);
+        const target = selection || hit;
+        const tag = String(target.tagName || '').toLowerCase();
+        const inputType = String(target.getAttribute?.('type') || '').toLowerCase();
+        let role = String(target.getAttribute?.('role') || '').toLowerCase();
+        if (!role) role = tag === 'button' ? 'button' : tag === 'a' ? 'link' : tag;
+        const hasSelectionState = target.hasAttribute?.('aria-checked') || target.hasAttribute?.('aria-pressed') ||
+          (role !== 'tab' && target.hasAttribute?.('aria-selected'));
+        return {
+          role,
+          tag,
+          inputType,
+          selectionControl: Boolean(selection || hasSelectionState),
+          label: String(target.getAttribute?.('aria-label') || target.getAttribute?.('title') || target.innerText || '').trim().slice(0, 100)
+        };
+      })()
+    `).catch(() => null);
+  }
+
   /**
    * File System Integration: Persist DOM element mutations directly into the local source file on disk
    * Writes live styles, inner texts, and HTML changes directly into local workspace files (e.g. audio.html).
@@ -4292,7 +4418,7 @@ class AgentRuntime extends EventEmitter {
    * Vision-model click with mandatory visible-change verification.
    * Returns a result shaped like executeIntent's executionResult.
    */
-  async attemptVisionClick(targetQuery, isNonInteractive = false) {
+  async attemptVisionClick(targetQuery, isNonInteractive = false, options = {}) {
     if (!this.vision) return { success: false, reason: 'vision-unavailable' };
 
     const shot = await this.capturePageBase64();
@@ -4330,6 +4456,22 @@ class AgentRuntime extends EventEmitter {
     const tab = this.tabManager ? this.tabManager.getActiveTab() : null;
     const contents = tab && tab.view ? tab.view.webContents : null;
     if (!contents) return { success: false, reason: 'no-active-tab' };
+
+    if (options.avoidSelectionControls) {
+      const targetInfo = await this.inspectClickTarget(tab, match.x, match.y);
+      if (targetInfo && isSelectionControl(targetInfo.role, targetInfo.tag, targetInfo.inputType, targetInfo.selectionControl)) {
+        return {
+          success: false,
+          actionDispatched: false,
+          verified: false,
+          status: 'NOT_PERFORMED',
+          reason: 'TARGET_ROLE_MISMATCH',
+          role: targetInfo.role,
+          label: targetInfo.label || match.label,
+          message: `I found a selection control for "${targetQuery}", not an openable item. I did not select it.`
+        };
+      }
+    }
 
     const beforeState = await this.captureInteractionState();
     const dispatch = await this.dispatchBrowserClickOnce(tab, match.x, match.y);
@@ -4976,12 +5118,10 @@ class AgentRuntime extends EventEmitter {
   /**
    * Generalized Autonomous Live Inspect & Click Tool across ANY website.
    * Functions like the live Chrome DevTools Inspect tool:
-   * - Traverses live DOM (standard DOM & Shadow DOM) with cognitive semantic and token matching
-   * - Strips emojis/symbols and computes leaf-level specificity bonus (pinpoints exact text element)
-   * - Generates live DevTools-style inspect overlay HUD (cyan bounding box, tag name, dimensions)
-   * - Dispatches in-page pointer & mouse event sequence (pointerdown, mousedown, pointerup, mouseup, click)
-   * - Dispatches real OS-level Chromium hardware mouse events via webContents.sendInputEvent
-   * - Dispatches CDP Input.dispatchMouseEvent for absolute framework/React 18+ event registration
+   * - Traverses live DOM (standard DOM & Shadow DOM) with semantic and token matching
+   * - Resolves the actionable control and its center without dispatching events during grounding
+   * - Generates a temporary DevTools-style inspect overlay for the grounded target
+   * - Dispatches through one native Chromium input path and verifies the page response
    */
   /**
    * AXTree scene — D:\help's UIA screen-map equivalent. One CDP call returns
@@ -5010,8 +5150,28 @@ class AgentRuntime extends EventEmitter {
         if (!name || name.length < 3) continue;
         const props = n.properties || [];
         const has = (p) => props.some(pr => pr.name === p && (pr.value?.value === true || pr.value === true));
+        const hasState = (p) => props.some(pr => pr.name === p);
+        const stateValue = (propertyName) => {
+          const property = props.find(pr => pr.name === propertyName);
+          if (!property) return '';
+          const value = property.value?.value !== undefined ? property.value.value : property.value;
+          return value === undefined || value === null ? 'true' : String(value);
+        };
         const isInteractive = has('focusable') || has('editable') || has('settable') || INTERACTIVE_ROLES.has(role);
-        const entry = { role, name, backendNodeId: n.backendDOMNodeId, id: n.nodeId };
+        const hasSelectionState = hasState('checked') || hasState('pressed') || (role !== 'tab' && hasState('selected'));
+        const selectionState = ['checked', 'pressed', 'selected']
+          .filter(hasState)
+          .map((propertyName) => `${propertyName}=${stateValue(propertyName)}`)
+          .join(', ');
+        const entry = {
+          role,
+          name,
+          backendNodeId: n.backendDOMNodeId,
+          id: n.nodeId,
+          isInteractive,
+          isSelectionControl: isSelectionControl(role) || hasSelectionState,
+          selectionState
+        };
         if (isInteractive && interactive.length < 40) { interactive.push(entry); continue; }
         // Content nodes need substance: skip icon-ish/tiny labels, keep real text.
         if (CONTENT_ROLES.has(role) && content.length < 40 && name.length >= 4 && !/^[\d:.,\s]+$/.test(name)) {
@@ -5026,10 +5186,10 @@ class AgentRuntime extends EventEmitter {
 
   /**
    * Ground a click through the AXTree: score node names against the query,
-   * resolve the winner's backend node to viewport coords, click all three
-   * tiers, verify effect. D:\help's resolvePoint→mouse.click flow.
+   * resolve the winner's backend node to viewport coordinates, dispatch once,
+   * and verify the page response.
    */
-  async groundClickAX(tab, query) {
+  async groundClickAX(tab, query, options = {}) {
     const contents = tab?.view?.webContents;
     if (!contents || !query) return { success: false, reason: 'no-tab-or-query' };
     const scene = await this.captureAXScene(tab);
@@ -5087,8 +5247,34 @@ class AgentRuntime extends EventEmitter {
       
       scored.push({ ...el, score: sc });
     }
-    scored.sort((a, b) => b.score - a.score);
-    const best = scored[0];
+    let ranked = scored;
+    if (options.avoidSelectionControls) {
+      const OPENABLE_ROLES = new Set(['button', 'link', 'tab', 'menuitem', 'option', 'treeitem', 'gridcell', 'cell', 'row', 'listitem', 'article', 'generic', 'group']);
+      const openable = scored.filter((candidate) =>
+        !candidate.isSelectionControl &&
+        !isSelectionControl(candidate.role) &&
+        candidate.isInteractive !== false &&
+        OPENABLE_ROLES.has(candidate.role)
+      );
+      const selectionCandidates = scored.filter((candidate) =>
+        candidate.isSelectionControl || isSelectionControl(candidate.role)
+      );
+      if (openable.length === 0 && selectionCandidates.length > 0) {
+        const selection = selectionCandidates
+          .sort((a, b) => b.score - a.score)[0];
+        return {
+          success: false,
+          actionDispatched: false,
+          reason: 'TARGET_ROLE_MISMATCH',
+          role: selection.role,
+          label: selection.name,
+          sceneSize: scene.length
+        };
+      }
+      ranked = openable;
+    }
+    ranked.sort((a, b) => b.score - a.score);
+    const best = ranked[0];
     if (!best || best.score < 0.5) return { success: false, reason: 'AXTREE_NO_MATCH', sceneSize: scene.length };
     
     // Strict validation: ensure the best match has sufficient token coverage
@@ -5103,8 +5289,8 @@ class AgentRuntime extends EventEmitter {
     }
     
     // Ambiguity rule: two candidates within 0.05 means no clear winner
-    if (scored.length > 1 && (best.score - scored[1].score) < 0.05) {
-      return { success: false, reason: 'AXTREE_AMBIGUOUS', candidates: [best.name, scored[1].name] };
+    if (ranked.length > 1 && (best.score - ranked[1].score) < 0.05) {
+      return { success: false, reason: 'AXTREE_AMBIGUOUS', candidates: [best.name, ranked[1].name] };
     }
 
     const center = await this.cdp.getNodeCenter(best.backendNodeId);
@@ -5123,7 +5309,7 @@ class AgentRuntime extends EventEmitter {
    * mouse events. Looser than autonomousInspectAndClick — token overlap on
    * label/aria/text plus clickable-ancestor climb, no strict selector needed.
    */
-  async attemptCoordinateFallback(tab, targetQuery) {
+  async attemptCoordinateFallback(tab, targetQuery, options = {}) {
     const contents = tab?.view?.webContents;
     if (!contents || !targetQuery) return { success: false, reason: 'no-tab-or-query' };
     const query = String(targetQuery);
@@ -5133,6 +5319,16 @@ class AgentRuntime extends EventEmitter {
         try {
           const q = ${JSON.stringify(query)}.toLowerCase();
           const qTokens = q.split(/[^a-z0-9@.]+/).filter(t => t.length > 2);
+          const avoidSelectionControls = ${options.avoidSelectionControls === true};
+          const roleOf = (el) => (el.getAttribute('role') || '').toLowerCase();
+          const isSelectionControl = (el) => {
+            const role = roleOf(el);
+            const type = (el.getAttribute('type') || '').toLowerCase();
+            const hasSelectionState = el.hasAttribute('aria-checked') || el.hasAttribute('aria-pressed') ||
+              (role !== 'tab' && el.hasAttribute('aria-selected'));
+            return ['checkbox', 'menuitemcheckbox', 'radio', 'radio button', 'menuitemradio', 'switch'].includes(role) ||
+              (el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(type)) || hasSelectionState;
+          };
           const isVisible = (el) => {
             const r = el.getBoundingClientRect();
             const s = window.getComputedStyle(el);
@@ -5142,7 +5338,8 @@ class AgentRuntime extends EventEmitter {
           const labelOf = (el) => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-tab') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
           const score = ${scoreTokenOverlap.toString()};
           let best = null;
-          const candidates = document.querySelectorAll('button, a, [role="button"], [role="link"], [role="option"], [role="menuitem"], [tabindex], [data-tab], li, [class*="row"], [class*="item"], [class*="cell"], [class*="chat"], div[onclick], span');
+          let rejectedSelection = null;
+          const candidates = document.querySelectorAll('button, a, [role="button"], [role="link"], [role="option"], [role="menuitem"], [role="checkbox"], [role="menuitemcheckbox"], [role="radio"], [role="radio button"], [role="menuitemradio"], [role="switch"], input[type="checkbox"], input[type="radio"], [aria-checked], [aria-pressed], [aria-selected]:not([role="tab"]), [tabindex], [data-tab], li, [class*="row"], [class*="item"], [class*="cell"], [class*="chat"], div[onclick], span');
           for (const el of candidates) {
             if (!isVisible(el)) continue;
             const label = labelOf(el);
@@ -5162,24 +5359,43 @@ class AgentRuntime extends EventEmitter {
               }
             }
             if (sc < 0.35) continue;
+            if (avoidSelectionControls && isSelectionControl(el)) {
+              rejectedSelection = rejectedSelection || { role: roleOf(el) || (el.getAttribute('type') || 'checkbox'), label };
+              continue;
+            }
             // Prefer clickable ancestors: climb until role/tabindex/onclick
             let target = el;
             for (let p = el; p && p !== document.body; p = p.parentElement) {
+              if (avoidSelectionControls && isSelectionControl(p)) { target = p; break; }
               const clickable = p.getAttribute('role') === 'button' || p.getAttribute('role') === 'link' ||
                 p.hasAttribute('onclick') || p.getAttribute('tabindex') !== null ||
                 /button|link/i.test(p.tagName);
               if (clickable) { target = p; break; }
               target = p;
             }
+            if (avoidSelectionControls && isSelectionControl(target)) {
+              rejectedSelection = rejectedSelection || { role: roleOf(target) || (target.getAttribute('type') || 'checkbox'), label: labelOf(target) || label };
+              continue;
+            }
             const r = target.getBoundingClientRect();
             const cx = Math.round(r.left + r.width / 2), cy = Math.round(r.top + r.height / 2);
-            if (!best || sc > best.score) best = { x: cx, y: cy, label: labelOf(target) || label, score: sc, tag: target.tagName };
+            const role = roleOf(target) || (/^A$/.test(target.tagName) ? 'link' : target.tagName.toLowerCase());
+            if (!best || sc > best.score) best = { x: cx, y: cy, label: labelOf(target) || label, score: sc, tag: target.tagName, role };
           }
-          return best;
+          return best || (rejectedSelection ? { rejectedSelection } : null);
         } catch (e) { return { error: String(e) }; }
       })()
     `).catch(() => null);
 
+    if (found?.rejectedSelection) {
+      return {
+        success: false,
+        actionDispatched: false,
+        reason: 'TARGET_ROLE_MISMATCH',
+        role: found.rejectedSelection.role,
+        label: found.rejectedSelection.label
+      };
+    }
     if (!found || found.error || !Number.isFinite(found.x)) {
       return { success: false, reason: found?.error || 'NO_COORD_MATCH' };
     }
@@ -5190,7 +5406,7 @@ class AgentRuntime extends EventEmitter {
     const dispatch = await this.dispatchBrowserClickOnce(tab, found.x, found.y);
     const result = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1400, giveUpMs: 350 });
     console.log(`[AgentRuntime CoordFallback] Clicked "${found.label}" at (${found.x},${found.y}) score=${found.score?.toFixed?.(2)} verified=${result.verified}`);
-    return { ...result, x: found.x, y: found.y, label: found.label };
+    return { ...result, x: found.x, y: found.y, label: found.label, role: found.role };
   }
 
   /**
@@ -5283,9 +5499,6 @@ class AgentRuntime extends EventEmitter {
       try { await this.cdp.attach(contents); } catch (_) {}
     }
 
-    // Capture pre-click state for effect verification.
-    const before = await this.captureInteractionState({ visual: false }).catch(() => null);
-
     // Step 1: In-page Live DOM Inspection & Coordinate Discovery via Universal Grounder
     const groundingScript = buildDOMGroundingScript(query, options);
     const maxAttempts = options.attempts || 5;
@@ -5320,19 +5533,36 @@ class AgentRuntime extends EventEmitter {
         success: false,
         reason: inspectResult?.reason || `Could not locate element matching "${query}" on page`,
         crossQuestion: inspectResult?.crossQuestion || null,
-        candidate: inspectResult?.candidate || null
+        candidate: inspectResult?.candidate || null,
+        role: inspectResult?.role || null
       };
     }
 
     const { x, y, width, height, tag } = inspectResult;
+    const role = inspectResult.actionRole || inspectResult.role || 'generic';
     const label = inspectResult.name || inspectResult.label || query;
+    if (options.avoidSelectionControls && isSelectionControl(role, inspectResult.actionTag || tag, inspectResult.inputType)) {
+      return {
+        success: false,
+        actionDispatched: false,
+        reason: 'TARGET_ROLE_MISMATCH',
+        role,
+        label,
+        message: 'The matching element is a selection control, not an openable item.'
+      };
+    }
+
+    // Grounding can scroll the target into view and draw a temporary overlay.
+    // Capture only after perception is complete so those effects are not
+    // mistaken for the page reacting to the click.
+    const before = await this.captureInteractionState({ visual: false }).catch(() => null);
 
     // Active Dual Tracking: Layer 2 - Emit real-time telemetry to browser shell & Adion Copilot side panel
     this.emit('inspector-telemetry', {
       tag: (tag || 'el').toLowerCase(),
       classes: inspectResult.classes || '',
       dimensions: `${width} × ${height}`,
-      role: inspectResult.role || 'generic',
+      role,
       name: label || query,
       action: 'CLICK'
     });
@@ -5344,7 +5574,7 @@ class AgentRuntime extends EventEmitter {
     if (!clickResult.success) {
       return {
         ...clickResult,
-        x, y, width, height, tag, label,
+        x, y, width, height, tag, label, role,
         message: `The click on "${label}" was not verified. I did not repeat it.`
       };
     }
@@ -5360,7 +5590,8 @@ class AgentRuntime extends EventEmitter {
       width,
       height,
       tag,
-      label
+      label,
+      role
     };
   }
 
@@ -6521,7 +6752,12 @@ class AgentRuntime extends EventEmitter {
           const axInteractive = axScene.filter(e => !['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time'].includes(e.role)).slice(0, 20);
           const axContent = axScene.filter(e => ['statictext','inline text box','paragraph','comment','mark','strong','emphasis','time','article','heading','listitem'].includes(e.role)).slice(0, 20);
           basicContext.scene = [...axInteractive, ...axContent].map(e => ({
-            tag: e.role || 'ax', role: e.role, label: e.name, x: 0, y: 0, w: 0, h: 0
+            tag: e.role || 'ax',
+            role: e.role,
+            label: e.name,
+            selectionControl: e.isSelectionControl === true,
+            selectionState: e.selectionState || '',
+            x: 0, y: 0, w: 0, h: 0
           }));
           basicContext.axScene = true;
         }
@@ -6575,10 +6811,22 @@ class AgentRuntime extends EventEmitter {
               if (!label || seen.has(label)) continue;
               seen.add(label);
               const r = el.getBoundingClientRect();
+              const role = (el.getAttribute('role') || '').toLowerCase();
+              const inputType = (el.getAttribute('type') || '').toLowerCase();
+              const selectionState = ['aria-checked', 'aria-pressed', 'aria-selected']
+                .filter((attribute) => el.hasAttribute(attribute))
+                .map((attribute) => attribute.slice(5) + '=' + el.getAttribute(attribute));
+              if (el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(inputType)) {
+                selectionState.push('checked=' + Boolean(el.checked));
+              }
+              const selectionControl = ['checkbox', 'menuitemcheckbox', 'radio', 'radio button', 'menuitemradio', 'switch'].includes(role) ||
+                (el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(inputType)) || selectionState.length > 0;
               scene.push({
                 tag: el.tagName.toLowerCase(),
-                role: el.getAttribute('role') || '',
+                role,
                 label,
+                selectionControl,
+                selectionState: selectionState.join(', '),
                 x: Math.round(r.x), y: Math.round(r.y),
                 w: Math.round(r.width), h: Math.round(r.height)
               });
@@ -6606,11 +6854,24 @@ class AgentRuntime extends EventEmitter {
           if (Array.isArray(details.buttons)) basicContext.buttons = details.buttons;
           if (details.activeElement) basicContext.activeElement = details.activeElement;
 
-          // Merge DOM scene with positions into basicContext.scene so planner has real element coordinates
+          // Merge DOM scene positions with AX roles and selection state so the
+          // planner can distinguish an item card from its checkbox/toggle.
           if (Array.isArray(details.scene) && details.scene.length > 0) {
-            const seen = new Set(details.scene.map(e => e.label.toLowerCase()));
+            const axByLabel = new Map((basicContext.scene || [])
+              .filter((entry) => entry.label)
+              .map((entry) => [entry.label.toLowerCase(), entry]));
+            const positionedScene = details.scene.map((entry) => {
+              const axEntry = axByLabel.get(String(entry.label || '').toLowerCase());
+              return axEntry ? {
+                ...entry,
+                role: entry.role || axEntry.role,
+                selectionControl: entry.selectionControl === true || axEntry.selectionControl === true,
+                selectionState: entry.selectionState || axEntry.selectionState || ''
+              } : entry;
+            });
+            const seen = new Set(positionedScene.map(e => e.label.toLowerCase()));
             const axExtras = (basicContext.scene || []).filter(e => e.label && !seen.has(e.label.toLowerCase()));
-            basicContext.scene = [...details.scene, ...axExtras.slice(0, 15)];
+            basicContext.scene = [...positionedScene, ...axExtras.slice(0, 15)];
           }
           if (Number.isFinite(details.scrollY)) basicContext.scrollY = details.scrollY;
           if (Array.isArray(details.headings) && details.headings.length > 0) {

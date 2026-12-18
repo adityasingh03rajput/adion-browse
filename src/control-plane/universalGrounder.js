@@ -344,6 +344,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
       let highestScore = 0;
       let oppositeCandidate = null;
       let ambiguousCandidates = [];
+      let selectionControlCandidate = null;
 
       // Direct CSS selector check first
       if (/^[#\\.]?[a-zA-Z0-9_\\-\\[\\]="':*^~$]+$/.test(rawQuery)) {
@@ -358,6 +359,22 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             }
           }
         } catch (_) {}
+      }
+
+      if (bestMatch && opts.avoidSelectionControls) {
+        const directRole = safeGetAttr(bestMatch, 'role').toLowerCase();
+        const directType = safeGetAttr(bestMatch, 'type').toLowerCase();
+        const hasSelectionState = bestMatch.hasAttribute('aria-checked') || bestMatch.hasAttribute('aria-pressed') ||
+          (directRole !== 'tab' && bestMatch.hasAttribute('aria-selected'));
+        if (['checkbox', 'menuitemcheckbox', 'radio', 'radio button', 'menuitemradio', 'switch'].includes(directRole) ||
+            (bestMatch.tagName === 'INPUT' && ['checkbox', 'radio'].includes(directType)) || hasSelectionState) {
+          selectionControlCandidate = {
+            role: directRole || directType || 'checkbox',
+            label: safeGetAttr(bestMatch, 'aria-label') || bestMatch.innerText || 'selection control'
+          };
+          bestMatch = null;
+          highestScore = 0;
+        }
       }
 
       if (!bestMatch) {
@@ -405,6 +422,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
           const compactAlt = compactNormalize(alt);
 
           const role = safeGetAttr(el, 'role').toLowerCase();
+          const inputType = safeGetAttr(el, 'type').toLowerCase();
           const href = (safeGetAttr(el, 'href') || safeGetAttr(el, 'src')).toLowerCase();
           const id = safeGetAttr(el, 'id').toLowerCase();
           const testid = safeGetAttr(el, 'data-testid').toLowerCase();
@@ -556,6 +574,21 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             score += 150;
           }
 
+          const hasSelectionState = el.hasAttribute('aria-checked') || el.hasAttribute('aria-pressed') ||
+            (role !== 'tab' && el.hasAttribute('aria-selected'));
+          const isSelectionControl = ['checkbox', 'menuitemcheckbox', 'radio', 'radio button', 'menuitemradio', 'switch'].includes(role) ||
+            (el.tagName === 'INPUT' && ['checkbox', 'radio'].includes(inputType)) || hasSelectionState;
+          if (opts.avoidSelectionControls && isSelectionControl) {
+            if (!selectionControlCandidate || score > selectionControlCandidate.score) {
+              selectionControlCandidate = {
+                role: role || inputType || 'checkbox',
+                label: ariaLabel || title || rawText || 'selection control',
+                score
+              };
+            }
+            continue;
+          }
+
           if (score > highestScore) {
             highestScore = score;
             bestMatch = el;
@@ -565,6 +598,15 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
 
       // Check if target was found
       if (!bestMatch || highestScore < 100) {
+        if (selectionControlCandidate) {
+          return {
+            found: false,
+            highestScore,
+            reason: 'TARGET_ROLE_MISMATCH',
+            role: selectionControlCandidate.role,
+            candidate: selectionControlCandidate.label
+          };
+        }
         // Evaluate Cross-Questioning Protocol!
         if (oppositeCandidate && activeIntent) {
           const reqLabel = CLUSTERS[activeIntent]?.label || activeIntent;
@@ -586,11 +628,25 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         bestMatch.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
       } catch (_) {}
 
-      // Resolve actionable container for dual dispatch. A heading, label or plain
-      // text node is NOT clickable on its own: use its interactive ancestor, or
-      // refuse the click so the planner can pick a real control instead of
-      // clicking dead text at coordinates.
-      const clickableAncestor = safeClosest(bestMatch, 'div[role="button"], button, a, [role="link"], div[role="row"], div[role="listitem"], [role="gridcell"][tabindex], [tabindex="0"]');
+      // Resolve the actionable container without dispatching any events. A
+      // heading, label or plain text node is not clickable by itself: use an
+      // interactive ancestor or refuse so the planner can choose a real control.
+      const selectionControlSelector = '[role="checkbox"], [role="menuitemcheckbox"], [role="radio"], [role="radio button"], [role="menuitemradio"], [role="switch"], input[type="checkbox"], input[type="radio"], [aria-checked], [aria-pressed], [aria-selected]:not([role="tab"])';
+      if (opts.avoidSelectionControls) {
+        const selectionAncestor = safeClosest(bestMatch, selectionControlSelector);
+        if (selectionAncestor) {
+          const role = safeGetAttr(selectionAncestor, 'role').toLowerCase();
+          const inputType = safeGetAttr(selectionAncestor, 'type').toLowerCase();
+          return {
+            found: false,
+            highestScore,
+            reason: 'TARGET_ROLE_MISMATCH',
+            role: role || inputType || 'checkbox',
+            candidate: (safeGetAttr(selectionAncestor, 'aria-label') || selectionAncestor.innerText || '').slice(0, 80)
+          };
+        }
+      }
+          const clickableAncestor = safeClosest(bestMatch, 'div[role="button"], button, a, [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="checkbox"], [role="menuitemcheckbox"], [role="radio"], [role="radio button"], [role="menuitemradio"], [role="switch"], input[type="checkbox"], input[type="radio"], div[role="row"], div[role="listitem"], [role="gridcell"][tabindex], [tabindex="0"]');
       const isInteractiveTarget = (el) => {
         if (!el || !el.tagName) return false;
         const tagName = el.tagName;
@@ -598,7 +654,9 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         return tagName === 'BUTTON' || tagName === 'A' || tagName === 'INPUT' ||
           tagName === 'SELECT' || tagName === 'TEXTAREA' ||
           elRole === 'button' || elRole === 'link' || elRole === 'tab' ||
-          elRole === 'menuitem' || elRole === 'option' || elRole === 'checkbox' ||
+          elRole === 'menuitem' || elRole === 'menuitemcheckbox' || elRole === 'menuitemradio' ||
+          elRole === 'option' || elRole === 'checkbox' || elRole === 'radio' ||
+          elRole === 'radio button' || elRole === 'switch' ||
           el.hasAttribute('tabindex') || el.onclick != null ||
           window.getComputedStyle(el).cursor === 'pointer';
       };
@@ -611,6 +669,20 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
           highestScore,
           reason: 'NON_INTERACTIVE_TARGET',
           candidate: (safeGetAttr(bestMatch, 'aria-label') || bestMatch.innerText || bestMatch.tagName || '').slice(0, 40)
+        };
+      }
+      const actionableRole = safeGetAttr(actionableTarget, 'role').toLowerCase() ||
+        (actionableTarget.tagName === 'A' ? 'link' : actionableTarget.tagName === 'BUTTON' ? 'button' : 'generic');
+      const actionableInputType = safeGetAttr(actionableTarget, 'type').toLowerCase();
+      const targetIsSelectionControl = ['checkbox', 'menuitemcheckbox', 'radio', 'radio button', 'menuitemradio', 'switch'].includes(actionableRole) ||
+        (actionableTarget.tagName === 'INPUT' && ['checkbox', 'radio'].includes(actionableInputType));
+      if (opts.avoidSelectionControls && targetIsSelectionControl) {
+        return {
+          found: false,
+          highestScore,
+          reason: 'TARGET_ROLE_MISMATCH',
+          role: actionableRole || actionableInputType || 'checkbox',
+          candidate: (safeGetAttr(actionableTarget, 'aria-label') || actionableTarget.innerText || '').slice(0, 80)
         };
       }
       const clickableContainer = actionableTarget;
@@ -631,9 +703,10 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         }
       } catch (_) {}
       const dims = Math.round(targetRect.width) + ' × ' + Math.round(targetRect.height);
-      const role = safeGetAttr(bestMatch, 'role') || (
+      const leafRole = safeGetAttr(bestMatch, 'role') || (
         bestMatch.tagName ? bestMatch.tagName.toLowerCase() : 'generic'
       );
+      const role = actionableRole;
 
       // Render Clean Target Focus Reticle
       try {
@@ -671,25 +744,6 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         }, 2200);
       } catch (_) {}
 
-      // Dispatch in-page pointer & mouse event sequence across both leaf and container
-      try {
-        const evOpts = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, screenX: x, screenY: y, button: 0, buttons: 1 };
-        bestMatch.dispatchEvent(new PointerEvent('pointerdown', { ...evOpts, pointerId: 1, pointerType: 'mouse' }));
-        bestMatch.dispatchEvent(new MouseEvent('mousedown', evOpts));
-        if (bestMatch.focus) bestMatch.focus();
-        bestMatch.dispatchEvent(new PointerEvent('pointerup', { ...evOpts, buttons: 0 }));
-        bestMatch.dispatchEvent(new MouseEvent('mouseup', { ...evOpts, buttons: 0 }));
-        bestMatch.dispatchEvent(new MouseEvent('click', { ...evOpts, buttons: 0 }));
-
-        if (clickableContainer && clickableContainer !== bestMatch) {
-          clickableContainer.dispatchEvent(new PointerEvent('pointerdown', { ...evOpts, pointerId: 1, pointerType: 'mouse' }));
-          clickableContainer.dispatchEvent(new MouseEvent('mousedown', evOpts));
-          clickableContainer.dispatchEvent(new PointerEvent('pointerup', { ...evOpts, buttons: 0 }));
-          clickableContainer.dispatchEvent(new MouseEvent('mouseup', { ...evOpts, buttons: 0 }));
-          try { clickableContainer.click(); } catch (_) {}
-        }
-      } catch (_) {}
-
       return {
         found: true,
         x,
@@ -697,9 +751,13 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         width: Math.round(targetRect.width),
         height: Math.round(targetRect.height),
         tag: bestMatch.tagName.toLowerCase(),
+        actionTag: clickableContainer.tagName.toLowerCase(),
         classes: rawClasses,
         dimensions: dims,
-        role: role,
+        role,
+        actionRole: role,
+        leafRole,
+        inputType: actionableInputType,
         name: label,
         highestScore,
         intentMatched: activeIntent

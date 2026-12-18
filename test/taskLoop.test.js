@@ -83,6 +83,132 @@ async function runTests() {
     assert.ok(completions[0]?.message.includes('What would you like me to do next?'));
     assert.strictEqual(taskUpdates.at(-1)[0].status, 'completed', 'Verified completed tasks should be marked completed in the UI');
 
+    // A model's completion flag on the same turn as a click is not enough,
+    // even when the click reports a visible change or came from coordinates.
+    // Re-observe the page so a selected card cannot be mistaken for an opened item.
+    const clickReplanRuntime = createRuntime(path.join(tempRoot, 'click-replan'));
+    runtimes.push(clickReplanRuntime);
+    let clickReplanCalls = 0;
+    let clickReplanActions = 0;
+    const clickReplanCompletions = [];
+    clickReplanRuntime.executeIntent = async () => {
+      clickReplanActions++;
+      return { success: true, verified: true, visualGrounding: true, role: 'button' };
+    };
+    clickReplanRuntime.getActivePageContext = async () => ({
+      url: 'https://canva.example/projects',
+      title: 'Canva',
+      headings: ['All projects'],
+      pageText: 'All projects. DECEMBER. 1 selected.',
+      buttons: [],
+      scene: []
+    });
+    clickReplanRuntime.on('feedback', (event) => {
+      if (event && event.isCompletion) clickReplanCompletions.push(event);
+    });
+    clickReplanRuntime.model = {
+      toolRegistry: clickReplanRuntime.toolRegistry,
+      async planActions() {
+        clickReplanCalls++;
+        if (clickReplanCalls === 1) {
+          return {
+            thought: 'Open the DECEMBER project.',
+            response: 'The DECEMBER project is open.',
+            actions: [{ type: 'CLICK_SELECTOR', params: { target: 'DECEMBER' } }],
+            goalAccomplished: true
+          };
+        }
+        return {
+          thought: 'DECEMBER is still selected in All projects, not open.',
+          response: 'I can see DECEMBER is still selected in All projects, not open. What should I do next?',
+          awaitingUser: true,
+          actions: [],
+          goalAccomplished: false
+        };
+      }
+    };
+
+    await clickReplanRuntime.processCommand('Open the DECEMBER project in Canva', 'text');
+    assert.strictEqual(clickReplanActions, 1);
+    assert.strictEqual(clickReplanCalls, 2, 'Do not accept same-plan completion after a click; re-observe first');
+    assert.ok(clickReplanCompletions[0]?.message.includes('still selected in the project library'));
+
+    const coordinateReplanRuntime = createRuntime(path.join(tempRoot, 'coordinate-replan'));
+    runtimes.push(coordinateReplanRuntime);
+    let coordinatePlanCalls = 0;
+    const coordinateCompletions = [];
+    coordinateReplanRuntime.executeIntent = async () => ({ success: true, verified: true });
+    coordinateReplanRuntime.getActivePageContext = async () => ({
+      url: 'https://canva.example/projects',
+      title: 'Canva',
+      headings: ['All projects'],
+      pageText: 'All projects. DECEMBER. 1 selected.',
+      buttons: [],
+      scene: []
+    });
+    coordinateReplanRuntime.on('feedback', (event) => {
+      if (event && event.isCompletion) coordinateCompletions.push(event);
+    });
+    coordinateReplanRuntime.model = {
+      toolRegistry: coordinateReplanRuntime.toolRegistry,
+      async planActions() {
+        coordinatePlanCalls++;
+        if (coordinatePlanCalls === 1) {
+          return {
+            thought: 'Open the first project.',
+            actions: [{ type: 'CLICK_COORDINATE', params: { x: 320, y: 240 } }],
+            goalAccomplished: true
+          };
+        }
+        return {
+          thought: 'The project view is open.',
+          response: 'The project is open in the editor.',
+          actions: [],
+          goalAccomplished: true
+        };
+      }
+    };
+
+    await coordinateReplanRuntime.processCommand('Open the first project in Canva', 'text');
+    assert.strictEqual(coordinatePlanCalls, 2, 'Coordinate clicks also require a post-action observation before completion');
+    assert.ok(coordinateCompletions[0]?.message.includes('still selected in the project library'), 'Visible selection state overrides a post-click completion claim');
+
+    const selectedCompletionRuntime = createRuntime(path.join(tempRoot, 'selected-completion'));
+    runtimes.push(selectedCompletionRuntime);
+    const selectedCompletions = [];
+    selectedCompletionRuntime.getActivePageContext = async () => ({
+      url: 'https://canva.example/projects',
+      title: 'Canva',
+      headings: ['All projects'],
+      pageText: 'All projects. DECEMBER.',
+      buttons: [],
+      scene: [{
+        tag: 'checkbox',
+        role: 'checkbox',
+        label: 'DECEMBER',
+        selectionControl: true,
+        selectionState: 'checked=true'
+      }]
+    });
+    selectedCompletionRuntime.on('feedback', (event) => {
+      if (event && event.isCompletion) selectedCompletions.push(event);
+    });
+    selectedCompletionRuntime.model = {
+      toolRegistry: selectedCompletionRuntime.toolRegistry,
+      async planActions() {
+        return {
+          thought: 'The project is open.',
+          response: 'DECEMBER is open in the editor.',
+          actions: [],
+          goalAccomplished: true
+        };
+      }
+    };
+
+    await selectedCompletionRuntime.processCommand('Open the DECEMBER project in Canva', 'text');
+    assert.ok(selectedCompletions[0]?.message.includes('still selected in the project library'));
+    assert.strictEqual(selectedCompletions[0]?.level, 'warning', 'A visible selected-card state must override a planner completion claim');
+
     const initialHandoffRuntime = createRuntime(path.join(tempRoot, 'initial-handoff'));
     runtimes.push(initialHandoffRuntime);
     let initialHandoffActions = 0;
