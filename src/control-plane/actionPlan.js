@@ -105,8 +105,59 @@ function normalizeAction(action) {
   if (action.args || Object.keys(params).length > 0) {
     result.args = { ...params, ...(action.args || {}) };
   }
+  // Preserve native function-call metadata so the runtime can pair every
+  // assistant tool call with exactly one role:"tool" result on the next turn.
+  for (const key of ['id', 'toolCallId', 'parseError', 'rawArguments']) {
+    if (action[key] !== undefined) result[key] = action[key];
+  }
   if (action.name) result.name = action.name;
   return result;
+}
+
+function planFromToolCalls(message = {}) {
+  const rawCalls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
+  if (!rawCalls.length) return null;
+
+  const toolCalls = rawCalls.map((call, index) => ({
+    ...call,
+    id: String(call?.id || `call_adion_${Date.now().toString(36)}_${index}`),
+    type: call?.type || 'function'
+  }));
+  const actions = toolCalls.map((call) => {
+    const fn = call.function && typeof call.function === 'object' ? call.function : {};
+    const rawArguments = typeof fn.arguments === 'string' ? fn.arguments : '{}';
+    let params = {};
+    let parseError = false;
+    try {
+      const parsed = JSON.parse(rawArguments);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Tool arguments must be a JSON object');
+      params = parsed;
+    } catch (_) {
+      parseError = true;
+    }
+    const action = normalizeAction({
+      type: fn.name,
+      params,
+      id: call.id,
+      toolCallId: call.id,
+      parseError,
+      rawArguments
+    });
+    return action;
+  }).filter(Boolean);
+
+  return normalizePlan({
+    thought: typeof message.content === 'string' && message.content.trim()
+      ? message.content.trim()
+      : 'Executing requested tool calls.',
+    actions,
+    goalAccomplished: false,
+    assistantMessage: {
+      role: 'assistant',
+      content: message.content == null ? null : message.content,
+      tool_calls: toolCalls
+    }
+  });
 }
 
 function normalizePlan(parsed) {
@@ -193,5 +244,6 @@ module.exports = {
   repairTruncatedJSON,
   normalizeAction,
   normalizePlan,
+  planFromToolCalls,
   parsePlanResponse
 };

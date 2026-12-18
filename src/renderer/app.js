@@ -45,6 +45,16 @@ document.addEventListener('DOMContentLoaded', () => {
   const settingDiagnosticLogging = document.getElementById('settingDiagnosticLogging');
   const settingVoiceTts = document.getElementById('settingVoiceTts');
   const settingPreferLocalStt = document.getElementById('settingPreferLocalStt');
+  const settingUseSavedMemories = document.getElementById('settingUseSavedMemories');
+  const savedMemoryType = document.getElementById('savedMemoryType');
+  const savedMemoryInput = document.getElementById('savedMemoryInput');
+  const savedMemoryCharCount = document.getElementById('savedMemoryCharCount');
+  const savedMemoryStatus = document.getElementById('savedMemoryStatus');
+  const savedMemoryCount = document.getElementById('savedMemoryCount');
+  const savedMemoriesList = document.getElementById('savedMemoriesList');
+  const btnSaveMemory = document.getElementById('btnSaveMemory');
+  const btnCancelSavedMemoryEdit = document.getElementById('btnCancelSavedMemoryEdit');
+  const btnClearSavedMemories = document.getElementById('btnClearSavedMemories');
 
   // Optional spoken replies (opt-in). Uses the Web Speech controller when present.
   const voiceTts = (window.AdionTTS && typeof window.AdionTTS.createTTSController === 'function')
@@ -631,6 +641,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (settingDiagnosticLogging) settingDiagnosticLogging.checked = settings.diagnosticLogging !== false;
     if (settingVoiceTts) settingVoiceTts.checked = Boolean(voiceTts && voiceTts.isEnabled());
     if (settingPreferLocalStt) settingPreferLocalStt.checked = Boolean(settings.preferLocalStt);
+    if (settingUseSavedMemories) settingUseSavedMemories.checked = settings.useSavedMemories === true;
+    if (savedMemoryStatus) setSavedMemoryStatus('');
+    await refreshSavedMemories();
     settingsModal.classList.add('show');
     updateOverlayState();
   });
@@ -705,6 +718,191 @@ document.addEventListener('DOMContentLoaded', () => {
       const on = settingPreferLocalStt.checked;
       await window.adionAPI.updateSetting('preferLocalStt', on);
       showAdionToast(on ? 'On-device speech-to-text preferred (local Whisper server)' : 'Cloud speech-to-text preferred', 'info');
+    });
+  }
+
+  let savedMemoryItems = [];
+  let editingSavedMemoryId = '';
+
+  function setSavedMemoryStatus(message, kind = 'info') {
+    if (!savedMemoryStatus) return;
+    savedMemoryStatus.textContent = message || '';
+    savedMemoryStatus.classList.toggle('is-error', kind === 'error');
+    savedMemoryStatus.classList.toggle('is-success', kind === 'success');
+  }
+
+  function updateSavedMemoryCharCount() {
+    if (savedMemoryCharCount) {
+      const length = savedMemoryInput ? savedMemoryInput.value.length : 0;
+      savedMemoryCharCount.textContent = `${length} / 600`;
+    }
+  }
+
+  function resetSavedMemoryEditor() {
+    editingSavedMemoryId = '';
+    if (savedMemoryInput) savedMemoryInput.value = '';
+    if (savedMemoryType) savedMemoryType.value = 'fact';
+    if (btnSaveMemory) btnSaveMemory.textContent = 'Save memory';
+    if (btnCancelSavedMemoryEdit) btnCancelSavedMemoryEdit.hidden = true;
+    updateSavedMemoryCharCount();
+  }
+
+  function renderSavedMemories(items) {
+    savedMemoryItems = Array.isArray(items) ? items.slice() : [];
+    if (savedMemoryCount) savedMemoryCount.textContent = `${savedMemoryItems.length} / 100 memories`;
+    if (btnClearSavedMemories) btnClearSavedMemories.hidden = savedMemoryItems.length === 0;
+    if (!savedMemoriesList) return;
+
+    savedMemoriesList.replaceChildren();
+    if (savedMemoryItems.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'saved-memory-empty';
+      empty.textContent = 'No saved memories yet.';
+      savedMemoriesList.appendChild(empty);
+      return;
+    }
+
+    for (const memory of savedMemoryItems) {
+      const item = document.createElement('li');
+      item.className = 'saved-memory-item';
+
+      const content = document.createElement('div');
+      content.className = 'saved-memory-item-content';
+      const label = document.createElement('span');
+      label.className = 'saved-memory-kind';
+      label.textContent = memory.type === 'preference' ? 'Preference' : 'Fact';
+      const text = document.createElement('p');
+      text.className = 'saved-memory-text';
+      text.textContent = String(memory.text || '');
+      content.append(label, text);
+
+      const actions = document.createElement('div');
+      actions.className = 'saved-memory-item-actions';
+      const editButton = document.createElement('button');
+      editButton.type = 'button';
+      editButton.className = 'btn-sm btn-secondary';
+      editButton.textContent = 'Edit';
+      editButton.setAttribute('aria-label', `Edit saved ${memory.type === 'preference' ? 'preference' : 'fact'}`);
+      editButton.addEventListener('click', () => {
+        editingSavedMemoryId = memory.id;
+        if (savedMemoryType) savedMemoryType.value = memory.type === 'preference' ? 'preference' : 'fact';
+        if (savedMemoryInput) {
+          savedMemoryInput.value = String(memory.text || '');
+          savedMemoryInput.focus();
+        }
+        if (btnSaveMemory) btnSaveMemory.textContent = 'Update memory';
+        if (btnCancelSavedMemoryEdit) btnCancelSavedMemoryEdit.hidden = false;
+        updateSavedMemoryCharCount();
+        setSavedMemoryStatus('Editing saved memory.');
+      });
+      const deleteButton = document.createElement('button');
+      deleteButton.type = 'button';
+      deleteButton.className = 'btn-sm btn-danger';
+      deleteButton.textContent = 'Delete';
+      deleteButton.setAttribute('aria-label', `Delete saved ${memory.type === 'preference' ? 'preference' : 'fact'}`);
+      deleteButton.addEventListener('click', async () => {
+        try {
+          const result = await window.adionAPI.memories.delete(memory.id);
+          if (!result || !result.success) {
+            setSavedMemoryStatus(result?.error || 'Could not delete that memory.', 'error');
+            return;
+          }
+          if (editingSavedMemoryId === memory.id) resetSavedMemoryEditor();
+          renderSavedMemories(result.memories);
+          setSavedMemoryStatus('Memory deleted.', 'success');
+        } catch (err) {
+          setSavedMemoryStatus(err.message || 'Could not delete that memory.', 'error');
+        }
+      });
+      actions.append(editButton, deleteButton);
+      item.append(content, actions);
+      savedMemoriesList.appendChild(item);
+    }
+  }
+
+  async function refreshSavedMemories() {
+    if (!window.adionAPI || !window.adionAPI.memories || typeof window.adionAPI.memories.list !== 'function') {
+      renderSavedMemories([]);
+      setSavedMemoryStatus('Saved memory controls are unavailable in this build.', 'error');
+      return;
+    }
+    try {
+      renderSavedMemories(await window.adionAPI.memories.list());
+    } catch (err) {
+      renderSavedMemories([]);
+      setSavedMemoryStatus(err.message || 'Could not load saved memories.', 'error');
+    }
+  }
+
+  if (savedMemoryInput) savedMemoryInput.addEventListener('input', updateSavedMemoryCharCount);
+
+  if (settingUseSavedMemories) {
+    settingUseSavedMemories.addEventListener('change', async () => {
+      const enabled = settingUseSavedMemories.checked;
+      try {
+        await window.adionAPI.updateSetting('useSavedMemories', enabled);
+        showAdionToast(
+          enabled ? 'Saved memories will be included in Ask Jarvis prompts.' : 'Saved memories are excluded from Ask Jarvis prompts.',
+          enabled ? 'success' : 'info'
+        );
+      } catch (err) {
+        settingUseSavedMemories.checked = !enabled;
+        showAdionToast(err.message || 'Could not update saved memory preference.', 'alert');
+      }
+    });
+  }
+
+  if (btnSaveMemory) {
+    btnSaveMemory.addEventListener('click', async () => {
+      const isEditing = Boolean(editingSavedMemoryId);
+      const memory = {
+        text: savedMemoryInput ? savedMemoryInput.value : '',
+        type: savedMemoryType ? savedMemoryType.value : 'fact'
+      };
+      if (isEditing) memory.id = editingSavedMemoryId;
+      btnSaveMemory.disabled = true;
+      try {
+        const result = await window.adionAPI.memories.save(memory);
+        if (!result || !result.success) {
+          setSavedMemoryStatus(result?.error || 'Could not save that memory.', 'error');
+          return;
+        }
+        renderSavedMemories(result.memories);
+        resetSavedMemoryEditor();
+        setSavedMemoryStatus(isEditing ? 'Memory updated.' : 'Memory saved.', 'success');
+      } catch (err) {
+        setSavedMemoryStatus(err.message || 'Could not save that memory.', 'error');
+      } finally {
+        btnSaveMemory.disabled = false;
+      }
+    });
+  }
+
+  if (btnCancelSavedMemoryEdit) {
+    btnCancelSavedMemoryEdit.addEventListener('click', () => {
+      resetSavedMemoryEditor();
+      setSavedMemoryStatus('Edit cancelled.');
+    });
+  }
+
+  if (btnClearSavedMemories) {
+    btnClearSavedMemories.addEventListener('click', async () => {
+      if (savedMemoryItems.length === 0 || !window.confirm('Delete all saved assistant memories? This cannot be undone.')) return;
+      btnClearSavedMemories.disabled = true;
+      try {
+        const result = await window.adionAPI.memories.clear();
+        if (!result || !result.success) {
+          setSavedMemoryStatus(result?.error || 'Could not clear saved memories.', 'error');
+          return;
+        }
+        resetSavedMemoryEditor();
+        renderSavedMemories(result.memories);
+        setSavedMemoryStatus(`${result.count} ${result.count === 1 ? 'memory' : 'memories'} deleted.`, 'success');
+      } catch (err) {
+        setSavedMemoryStatus(err.message || 'Could not clear saved memories.', 'error');
+      } finally {
+        btnClearSavedMemories.disabled = false;
+      }
     });
   }
 

@@ -6,6 +6,14 @@ const STTEngine = require('./sttEngine');
 const ModelClient = require('./modelClient');
 const SessionManager = require('./sessionManager');
 const AnySearchClient = require('./anySearchClient');
+const { UnifiedToolRegistry } = require('./toolRegistry');
+const {
+  ROUTES,
+  ROUTE_DESCRIPTIONS,
+  isExplicitMemoryRequest,
+  resolveCapabilityRoute,
+  buildCapabilityManifest
+} = require('./capabilityRouter');
 const config = require('./config');
 const {
   buildSearchQuery,
@@ -16,6 +24,7 @@ const {
 } = require('./anySearchPolicy');
 const { buildDOMGroundingScript, detectSemanticCluster } = require('./universalGrounder');
 const { scoreTokenOverlap } = require('./tokenMatch');
+const { normalizeSavedMemoriesForPrompt } = require('../shared/savedMemories');
 const {
   waitForDOMCondition,
   waitForDOMSettled,
@@ -40,6 +49,25 @@ const { createSettleWatcher } = require('./settleWatcher');
 const JarvisSession = require('./jarvisSession');
 const SkillManager = require('./skills/skillManager');
 
+// Only expose functions that have a concrete AgentRuntime dispatch case. The
+// catalog also contains future/IPC-only entries; those must not appear as
+// callable model tools until this runtime can safely execute them.
+const ROUTABLE_TOOL_NAMES = new Set([
+  'NAVIGATE', 'NEW_TAB', 'CLOSE_TAB', 'SWITCH_TAB', 'RELOAD', 'GO_BACK', 'GO_FORWARD',
+  'SCROLL', 'CLICK_COORDINATE', 'CLICK_SELECTOR', 'INPUT_TEXT', 'CAPTURE_VIEWPORT',
+  'PLAY_VIDEO_FROM_THUMBNAIL', 'TOGGLE_DEVTOOLS', 'DEVTOOLS_SWITCH_PANEL', 'FOCUS_PAGE',
+  'FOCUS_DEVTOOLS', 'OPEN_SETTINGS', 'OPEN_BOOKMARKS', 'OPEN_HISTORY', 'TOGGLE_BOOKMARK',
+  'OPEN_DASHBOARD', 'SHOW_METRICS_OVERLAY', 'MODIFY_DOM', 'INSPECT_ELEMENT', 'TERMINAL_EXEC',
+  'OPEN_APP', 'PC_CLICK', 'PC_MOVE', 'PC_TYPE', 'PC_PRESS', 'PC_READ', 'SYSTEM_VOLUME',
+  'DESKTOP_SCREENSHOT', 'RESEARCH_TOPIC', 'COMPARE_PRICES', 'THEME_SET', 'THEME_TOGGLE',
+  'ANALYZE_IMAGES', 'WAIT_FOR_ELEMENT', 'WHATSAPP_SEND', 'WHATSAPP_CHAT_SEND',
+  'WHATSAPP_UNREAD_CLICK', 'PAGE_ANALYSIS_OR_QA'
+]);
+const LOCAL_COMPUTER_TOOL_NAMES = new Set([
+  'TERMINAL_EXEC', 'OPEN_APP', 'PC_CLICK', 'PC_MOVE', 'PC_TYPE', 'PC_PRESS', 'PC_READ',
+  'SYSTEM_VOLUME', 'DESKTOP_SCREENSHOT'
+]);
+
 class AgentRuntime extends EventEmitter {
   constructor(tabManager, cdpBridge, contextEngine, visionGrounder, securityVault, sessionManager = null, terminalBridge = null) {
     super();
@@ -54,8 +82,12 @@ class AgentRuntime extends EventEmitter {
     this.stt = new STTEngine();
     this.ensureLocalStt = null; // Wired by main process to the bundled offline Whisper server.
     this.model = new ModelClient();
+    this.toolRegistry = this.model.toolRegistry || new UnifiedToolRegistry();
+    this.model.toolRegistry = this.toolRegistry;
     this.anySearchClient = new AnySearchClient({ apiKey: config.anySearchApiKey });
     this.isAnySearchEnabled = () => false; // ControlPlane enables this only after explicit user opt-in.
+    this.isSavedMemoryEnabled = () => false; // User-saved memory is opt-in and scoped to Ask Jarvis chat.
+    this.savedMemoryProvider = () => [];
     this.skillManager = new SkillManager(this);
     this.skillManager.init();
     this.activeSkill = null;
@@ -136,6 +168,38 @@ class AgentRuntime extends EventEmitter {
 
   get modelClient() {
     return this.model;
+  }
+
+  getToolRegistry() {
+    const candidate = this.model?.toolRegistry;
+    return candidate && typeof candidate.validate === 'function' && typeof candidate.toOpenAITools === 'function'
+      ? candidate
+      : this.toolRegistry;
+  }
+
+  getNativeToolDefinitions(options = {}) {
+    return this.getToolRegistry().toOpenAITools()
+      .filter((tool) => ROUTABLE_TOOL_NAMES.has(tool.function?.name))
+      .filter((tool) => options.allowLocalComputer === true || !LOCAL_COMPUTER_TOOL_NAMES.has(tool.function?.name));
+  }
+
+  getCapabilityManifest() {
+    let terminalConnected = false;
+    try { terminalConnected = this.terminalBridge?.getStatus?.().connected === true; } catch (_) {}
+    return buildCapabilityManifest({
+      browserAvailable: Boolean(this.tabManager),
+      browserReady: Boolean(this.tabManager?.getActiveTab?.()),
+      webResearchEnabled: this.isWebResearchEnabled(),
+      terminalAvailable: Boolean(this.terminalBridge),
+      terminalConnected,
+      desktopAvailable: Boolean(this.pcEngine),
+      sessionMemoryAvailable: Boolean(this.sessionManager)
+    }).map((capability) => ({ ...capability, routeDescription: ROUTE_DESCRIPTIONS[
+      capability.id === 'browser' ? ROUTES.BROWSER
+        : capability.id === 'web-research' ? ROUTES.RESEARCH
+          : capability.id === 'terminal' || capability.id === 'desktop' ? ROUTES.COMPUTER
+            : ROUTES.MEMORY
+    ] }));
   }
 
   setState(newState, metadata = {}) {
@@ -1228,6 +1292,30 @@ class AgentRuntime extends EventEmitter {
       }
     }
 
+    // Explicit conversation-history recall stays local. It does not collect
+    // the active page, call the model, or enter the AnySearch path.
+    if (!isComputerUse && isExplicitMemoryRequest(exactPrompt)) {
+      const historyText = this.sessionManager?.buildHistoryContext?.(exactPrompt, { maxTurns: 20, maxChars: 4500 }) || '';
+      const memoryReply = historyText
+        ? `Here is the relevant conversation history I can recall locally:\n\n${historyText}`
+        : 'I do not have matching conversation history saved in this session yet.';
+      this.emit('capability-route', { route: ROUTES.MEMORY, description: ROUTE_DESCRIPTIONS[ROUTES.MEMORY] });
+      this.emit('feedback', { message: memoryReply, level: 'info', isCompletion: true });
+      this.emit('adion-notification', { type: 'info', message: 'Local conversation history recalled.' });
+      this.sessionManager?.recordInteraction?.({
+        source,
+        rawPrompt: exactPrompt,
+        transcription: text,
+        pageContext: { localMemoryOnly: true },
+        modelResponse: { actions: [] },
+        status: 'success',
+        feedback: memoryReply
+      });
+      this.jarvisSession?.addTurn?.(exactPrompt, memoryReply, { localMemoryOnly: true });
+      this.setState(AgentState.IDLE);
+      return;
+    }
+
     if (isComputerUse && !matchedSkill) {
       plannedText = text.replace(/^(?:\/pc_use\s+|\/pc\s+|\/computer\s+|\/workspace\s+|run\s+on\s+(?:pc|computer|workspace)\s+|on\s+(?:my\s+)?(?:pc|computer|workspace)\s*)/i, '').trim();
       if (!plannedText) plannedText = 'inspect current directory and system status';
@@ -1244,7 +1332,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     // Fast Utterance Classification & Zero-Latency Dismiss (adapted from companion/src/guide/voice.js)
-    const { classifyUtterance } = require('./voiceClassifier');
+    const { classifyUtterance, isAmbiguousOrIncomplete } = require('./voiceClassifier');
     const utterance = classifyUtterance(text);
     if (utterance.kind === 'dismiss') {
       console.log(`[AgentRuntime] Dismiss/cancel recognized: "${text}". Stopping active tasks.`);
@@ -1254,13 +1342,61 @@ class AgentRuntime extends EventEmitter {
       this.setState(AgentState.IDLE);
       return;
     }
+    if (source === 'voice' && isAmbiguousOrIncomplete(text)) {
+      this.emit('feedback', { message: 'I did not catch a complete request. Please repeat the full command.', level: 'info', isCompletion: true });
+      this.setState(AgentState.IDLE);
+      return;
+    }
 
-    const useAnySearch = researchCandidate && !isComputerUse;
+    let capabilityRoute = isComputerUse ? ROUTES.COMPUTER : ROUTES.ASSISTANT;
+    if (isComputerUse) {
+      this.emit('capability-route', { route: capabilityRoute, description: ROUTE_DESCRIPTIONS[capabilityRoute] });
+    }
+    let useAnySearch = false;
     let webSearchContext = '';
     let searchAttempted = false;
     let activeTab = null;
     let pageContext = {};
     let executedPlan = null;
+    let savedMemories = [];
+    const toolMessages = [];
+    const getPlannerOptions = () => ({
+      nativeTools: true,
+      tools: this.getNativeToolDefinitions({ allowLocalComputer: Boolean(isComputerUse) }),
+      toolMessages: toolMessages.map((message) => ({ ...message })),
+      ...(savedMemories.length > 0 ? { savedMemories } : {})
+    });
+    const appendAssistantToolCalls = (plan) => {
+      const message = plan?.assistantMessage;
+      if (!message || !Array.isArray(message.tool_calls) || message.tool_calls.length === 0) return new Set();
+      const assistantMessage = {
+        role: 'assistant',
+        content: message.content == null ? null : message.content,
+        tool_calls: message.tool_calls.map((call) => ({ ...call }))
+      };
+      toolMessages.push(assistantMessage);
+      return new Set(assistantMessage.tool_calls.map((call) => String(call.id || '')).filter(Boolean));
+    };
+    const appendToolResult = (action, result, handledIds) => {
+      const id = String(action?.toolCallId || action?.id || '');
+      if (!id || (handledIds && handledIds.has(id))) return;
+      if (handledIds) handledIds.add(id);
+      const status = UnifiedToolRegistry.classifyOutcome(result || {});
+      const safeResult = { status, success: result?.success !== false };
+      for (const key of ['reason', 'error', 'message', 'answer', 'url', 'report', 'verified', 'exitCode', 'durationMs', 'count']) {
+        if (result?.[key] !== undefined) safeResult[key] = typeof result[key] === 'string' ? result[key].slice(0, 1200) : result[key];
+      }
+      for (const key of ['stdout', 'stderr', 'text', 'details']) {
+        if (result?.[key] !== undefined) safeResult[key] = String(result[key]).slice(0, 2500);
+      }
+      if (Array.isArray(result?.files)) safeResult.files = result.files.slice(0, 20).map((file) => String(file).slice(0, 300));
+      toolMessages.push({
+        role: 'tool',
+        tool_call_id: id,
+        name: String(action?.type || action?.name || 'UNKNOWN').toUpperCase(),
+        content: JSON.stringify(safeResult)
+      });
+    };
 
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
@@ -1334,6 +1470,20 @@ class AgentRuntime extends EventEmitter {
         } catch (_) {}
       }
 
+      if (!isComputerUse) {
+        capabilityRoute = resolveCapabilityRoute(text, {
+          source,
+          anySearchEnabled: researchCandidate,
+          isComputerUse,
+          pageContext
+        });
+        useAnySearch = capabilityRoute === ROUTES.RESEARCH;
+        this.emit('capability-route', {
+          route: capabilityRoute,
+          description: ROUTE_DESCRIPTIONS[capabilityRoute]
+        });
+      }
+
       // 2. Retrieve conversation history - unified Jarvis session (200k context) & SessionManager
       let conversationHistory = [];
       if (this.jarvisSession && this.jarvisSession.conversationHistory && this.jarvisSession.conversationHistory.length > 0) {
@@ -1352,6 +1502,19 @@ class AgentRuntime extends EventEmitter {
           agent: item.feedback || item.response?.feedback || item.response?.response || '',
           status: item.response?.status || item.status || 'success'
         })).filter(h => h.user && h.user.trim().length > 0);
+      }
+
+      // Saved memories are opt-in and only accompany Ask Jarvis chat requests.
+      // Keep them out of pageContext/session persistence and the AnySearch request.
+      if (source === 'jarvis-chat') {
+        try {
+          if (typeof this.isSavedMemoryEnabled === 'function' && this.isSavedMemoryEnabled() === true &&
+              typeof this.savedMemoryProvider === 'function') {
+            savedMemories = normalizeSavedMemoriesForPrompt(this.savedMemoryProvider());
+          }
+        } catch (err) {
+          console.warn('[AgentRuntime] Saved memory context unavailable:', err.message);
+        }
       }
 
       // Pass recentEntities & lastReferencedFile in pageContext for zero-latency coreference resolution
@@ -1399,7 +1562,7 @@ class AgentRuntime extends EventEmitter {
 
       if (this.model) {
         try {
-          initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory);
+          initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory, getPlannerOptions());
         } catch (err) {
           console.warn('[AgentRuntime] Initial AI Model planning error:', err.message);
           throw err;
@@ -1419,7 +1582,7 @@ class AgentRuntime extends EventEmitter {
         if (webSearchContext) {
           pageContext = { ...pageContext, webSearchContext };
           try {
-            initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory);
+            initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory, getPlannerOptions());
           } catch (err) {
             console.warn('[AgentRuntime] Re-planning with AnySearch context notice:', err.message);
           }
@@ -1441,7 +1604,7 @@ class AgentRuntime extends EventEmitter {
           if (!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) {
             if (this.model && typeof this.model.synthesizeAnswer === 'function') {
               try {
-                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory);
+                feedbackMsg = await this.model.synthesizeAnswer(exactPrompt, pageContext, conversationHistory, { savedMemories });
               } catch (synthErr) {
                 console.warn('[AgentRuntime] Conversational synthesis notice:', synthErr.message);
               }
@@ -1519,6 +1682,7 @@ class AgentRuntime extends EventEmitter {
         }
 
         let currentPlan = initialPlan;
+        let currentToolCallIds = appendAssistantToolCalls(initialPlan);
         let stalledIterations = 0;
 
         while (iteration < maxGoalIterations && !goalAccomplished) {
@@ -1549,6 +1713,8 @@ class AgentRuntime extends EventEmitter {
           let allSubActionsSucceeded = true;
           let skippedDuplicates = 0;
           let turnOutcomeMsg = '';
+          const handledToolCallIds = new Set();
+          let nativeBatchRejected = false;
 
           for (let i = 0; i < actionsInTurn.length; i++) {
             if (runId !== this.goalRunId) {
@@ -1564,10 +1730,18 @@ class AgentRuntime extends EventEmitter {
             const flatParams = {};
             if (act && typeof act === 'object') {
               for (const [key, value] of Object.entries(act)) {
-                if (key !== 'type' && key !== 'params') flatParams[key] = value;
+                if (!['type', 'params', 'id', 'toolCallId', 'parseError', 'rawArguments', 'name', 'args'].includes(key)) {
+                  flatParams[key] = value;
+                }
               }
             }
             const intent = { type: act.type, ...flatParams, ...(act.params || {}), raw: exactPrompt };
+            const actionToolCallId = String(act.toolCallId || act.id || '');
+            const isNativeToolCall = Boolean(act.toolCallId || (actionToolCallId && currentToolCallIds.has(actionToolCallId)));
+            if (isNativeToolCall && nativeBatchRejected) {
+              appendToolResult(act, { success: false, reason: 'Not executed because an earlier tool call in this batch was rejected.' }, handledToolCallIds);
+              continue;
+            }
 
             // Anti-Loop Guard (general): never dispatch an identical click/navigation
             // twice in the same goal run. Repeating it is what made the agent click
@@ -1620,8 +1794,38 @@ class AgentRuntime extends EventEmitter {
               break;
             }
 
-            // Reject incomplete actions before touching the page or the shell.
-            const invalidReason = this.validateIntent(intent);
+            // Reject malformed, unknown, out-of-schema, or unauthorized tool
+            // calls before touching the page, desktop, or shell.
+            let invalidReason = act.parseError
+              ? 'Tool arguments must be a valid JSON object.'
+              : this.validateIntent(intent, { nativeToolCall: isNativeToolCall });
+            if (!invalidReason && isNativeToolCall) {
+              const type = String(act.type || '').toUpperCase();
+              let consentSpec = null;
+              if (type === 'TERMINAL_EXEC') {
+                consentSpec = { kind: 'shell', command: intent.command || intent.cmd };
+              } else if (type === 'CLICK_SELECTOR') {
+                consentSpec = { kind: 'page', label: intent.target || intent.selector || intent.label };
+              } else if (type === 'CLICK_COORDINATE') {
+                const label = intent.target || intent.label;
+                if (!label) invalidReason = 'CLICK_COORDINATE needs a grounded target label before it can be routed.';
+                else consentSpec = { kind: 'page', label };
+              } else if (type === 'INPUT_TEXT') {
+                consentSpec = {
+                  kind: 'page',
+                  fieldName: intent.target || intent.selector || '',
+                  fieldType: intent.fieldType,
+                  text: intent.text,
+                  submit: Boolean(intent.submit || intent.enter)
+                };
+              } else if (type === 'WHATSAPP_SEND' || type === 'WHATSAPP_CHAT_SEND') {
+                consentSpec = { kind: 'page', label: 'send message', text: intent.message || intent.text };
+              }
+              if (!invalidReason && consentSpec) {
+                const consent = evaluateAction(consentSpec, exactPrompt, intent);
+                if (!consent.allowed) invalidReason = consent.message;
+              }
+            }
             if (invalidReason) {
               allSubActionsSucceeded = false;
               turnOutcomeMsg = invalidReason;
@@ -1634,6 +1838,11 @@ class AgentRuntime extends EventEmitter {
               });
               console.warn(`[AgentRuntime Action] Rejected ${act.type}: ${invalidReason}`);
               this.emit('feedback', { message: `Planner action rejected: ${invalidReason}`, level: 'warning' });
+              if (isNativeToolCall) {
+                nativeBatchRejected = true;
+                appendToolResult(act, { success: false, reason: invalidReason }, handledToolCallIds);
+                continue;
+              }
               goalAccomplished = true;
               goalAborted = true;
               finalFeedback = invalidReason;
@@ -1762,7 +1971,7 @@ class AgentRuntime extends EventEmitter {
               break;
             }
             console.log(`[AgentRuntime Action] Dispatching ${act.type} (step ${i + 1}/${actionsInTurn.length})`);
-            const execRes = await this.executeIntent(intent);
+            const execRes = await this.executeIntent(intent, { savedMemories });
             if (runId !== this.goalRunId) return;
             const isSuccess = Boolean(execRes && execRes.success === true);
 
@@ -1809,6 +2018,7 @@ class AgentRuntime extends EventEmitter {
                 ? `${act.type} ${intent.url || intent.target || intent.text || ''}`.trim()
                 : `Failed: ${execRes?.crossQuestion || execRes?.reason || 'action unfulfilled'}`;
             }
+            if (isNativeToolCall) appendToolResult(act, execRes || { success: false, reason: 'Action returned no result.' }, handledToolCallIds);
 
             console.log(`[AgentRuntime Action] ${act.type}` +
               (intent.target ? ` target="${intent.target}"` : '') +
@@ -1835,11 +2045,16 @@ class AgentRuntime extends EventEmitter {
             if (!isSuccess) {
               allSubActionsSucceeded = false;
               turnOutcomeMsg = execRes?.crossQuestion || execRes?.message || execRes?.reason || 'Action did not return a verified result';
-              // Do not let a later action run against the wrong tab or page,
-              // and do not ask the planner to blindly replay a failed step.
+              // Do not let later actions in the same batch run against the
+              // wrong state. Native tool failures are returned to the planner
+              // for a fresh, grounded decision; legacy JSON plans still stop.
+              finalFeedback = `Stopped after ${act.type}: ${turnOutcomeMsg}`;
+              if (isNativeToolCall) {
+                nativeBatchRejected = true;
+                break;
+              }
               goalAccomplished = true;
               goalAborted = true;
-              finalFeedback = `Stopped after ${act.type}: ${turnOutcomeMsg}`;
               break;
             } else if (act.type === 'PAGE_ANALYSIS_OR_QA' && i === actionsInTurn.length - 1) {
               // An answer is the result, not another action to re-plan or replay.
@@ -1866,7 +2081,7 @@ class AgentRuntime extends EventEmitter {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNav = /^(?:(?:kill\s+this\s+tab\s+and\s+)?(?:open|go\s+to|navigate\s+to|visit)\s+[\w\s\-\.\/:#?&=]+(?:please)?[\.\!]?)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
-              if (currentPlan.goalAccomplished || isPureNav || (allTasksDone && !hasSubsequentAction)) {
+              if ((currentPlan.goalAccomplished && !hasSubsequentAction) || isPureNav || (allTasksDone && !hasSubsequentAction)) {
                 goalAccomplished = true;
                 finalFeedback = execRes.message || `Navigation completed for ${intent.url || 'target page'}.`;
               }
@@ -1874,14 +2089,14 @@ class AgentRuntime extends EventEmitter {
               const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
               const isPureNewTab = /^(?:(?:open|create|launch|new)\s+(?:a\s+)?tab(?:\s+for|\s+with|\s+to)?\s*[\w\s\-\.\/:#?&=]*)$/i.test(exactPrompt.trim()) && !hasSubsequentAction;
-              if (currentPlan.goalAccomplished || isPureNewTab || (allTasksDone && !hasSubsequentAction)) {
+              if ((currentPlan.goalAccomplished && !hasSubsequentAction) || isPureNewTab || (allTasksDone && !hasSubsequentAction)) {
                 goalAccomplished = true;
                 finalFeedback = `Opened new tab: ${intent.url || 'target page'}.`;
               }
             } else if (act.type === ActionType.TERMINAL_EXEC && isSuccess && allSubActionsSucceeded && i === actionsInTurn.length - 1) {
               const hasSubsequentAction = /\b(and|then|after|verify|check|run|exec)\b/i.test(exactPrompt);
               const allTasksDone = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
-              if (currentPlan.goalAccomplished || (allTasksDone && !hasSubsequentAction)) {
+              if ((currentPlan.goalAccomplished && !hasSubsequentAction) || (allTasksDone && !hasSubsequentAction)) {
                 goalAccomplished = true;
                 finalFeedback = execRes?.stdout || execRes?.message || `Executed terminal command successfully.`;
               }
@@ -1905,6 +2120,21 @@ class AgentRuntime extends EventEmitter {
                 await _domSleep(isSuccess ? 200 : 100);
               }
             }
+          }
+
+          // OpenAI-compatible providers require one role:"tool" result for
+          // every id in the assistant tool_calls message, including calls that
+          // were skipped by a stop/duplicate/cooldown guard.
+          for (const callId of currentToolCallIds) {
+            if (handledToolCallIds.has(callId)) continue;
+            const call = currentPlan.assistantMessage?.tool_calls?.find((item) => String(item.id || '') === callId);
+            appendToolResult({
+              toolCallId: callId,
+              type: call?.function?.name || 'UNKNOWN'
+            }, {
+              success: false,
+              reason: 'Tool call was not executed because a runtime safety or stop guard intervened.'
+            }, handledToolCallIds);
           }
 
           // Every action was a repeat of an earlier success: stop instead of
@@ -1943,7 +2173,8 @@ class AgentRuntime extends EventEmitter {
           // or if all decomposed subtasks are completed and every action succeeded without pending work
           const hasSubsequentAction = /\b(and|then|after|find|search|look|click|read|summarize|tell|extract|type|fill|buy|check|press)\b/i.test(exactPrompt);
           const allTasksCompleted = activeTasks && activeTasks.length > 0 && activeTasks.every(t => t.status === 'completed');
-          if ((currentPlan.goalAccomplished === true || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded) {
+          const planNeedsFollowup = hasSubsequentAction && actionsInTurn.length === 1;
+          if (((currentPlan.goalAccomplished === true && !planNeedsFollowup) || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded) {
             goalAccomplished = true;
             if (activeTasks && activeTasks.length > 0) {
               activeTasks.forEach(t => { t.status = 'completed'; });
@@ -2044,7 +2275,7 @@ class AgentRuntime extends EventEmitter {
             if (__heartbeat.unref) __heartbeat.unref();
             let nextPlan;
             try {
-              nextPlan = await this.model.planActions(plannedText, livePageContext, augmentedHistory);
+              nextPlan = await this.model.planActions(plannedText, livePageContext, augmentedHistory, getPlannerOptions());
             } finally {
               clearInterval(__heartbeat);
             }
@@ -2079,6 +2310,7 @@ class AgentRuntime extends EventEmitter {
                 break;
               }
               currentPlan = nextPlan;
+              currentToolCallIds = appendAssistantToolCalls(nextPlan);
               replanRetries = 0;
             } else if (this.persistentGoal && replanRetries < 8) {
               // Sustained activity: model returned nothing usable — back off and retry
@@ -2247,9 +2479,16 @@ class AgentRuntime extends EventEmitter {
    * throwing midway through a turn.
    * Returns null when valid, otherwise the reason it cannot run.
    */
-  validateIntent(intent = {}) {
+  validateIntent(intent = {}, options = {}) {
     const type = String(intent.type || '').toUpperCase();
     const has = (value) => value !== undefined && value !== null && String(value).trim() !== '';
+    const registry = this.getToolRegistry();
+    const definition = registry?.get?.(type);
+    if (options.nativeToolCall && !definition) return `Unknown tool: ${type || '(missing name)'}`;
+    if (definition && typeof registry.validate === 'function') {
+      const validation = registry.validate(type, intent);
+      if (!validation.valid) return validation.errors.join('; ');
+    }
 
     switch (type) {
       case ActionType.NAVIGATE:
@@ -2285,7 +2524,7 @@ class AgentRuntime extends EventEmitter {
     }
   }
 
-  async executeIntent(intent) {
+  async executeIntent(intent, options = {}) {
     this.setState(AgentState.EXECUTING_ACTION, { action: intent });
     this.emit('action-started', intent);
 
@@ -2346,7 +2585,9 @@ class AgentRuntime extends EventEmitter {
             const pageContext = await this.getActivePageContext();
             const history = this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : [];
             
-            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history);
+            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history, {
+              savedMemories: Array.isArray(options.savedMemories) ? options.savedMemories : []
+            });
             
             executionResult = { success: true, answer: response, verified: true };
           } catch (err) {

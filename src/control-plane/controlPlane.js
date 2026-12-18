@@ -45,6 +45,8 @@ class ControlPlane {
       this.terminalBridge
     );
     this.runtime.isAnySearchEnabled = () => store.getSetting('anySearchEnabled') === true;
+    this.runtime.isSavedMemoryEnabled = () => store.getSetting('useSavedMemories') === true;
+    this.runtime.savedMemoryProvider = () => store.listMemories();
     this.runtime.terminalBridge = this.terminalBridge;
     this.runtime.multiAgents = this.multiAgents;
     this.runtime.synthesizer = this.synthesizer;
@@ -145,6 +147,10 @@ class ControlPlane {
   bindRuntimeEvents() {
     this.runtime.on('state-change', (data) => {
       this.sendToUI(IPCChannels.AGENT_STATE_CHANGE, data);
+    });
+
+    this.runtime.on('capability-route', (data) => {
+      this.sendToUI(IPCChannels.AGENT_CAPABILITY_ROUTE, data);
     });
 
     this.runtime.on('action-started', (data) => {
@@ -257,6 +263,8 @@ class ControlPlane {
       const result = await this.runtime.processCommand(commandText, 'text');
       return { ...(result || { success: true }), state: this.runtime.state };
     });
+
+    ipcMain.handle(IPCChannels.AGENT_GET_CAPABILITIES, () => this.runtime.getCapabilityManifest());
 
     // Voice stream initiated from microphone HUD
     ipcMain.on(IPCChannels.AGENT_VOICE_STREAM_START, (event, mode) => {

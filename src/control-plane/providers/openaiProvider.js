@@ -15,6 +15,7 @@ class OpenAIProvider extends BaseProvider {
       model: options.model || process.env.OPENAI_MODEL || 'gpt-4o'
     });
 
+    this.supportsNativeTools = true;
     this.supportedModels = [
       'gpt-4o',
       'gpt-4o-mini',
@@ -49,7 +50,7 @@ class OpenAIProvider extends BaseProvider {
     // Reasoning models (o1, o3-mini) do not accept custom system messages or response_format in earlier revisions
     const messages = isReasoningModel ? [
       { role: 'user', content: `${systemPrompt}\n\nConversation so far:\n${this.historyTranscript(options.history)}\n\nTask:\n${prompt}` }
-    ] : this.conversationMessages(systemPrompt, prompt, options.history);
+    ] : this.planningMessages(systemPrompt, prompt, options);
 
     const payload = {
       model: modelToUse,
@@ -61,6 +62,7 @@ class OpenAIProvider extends BaseProvider {
       payload.temperature = 0.1;
       payload.max_tokens = 1400;
     }
+    this.applyNativeTools(payload, options);
 
     console.log(`[OpenAIProvider] Querying ${modelToUse} at ${this.apiUrl}...`);
 
@@ -80,8 +82,9 @@ class OpenAIProvider extends BaseProvider {
     }
 
     const data = await res.json();
-    const rawContent = data.choices?.[0]?.message?.content || '';
-    const parsed = this.parseJSONResponse(rawContent);
+    const choice = data.choices?.[0];
+    const rawContent = choice?.message?.content || '';
+    const parsed = this.parsePlanChoice(choice, rawContent);
 
     if (!parsed || (!parsed.thought && !Array.isArray(parsed.actions))) {
       throw new Error(`OpenAI returned invalid plan schema: ${rawContent.slice(0, 100)}`);

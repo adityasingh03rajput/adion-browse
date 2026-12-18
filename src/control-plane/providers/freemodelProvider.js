@@ -14,6 +14,7 @@ class FreeModelProvider extends BaseProvider {
       apiUrl: options.apiUrl || process.env.FREEMODEL_API_URL || 'https://freemodel.in/v1',
       model: options.model || process.env.FREEMODEL_MODEL || 'deepseek-v4.1-flash'
     });
+    this.supportsNativeTools = true;
     this.pageUrl = options.pageUrl || 'https://freemodel.in';
   }
 
@@ -31,13 +32,13 @@ class FreeModelProvider extends BaseProvider {
     }
 
     const modelToUse = options.model || this.model || 'deepseek-v4.1-flash';
-    const payload = {
+    const payload = this.applyNativeTools({
       model: modelToUse,
-      messages: this.conversationMessages(systemPrompt, prompt, options.history),
+      messages: this.planningMessages(systemPrompt, prompt, options),
       response_format: { type: 'json_object' },
       temperature: 0.1,
       max_tokens: 1400
-    };
+    }, options);
 
     const headers = { 'Content-Type': 'application/json' };
     if (this.apiKey) {
@@ -64,8 +65,9 @@ class FreeModelProvider extends BaseProvider {
     }
 
     const data = await res.json();
-    const rawContent = data.choices?.[0]?.message?.content || data.response || '';
-    const parsed = this.parseJSONResponse(rawContent);
+    const choice = data.choices?.[0];
+    const rawContent = choice?.message?.content || data.response || '';
+    const parsed = this.parsePlanChoice(choice, rawContent);
 
     if (!parsed || (!parsed.thought && !Array.isArray(parsed.actions))) {
       throw new Error(`FreeModel returned invalid plan schema: ${rawContent.slice(0, 100)}`);

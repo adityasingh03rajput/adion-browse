@@ -15,6 +15,7 @@ class CustomProvider extends BaseProvider {
       apiUrl: options.apiUrl || process.env.CUSTOM_API_URL || '',
       model: options.model || process.env.CUSTOM_MODEL || 'default'
     });
+    this.supportsNativeTools = true;
   }
 
   isConfigured() {
@@ -27,13 +28,13 @@ class CustomProvider extends BaseProvider {
     }
 
     const modelToUse = options.model || this.model || 'default';
-    const payload = {
+    const payload = this.applyNativeTools({
       model: modelToUse,
-      messages: this.conversationMessages(systemPrompt, prompt, options.history),
+      messages: this.planningMessages(systemPrompt, prompt, options),
       response_format: { type: 'json_object' },
       temperature: 0.1,
       max_tokens: 1400
-    };
+    }, options);
 
     const headers = { 'Content-Type': 'application/json' };
     if (this.apiKey) {
@@ -60,8 +61,9 @@ class CustomProvider extends BaseProvider {
     }
 
     const data = await res.json();
-    const rawContent = data.choices?.[0]?.message?.content || data.response || '';
-    const parsed = this.parseJSONResponse(rawContent);
+    const choice = data.choices?.[0];
+    const rawContent = choice?.message?.content || data.response || '';
+    const parsed = this.parsePlanChoice(choice, rawContent);
 
     if (!parsed || (!parsed.thought && !Array.isArray(parsed.actions))) {
       throw new Error(`Custom endpoint returned invalid plan schema: ${rawContent.slice(0, 100)}`);

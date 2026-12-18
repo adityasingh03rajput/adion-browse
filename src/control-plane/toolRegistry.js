@@ -81,7 +81,7 @@ const BUILTIN_TOOLS = [
     permissions: { kind: 'page' },
     parameters: {
       type: 'object',
-      properties: { x: { type: 'number' }, y: { type: 'number' } },
+      properties: { x: { type: 'number' }, y: { type: 'number' }, target: { type: 'string' }, label: { type: 'string' } },
       required: ['x', 'y']
     }
   },
@@ -94,7 +94,7 @@ const BUILTIN_TOOLS = [
       type: 'object',
       properties: { selector: { type: 'string' }, target: { type: 'string' }, text: { type: 'string' }, value: { type: 'string' }, clear: { type: 'boolean' }, enter: { type: 'boolean' } },
       anyOfRequired: ['selector', 'target'],
-      required: []
+      required: ['text']
     }
   },
   {
@@ -161,6 +161,36 @@ const BUILTIN_TOOLS = [
       properties: { keys: { type: 'string' }, shortcut: { type: 'string' }, chord: { type: 'string' } },
       anyOfRequired: ['keys', 'shortcut', 'chord']
     }
+  },
+  {
+    name: 'WHATSAPP_SEND',
+    backend: 'browser',
+    description: 'Send a WhatsApp message to the explicitly requested phone number; sending is consent-gated.',
+    permissions: { kind: 'page' },
+    parameters: {
+      type: 'object',
+      properties: { phone: { type: 'string' }, message: { type: 'string' }, url: { type: 'string' } },
+      required: ['phone', 'message']
+    }
+  },
+  {
+    name: 'WHATSAPP_CHAT_SEND',
+    backend: 'browser',
+    description: 'Send a WhatsApp message to the explicitly requested contact; sending is consent-gated.',
+    permissions: { kind: 'page' },
+    parameters: {
+      type: 'object',
+      properties: { contact: { type: 'string' }, target: { type: 'string' }, phone: { type: 'string' }, message: { type: 'string' }, text: { type: 'string' }, secretCode: { type: 'string' }, file: { type: 'string' } },
+      anyOfRequired: ['contact', 'target', 'phone'],
+      required: ['message']
+    }
+  },
+  {
+    name: 'WHATSAPP_UNREAD_CLICK',
+    backend: 'browser',
+    description: 'Open the first unread WhatsApp chat without sending a message.',
+    permissions: { kind: 'page' },
+    parameters: { type: 'object', properties: {} }
   },
   {
     name: 'FORGE_BUILD_TOOL',
@@ -231,8 +261,20 @@ const BUILTIN_TOOLS = [
   { name: 'DOWNLOAD_IMAGE', backend: 'browser', description: 'Download image.', permissions: { kind: 'page' }, parameters: { type: 'object', properties: {} } },
   { name: 'PLAY_VIDEO_FROM_THUMBNAIL', backend: 'browser', description: 'Play video from thumbnail.', permissions: { kind: 'page' }, parameters: { type: 'object', properties: { query: { type: 'string' } } } },
   { name: 'WAIT_FOR_ELEMENT', backend: 'browser', description: 'Wait for selector to appear.', permissions: { kind: 'readonly' }, parameters: { type: 'object', properties: { selector: { type: 'string' }, target: { type: 'string' } } } },
-  { name: 'UPLOAD_FILE', backend: 'browser', description: 'Upload file to input.', permissions: { kind: 'page' }, parameters: { type: 'object', properties: { path: { type: 'string' } } } },
-  { name: 'ATTACH_FILE', backend: 'browser', description: 'Attach file.', permissions: { kind: 'page' }, parameters: { type: 'object', properties: { path: { type: 'string' } } } },
+  {
+    name: 'UPLOAD_FILE',
+    backend: 'browser',
+    description: 'Upload a user-selected local file to a page input; the app must not choose or read arbitrary files.',
+    permissions: { kind: 'page' },
+    parameters: { type: 'object', properties: { path: { type: 'string' }, filePath: { type: 'string' }, file: { type: 'string' }, files: { type: 'array' }, target: { type: 'string' }, selector: { type: 'string' } }, anyOfRequired: ['path', 'filePath', 'file', 'files'] }
+  },
+  {
+    name: 'ATTACH_FILE',
+    backend: 'browser',
+    description: 'Attach a user-selected local file to the active page; the app must not choose or read arbitrary files.',
+    permissions: { kind: 'page' },
+    parameters: { type: 'object', properties: { path: { type: 'string' }, filePath: { type: 'string' }, file: { type: 'string' }, files: { type: 'array' }, target: { type: 'string' }, selector: { type: 'string' } }, anyOfRequired: ['path', 'filePath', 'file', 'files'] }
+  },
   { name: 'PC_READ', backend: 'desktop', description: 'Read active desktop window text.', permissions: { kind: 'readonly' }, parameters: { type: 'object', properties: {} } },
   { name: 'SYSTEM_VOLUME', backend: 'desktop', description: 'Adjust system volume.', permissions: { kind: 'desktop' }, parameters: { type: 'object', properties: { action: { type: 'string' }, level: { type: 'number' } } } },
   { name: 'DESKTOP_SCREENSHOT', backend: 'desktop', description: 'Capture desktop screenshot.', permissions: { kind: 'readonly' }, parameters: { type: 'object', properties: {} } },
@@ -303,6 +345,12 @@ class UnifiedToolRegistry {
           errors.push(`${def.name}.${key} must be a number`);
         } else if (propSchema.type === 'boolean' && typeof val !== 'boolean') {
           errors.push(`${def.name}.${key} must be a boolean`);
+        } else if (propSchema.type === 'string' && typeof val !== 'string') {
+          errors.push(`${def.name}.${key} must be a string`);
+        } else if (propSchema.type === 'object' && (!val || typeof val !== 'object' || Array.isArray(val))) {
+          errors.push(`${def.name}.${key} must be an object`);
+        } else if (propSchema.type === 'array' && !Array.isArray(val)) {
+          errors.push(`${def.name}.${key} must be an array`);
         }
       }
     }
@@ -310,19 +358,33 @@ class UnifiedToolRegistry {
     return { valid: errors.length === 0, errors, tool: def };
   }
 
-  toOpenAITools() {
-    return this.list().map((t) => ({
-      type: 'function',
-      function: {
-        name: t.name,
-        description: t.description,
-        parameters: {
+  toOpenAITools(options = {}) {
+    const includeBackends = Array.isArray(options.includeBackends) ? new Set(options.includeBackends) : null;
+    const excludeNames = new Set((options.excludeNames || []).map((name) => String(name).toUpperCase()));
+    return this.list()
+      .filter((tool) => !excludeNames.has(tool.name))
+      .filter((tool) => !includeBackends || includeBackends.has(tool.backend))
+      .map((t) => {
+        const schema = t.parameters || {};
+        const parameters = {
           type: 'object',
-          properties: t.parameters?.properties || {},
-          ...(Array.isArray(t.parameters?.required) && t.parameters.required.length > 0 ? { required: t.parameters.required } : {})
+          properties: schema.properties || {}
+        };
+        if (Array.isArray(schema.required) && schema.required.length > 0) {
+          parameters.required = schema.required;
         }
-      }
-    }));
+        if (Array.isArray(schema.anyOfRequired) && schema.anyOfRequired.length > 0) {
+          parameters.anyOf = schema.anyOfRequired.map((key) => ({ required: [key] }));
+        }
+        return {
+          type: 'function',
+          function: {
+            name: t.name,
+            description: t.description,
+            parameters
+          }
+        };
+      });
   }
 
   static classifyOutcome(result = {}) {

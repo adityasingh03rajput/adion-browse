@@ -2,7 +2,7 @@
  * Adion Browse - Abstract Base AI Model Provider
  */
 
-const { parsePlanResponse } = require('../actionPlan');
+const { parsePlanResponse, planFromToolCalls } = require('../actionPlan');
 const { coalesceMessages } = require('../conversationWindow');
 
 class BaseProvider {
@@ -12,11 +12,39 @@ class BaseProvider {
     this.apiKey = options.apiKey || '';
     this.apiUrl = options.apiUrl || '';
     this.model = options.model || '';
+    this.supportsNativeTools = false;
     this.fetchFn = globalThis.fetch || (typeof require !== 'undefined' ? require('cross-fetch') : null);
   }
 
   isConfigured() {
     return Boolean(this.apiKey && this.apiUrl);
+  }
+
+  /**
+   * Fetch helper that composes caller cancellation with a per-request timeout.
+   */
+  async fetchWithTimeout(url, init = {}, timeoutMs = 0) {
+    const controller = new AbortController();
+    const parentSignal = init.signal;
+    const abortFromParent = () => {
+      if (!controller.signal.aborted) controller.abort(parentSignal?.reason || new Error('aborted'));
+    };
+    if (parentSignal?.aborted) abortFromParent();
+    else parentSignal?.addEventListener?.('abort', abortFromParent, { once: true });
+
+    let timer = null;
+    if (Number(timeoutMs) > 0) {
+      timer = setTimeout(() => {
+        if (!controller.signal.aborted) controller.abort(new Error('timed out'));
+      }, Number(timeoutMs));
+    }
+
+    try {
+      return await this.fetchFn(url, { ...init, signal: controller.signal });
+    } finally {
+      if (timer) clearTimeout(timer);
+      parentSignal?.removeEventListener?.('abort', abortFromParent);
+    }
   }
 
   /**
@@ -153,6 +181,44 @@ class BaseProvider {
     const turns = this.coalesceMessages(history);
     if (turns.length === 0) return '(no earlier turns)';
     return turns.map(turn => `${turn.role === 'assistant' ? 'Assistant' : 'User'}: ${turn.content}`).join('\n');
+  }
+
+  /**
+   * Native OpenAI-compatible tool calls are appended after the current user
+   * turn. Keep these messages verbatim (especially tool_call_id) rather than
+   * coalescing them into ordinary conversation text.
+   */
+  planningMessages(systemPrompt, prompt, options = {}) {
+    const messages = this.conversationMessages(systemPrompt, prompt, options.history || []);
+    const toolMessages = Array.isArray(options.toolMessages) ? options.toolMessages : [];
+    for (const message of toolMessages) {
+      if (!message || !['assistant', 'tool'].includes(message.role)) continue;
+      if (message.role === 'assistant' && !Array.isArray(message.tool_calls)) continue;
+      if (message.role === 'tool' && !message.tool_call_id) continue;
+      messages.push(message);
+    }
+    return messages;
+  }
+
+  /** Add native function tools only when the caller explicitly enabled them. */
+  applyNativeTools(payload, options = {}) {
+    if (!Array.isArray(options.tools) || options.tools.length === 0) return payload;
+    payload.tools = options.tools;
+    payload.tool_choice = options.toolChoice || 'auto';
+    // OpenAI-compatible providers generally reject JSON response mode together
+    // with function calls. Tool schemas already constrain the returned shape.
+    delete payload.response_format;
+    return payload;
+  }
+
+  /** Prefer a provider's native function calls when present; otherwise parse JSON. */
+  parsePlanChoice(choice, rawContent = '') {
+    const message = choice?.message || {};
+    if (Array.isArray(message.tool_calls) && message.tool_calls.length > 0) {
+      const plan = planFromToolCalls(message);
+      if (plan) return plan;
+    }
+    return this.parseJSONResponse(rawContent || message.content || '');
   }
 
   /**

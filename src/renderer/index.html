@@ -358,6 +358,45 @@
           </div>
         </div>
 
+        <!-- Assistant Memory Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">Assistant Memory</h4>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingUseSavedMemories">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Use saved memories in Ask Jarvis</span>
+                <span class="checkbox-label-desc">Off by default. When enabled, up to 20 recent notes are included in Ask Jarvis prompts sent to your selected AI provider. Not sent to AnySearch.</span>
+              </div>
+            </label>
+          </div>
+          <p class="saved-memory-privacy-note">Memories you add are stored locally; Adion does not create them automatically. When enabled, up to 20 notes accompany Ask Jarvis requests to your selected AI provider (not AnySearch). Avoid passwords, access tokens, payment details, and one-time codes.</p>
+          <div class="saved-memory-editor">
+            <div class="saved-memory-form-row">
+              <label class="settings-label" for="savedMemoryType">Type</label>
+              <select id="savedMemoryType" class="settings-select saved-memory-type">
+                <option value="fact">Fact</option>
+                <option value="preference">Preference</option>
+              </select>
+            </div>
+            <label class="settings-label" for="savedMemoryInput">Memory</label>
+            <textarea id="savedMemoryInput" class="filter-input saved-memory-input" maxlength="600" rows="3" placeholder="For example: I prefer concise answers and metric units."></textarea>
+            <div class="saved-memory-editor-footer">
+              <span id="savedMemoryCharCount" class="saved-memory-char-count">0 / 600</span>
+              <div class="saved-memory-editor-actions">
+                <button type="button" class="btn-sm btn-secondary" id="btnCancelSavedMemoryEdit" hidden>Cancel</button>
+                <button type="button" class="btn-sm btn-accent" id="btnSaveMemory">Save memory</button>
+              </div>
+            </div>
+            <p id="savedMemoryStatus" class="saved-memory-status" role="status" aria-live="polite"></p>
+          </div>
+          <div class="saved-memory-list-header">
+            <span id="savedMemoryCount" class="saved-memory-count">0 / 100 memories</span>
+            <button type="button" class="btn-sm btn-danger" id="btnClearSavedMemories" hidden>Clear all</button>
+          </div>
+          <ul id="savedMemoriesList" class="saved-memory-list" aria-label="Saved assistant memories"></ul>
+        </div>
+
         <!-- Advanced Section -->
         <div class="settings-section">
           <h4 class="settings-section-title">Advanced</h4>

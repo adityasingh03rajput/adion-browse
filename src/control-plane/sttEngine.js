@@ -217,6 +217,10 @@ class STTEngine {
     // C. Normalize phonetic greeting slips ("hie", "hei", "hy", "heyy", "heya", "hai", "hiya") to standard "hey" / "hi"
     text = text
       .replace(/\b(hie|hei|hy|heyy|heya|hai|hiya)\b/gi, 'hey')
+      .replace(/\bpaws\s+the\s+video\b/gi, 'pause the video')
+      .replace(/\btwo\s*x\s*speed\b/gi, '2x speed')
+      .replace(/\byoutube\s+kholo\b/gi, 'open youtube')
+      .replace(/\bkaam\s+roko\b/gi, 'stop the current task')
       .replace(/\bbase\s+boost\b/gi, 'bass boost')
       .replace(/\bbase\s+frequency\b/gi, 'bass frequency')
       .replace(/\bcolour\b/gi, 'color')
