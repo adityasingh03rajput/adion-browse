@@ -59,6 +59,12 @@ contextBridge.exposeInMainWorld('adionAPI', {
   getSettings: () => ipcRenderer.invoke('get-settings'),
   updateSetting: (key, value) => ipcRenderer.invoke('update-setting', { key, value }),
 
+  // Clipboard writes use Electron's main-process clipboard API instead of the
+  // renderer Clipboard API, which Chromium may deny under the app permission policy.
+  clipboard: {
+    writeText: (text) => ipcRenderer.invoke('clipboard:write-text', String(text ?? ''))
+  },
+
   // Diagnostic terminal relay — sends renderer-side logs straight to main process stdout
   log: (msg) => ipcRenderer.send('renderer:log', msg),
 
@@ -72,6 +78,7 @@ contextBridge.exposeInMainWorld('adionAPI', {
     cancelTask: () => ipcRenderer.send('agent:cancel-task'),
     onStateChange: (callback) => ipcRenderer.on('agent:state-change', (e, data) => callback(data)),
     onTranscript: (callback) => ipcRenderer.on('agent:voice-transcript', (e, data) => callback(data)),
+    onTranscriptPartial: (callback) => ipcRenderer.on('agent:voice-partial', (e, data) => callback(data)),
     onActionStarted: (callback) => ipcRenderer.on('agent:action-started', (e, data) => callback(data)),
     onActionFinished: (callback) => ipcRenderer.on('agent:action-finished', (e, data) => callback(data)),
     onFeedback: (callback) => ipcRenderer.on('agent:feedback-message', (e, data) => callback(data)),

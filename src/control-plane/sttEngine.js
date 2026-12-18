@@ -17,16 +17,28 @@ class STTEngine {
     // Enable only for offline demos: new STTEngine({ acousticFallback: true }).
     this.acousticFallback = options.acousticFallback === true;
     this.acousticMinRms = options.acousticMinRms || 0.03;
+    // Optional main-process hook that lazily starts the bundled offline Whisper
+    // server before a local transcription attempt.
+    this.ensureLocal = typeof options.ensureLocal === 'function' ? options.ensureLocal : null;
   }
 
   /**
    * Transcribe a raw 16kHz 16-bit PCM Buffer into text
    */
-  async transcribePCM(pcmBuffer) {
+  async transcribePCM(pcmBuffer, options = {}) {
     if (!pcmBuffer || pcmBuffer.length < 3200) {
       // Under 100ms of audio
       return '';
     }
+
+    const purpose = options.purpose || 'final';
+    const fastModel = config.groqWhisperLiveModel || config.groqWhisperModel || 'whisper-large-v3-turbo';
+    const accurateModel = config.groqWhisperFinalModel || config.groqWhisperModel || 'whisper-large-v3';
+    const groqModels = options.model
+      ? [options.model]
+      : (purpose === 'live-caption'
+        ? [fastModel]
+        : Array.from(new Set([accurateModel, fastModel])));
 
     let rawTranscript = '';
     let providerResponded = false;
@@ -38,6 +50,10 @@ class STTEngine {
     if (this.preferLocal) {
       try {
         const localFirst = await this.queryLocalWhisper(pcmBuffer);
+        // A completed local request counts as a provider response even when the
+        // transcript is empty. Otherwise a valid preferred-local transcript is
+        // logged above but then rejected by the no-provider guard below.
+        providerResponded = true;
         if (localFirst && localFirst.trim()) {
           console.log(`[STTEngine] Local Whisper (preferred) transcribed: "${localFirst}"`);
           rawTranscript = localFirst.trim();
@@ -45,23 +61,28 @@ class STTEngine {
       } catch (_) {}
     }
 
-    // 2. High-Performance Whisper-Large-v3-Turbo on Groq
+    // 2. High-Performance Whisper on Groq. Final commands use the accurate
+    // large-v3 model first and fall back to turbo; live captions stay on turbo.
     if (!rawTranscript && config.groqApiKey) {
-      try {
-        const groqText = await this.queryGroqWhisper(pcmBuffer);
-        providerResponded = true;
-        if (groqText && groqText.trim()) {
-          console.log(`[STTEngine] Whisper-large-v3-turbo transcribed: "${groqText}"`);
-          rawTranscript = groqText.trim();
+      for (const model of groqModels) {
+        try {
+          const groqText = await this.queryGroqWhisper(pcmBuffer, { model, timeoutMs: options.timeoutMs });
+          providerResponded = true;
+          if (groqText && groqText.trim()) {
+            console.log(`[STTEngine] ${model} transcribed: "${groqText}"`);
+            rawTranscript = groqText.trim();
+            break;
+          }
+        } catch (err) {
+          errors.push(`Groq ${model}: ${err.message}`);
+          console.warn(`[STTEngine] Whisper cloud call failed (${model}), trying next backend:`, err.message);
         }
-      } catch (err) {
-        errors.push(`Groq: ${err.message}`);
-        console.warn('[STTEngine] Whisper cloud call failed, trying local Whisper:', err.message);
       }
     }
 
-    // 3. Try local Whisper.cpp HTTP endpoint if running
-    if (!rawTranscript) {
+    // 3. Try local Whisper.cpp HTTP endpoint if running. Live captions skip this
+    // path so a slow local server cannot stall the caption loop.
+    if (!rawTranscript && !options.skipLocal) {
       try {
         const whisperResult = await this.queryLocalWhisper(pcmBuffer);
         providerResponded = true;
@@ -74,7 +95,8 @@ class STTEngine {
       }
     }
     if (!providerResponded && !this.acousticFallback) {
-      throw new Error(`Speech transcription unavailable. ${errors.join('; ')}. Check the Groq key/network or start the local Whisper server.`);
+      const details = errors.length ? ` ${errors.join('; ')}.` : '';
+      throw new Error(`Speech transcription unavailable.${details} Check the Groq key/network or start the local Whisper server.`);
     }
 
     // 4. Fast Acoustic & Phonetic Pattern Matcher (GATED — see constructor).
@@ -217,14 +239,14 @@ class STTEngine {
   }
 
   /**
-   * Transcribe audio using Whisper-Large-v3-turbo on Groq LPU
+   * Transcribe audio using Whisper on Groq LPU (model selected by caller).
    */
-  async queryGroqWhisper(pcmBuffer) {
+  async queryGroqWhisper(pcmBuffer, { model, timeoutMs } = {}) {
     const wavBuffer = this.createWavBuffer(pcmBuffer);
     const blob = new Blob([wavBuffer], { type: 'audio/wav' });
     const formData = new FormData();
     formData.append('file', blob, 'speech.wav');
-    formData.append('model', config.groqWhisperModel || 'whisper-large-v3-turbo');
+    formData.append('model', model || config.groqWhisperModel || 'whisper-large-v3-turbo');
     formData.append('response_format', 'json');
     // Avoid injecting command examples: Whisper can repeat a prompt as speech.
     // Bilingual STT: auto-detect speech language (Hindi/Hinglish/English). Forcing
@@ -232,8 +254,10 @@ class STTEngine {
     if (config.groqWhisperLanguage) formData.append('language', config.groqWhisperLanguage);
     formData.append('temperature', '0.0');
 
+    const audioMs = pcmBuffer ? (pcmBuffer.length / 32) : 0;
+    const budgetMs = Math.min(timeoutMs || 15000, Math.max(6000, 3000 + audioMs));
     const sttTimeout = new AbortController();
-    const sttTimer = setTimeout(() => sttTimeout.abort(), 8000);
+    const sttTimer = setTimeout(() => sttTimeout.abort(), budgetMs);
     let res;
     try {
       res = await fetch(config.groqWhisperUrl, {
@@ -380,6 +404,9 @@ class STTEngine {
         console.warn('[STTEngine] preferLocal ignored: Whisper endpoint is not a loopback address');
         return '';
       }
+    }
+    if (typeof this.ensureLocal === 'function') {
+      try { await this.ensureLocal(); } catch (_) {}
     }
     const wavBuffer = this.createWavBuffer(pcmBuffer);
     const controller = new AbortController();

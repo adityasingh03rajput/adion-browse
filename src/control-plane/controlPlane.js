@@ -167,6 +167,10 @@ class ControlPlane {
       this.sendToUI(IPCChannels.AGENT_VOICE_TRANSCRIPT, data);
     });
 
+    this.runtime.on('transcript-partial', (data) => {
+      this.sendToUI(IPCChannels.AGENT_VOICE_PARTIAL, data);
+    });
+
     this.runtime.on('audio-level', (data) => {
       this.sendToUI('agent:audio-level', data);
     });
@@ -625,6 +629,11 @@ class ControlPlane {
   }
 
   destroy() {
+    if (this.runtime && typeof this.runtime.flushSessionState === 'function') {
+      try {
+        this.runtime.flushSessionState();
+      } catch (_) {}
+    }
     if (this.runtime && this.runtime.skillManager) {
       try {
         this.runtime.skillManager.destroy();

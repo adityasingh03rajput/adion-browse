@@ -419,17 +419,20 @@ JSON Action Plan:
     console.log(`[ModelClient] Requesting ${activeProvider.displayName} (${activeProvider.model})`);
     let timer;
     const controller = new AbortController();
+    const planStarted = Date.now();
     try {
       const result = await Promise.race([
         activeProvider.plan(prompt, this.systemPrompt, { history: historyMessages, allowModelFallback: false, signal: controller.signal }),
         new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('request timed out')); }, 20000); })
       ]);
+      console.log(`[ModelClient] ${activeProvider.name} plan ready in ${Date.now() - planStarted}ms`);
       if (result && (Array.isArray(result.actions) || result.thought || result.response)) {
         if (!Array.isArray(result.actions)) result.actions = [];
         return result;
       }
       throw new Error('provider returned no usable plan');
     } catch (error) {
+      console.warn(`[ModelClient] ${activeProvider.name} plan failed after ${Date.now() - planStarted}ms`);
       throw this.providerError(activeProvider, error);
     } finally {
       clearTimeout(timer);

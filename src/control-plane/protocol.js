@@ -104,6 +104,7 @@ const IPCChannels = {
   // Control Plane -> Renderer
   AGENT_STATE_CHANGE: 'agent:state-change',
   AGENT_VOICE_TRANSCRIPT: 'agent:voice-transcript',
+  AGENT_VOICE_PARTIAL: 'agent:voice-partial',
   AGENT_ACTION_STARTED: 'agent:action-started',
   AGENT_ACTION_FINISHED: 'agent:action-finished',
   AGENT_DISAMBIGUATION_REQUIRED: 'agent:disambiguation-required',

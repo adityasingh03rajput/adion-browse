@@ -52,6 +52,7 @@ class AgentRuntime extends EventEmitter {
     this.jarvisSession = new JarvisSession();
     this.terminalBridge = terminalBridge;
     this.stt = new STTEngine();
+    this.ensureLocalStt = null; // Wired by main process to the bundled offline Whisper server.
     this.model = new ModelClient();
     this.anySearchClient = new AnySearchClient({ apiKey: config.anySearchApiKey });
     this.isAnySearchEnabled = () => false; // ControlPlane enables this only after explicit user opt-in.
@@ -103,7 +104,9 @@ class AgentRuntime extends EventEmitter {
       heldText: '',        // Buffer for mid-phrase text joining
       heldTimer: null,      // Timer for mid-phrase timeout
       lastUtteranceTime: 0, // Timestamp of last utterance
-      utteranceCount: 0     // Count of utterances in current session
+      utteranceCount: 0,    // Count of utterances in current session
+      lastCommandText: '',  // Last dispatched voice command (dedupe rapid repeats)
+      lastCommandAt: 0
     };
     // Pending audio capture: Gemini-style — mic stays hot while a command is
     // being processed. Speech detected during processing is buffered and
@@ -119,6 +122,16 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0
     };
     this.pendingQueue = []; // [{ pcm: Buffer, capturedAt: number }] — Gemini-style turn queue
+    // Live caption state: rolling Whisper passes over the in-progress utterance.
+    // Captions are display-only; the endpointed full PCM remains authoritative.
+    this.liveCaption = {
+      generation: 0,
+      timer: null,
+      inFlight: false,
+      lastRunAt: 0,
+      lastText: '',
+      disabledUntil: 0
+    };
   }
 
   get modelClient() {
@@ -132,6 +145,106 @@ class AgentRuntime extends EventEmitter {
       timestamp: Date.now(),
       ...metadata
     });
+  }
+
+  /**
+   * Live caption helpers. These emit display-only interim transcripts while the
+   * user is still speaking; they never dispatch commands or touch conversation
+   * history. The endpointed utterance is still transcribed and executed once.
+   */
+  resetLiveCaptions() {
+    const lc = this.liveCaption;
+    lc.generation++;
+    if (lc.timer) {
+      clearTimeout(lc.timer);
+      lc.timer = null;
+    }
+    lc.lastText = '';
+    lc.lastRunAt = 0;
+  }
+
+  invalidateLiveCaptions() {
+    const lc = this.liveCaption;
+    lc.generation++;
+    if (lc.timer) {
+      clearTimeout(lc.timer);
+      lc.timer = null;
+    }
+  }
+
+  scheduleLiveCaption(source, session) {
+    const lc = this.liveCaption;
+    if (!session || lc.inFlight || Date.now() < lc.disabledUntil) return;
+    const msPerChunk = Math.max(20, (session.lastChunkBytes || 2730) / 32);
+    const speechMs = (session.speechFramesCount || 0) * msPerChunk;
+    if (speechMs < 650) return;
+
+    const intervalMs = 1400;
+    const waitMs = Math.max(0, intervalMs - (Date.now() - lc.lastRunAt));
+    if (waitMs > 0) {
+      if (!lc.timer) {
+        lc.timer = setTimeout(() => {
+          lc.timer = null;
+          this.runLiveCaption(source, session);
+        }, waitMs);
+        if (lc.timer.unref) lc.timer.unref();
+      }
+      return;
+    }
+    this.runLiveCaption(source, session);
+  }
+
+  recentPcmChunks(chunks, maxBytes = 512000) {
+    const out = [];
+    let total = 0;
+    for (let i = chunks.length - 1; i >= 0; i--) {
+      const chunk = chunks[i];
+      out.unshift(chunk);
+      total += chunk.length;
+      if (total >= maxBytes) break;
+    }
+    return out;
+  }
+
+  async runLiveCaption(source, session) {
+    const lc = this.liveCaption;
+    if (lc.inFlight || Date.now() < lc.disabledUntil || !session || !Array.isArray(session.chunks) || session.chunks.length === 0) return;
+    const generation = lc.generation;
+    // Keep live captions on a short rolling window (~8s). The endpointed full
+    // utterance is still transcribed separately, so long commands stay intact.
+    const pcm = Buffer.concat(this.recentPcmChunks(session.chunks, 256000));
+    if (pcm.length < 6400) return; // ~200ms of 16kHz 16-bit mono
+
+    lc.inFlight = true;
+    lc.lastRunAt = Date.now();
+    try {
+      const text = await this.stt.transcribePCM(pcm, {
+        purpose: 'live-caption',
+        skipLocal: !this.stt.preferLocal,
+        timeoutMs: 5000
+      });
+      const stillLive = source === 'pending'
+        ? session === this.pendingAudio && session.speechDetected
+        : session === this.audioSession && session.speechDetected && !session.isSegmenting;
+      if (generation !== lc.generation || !stillLive || !text || !text.trim()) return;
+      const clean = text.trim();
+      if (clean === lc.lastText) return;
+      lc.lastText = clean;
+      this.emit('transcript-partial', {
+        text: clean,
+        source,
+        audioMs: Math.round((pcm.length / 2) / 16),
+        final: false
+      });
+    } catch (err) {
+      // Captioning is best-effort. Back off briefly when STT is unavailable so
+      // a missing key/server does not spam the provider on every audio frame.
+      if (/speech transcription unavailable/i.test(err && err.message || '')) {
+        lc.disabledUntil = Date.now() + 30000;
+      }
+    } finally {
+      lc.inFlight = false;
+    }
   }
 
   /**
@@ -155,6 +268,9 @@ class AgentRuntime extends EventEmitter {
     this.voiceRequiresWakeWord = this.isWakeMode;
     this.continuousVoice = this.isWakeMode || this.isConvoMode || this.isJarvisMode;
     this.wakeArmedUntil = 0;
+    // Conversational speech pauses naturally; a shorter endpoint splits one
+    // thought into several commands. Push-to-talk keeps the snappier endpoint.
+    const endpointPauseMs = this.continuousVoice ? 700 : 450;
     this.audioSession = {
       active: true,
       chunks: [],
@@ -171,18 +287,20 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
       speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
-      pauseMs: 450,          // Quiet duration to end segment
+      pauseMs: endpointPauseMs, // Quiet duration to end segment
       minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
       preRollBuffer: []      // Buffer to capture speech onset
     };
     // Reset pending capture for fresh session
     this.pendingAudio = {
-      chunks: [], totalBytes: 0, chunkCount: 0,
+      chunks: [], totalBytes: 0, chunkCount: 0, lastChunkBytes: 0,
       speechDetected: false, pendingSpeechFrames: 0,
       speechFramesCount: 0, consecutiveSilenceFrames: 0, strayQuietFrames: 0
     };
     this.pendingQueue = [];
+    this.resetLiveCaptions();
+    try { if (typeof this.ensureLocalStt === 'function') this.ensureLocalStt(); } catch (_) {}
     this.setState(AgentState.LISTENING);
     const modeDesc = this.isJarvisMode ? 'Jarvis mode (200k context)' : (this.isConvoMode ? 'Conversation mode (ChatGPT-style)' : (this.isWakeMode ? 'Wake mode (hands-free)' : 'Push-to-talk'));
     console.log(`[AgentRuntime Audio] Voice session initialized (${modeDesc})`);
@@ -218,7 +336,7 @@ class AgentRuntime extends EventEmitter {
       strayQuietFrames: 0,
       // RMS-based VAD thresholds
       speechRms: 30,
-      pauseMs: 450,
+      pauseMs: 700,
       minSpeechMs: 350,
       preRollMs: 200,
       preRollBuffer: [],
@@ -226,6 +344,8 @@ class AgentRuntime extends EventEmitter {
       // speaker ring-off and TTS tail don't get transcribed as commands.
       echoGateUntil: Date.now() + 800
     };
+    this.resetLiveCaptions();
+    try { if (typeof this.ensureLocalStt === 'function') this.ensureLocalStt(); } catch (_) {}
 
     const armedSession = this.audioSession;
 
@@ -292,6 +412,7 @@ class AgentRuntime extends EventEmitter {
     this.audioSession.chunks.push(buffer);
     this.audioSession.totalBytes += buffer.length;
     this.audioSession.chunkCount++;
+    this.audioSession.lastChunkBytes = buffer.length;
 
     // Post-rearm echo gate: silently drop audio during the speaker ring-off
     // window so TTS tail / notification sounds never reach Whisper.
@@ -378,6 +499,7 @@ class AgentRuntime extends EventEmitter {
           this.audioSession.speechDetected = false;
           this.audioSession.speechFramesCount = 0;
           this.audioSession.consecutiveSilenceFrames = 0;
+          this.invalidateLiveCaptions();
           return;
         }
         console.log(`[AgentRuntime VAD] Utterance concluded after pause (${this.audioSession.totalBytes} bytes accumulated, ${this.audioSession.speechFramesCount} speech frames)`);
@@ -398,6 +520,10 @@ class AgentRuntime extends EventEmitter {
     if (!S.speechDetected && !S.isSegmenting && S.chunks.length > 6) {
       S.chunks = S.chunks.slice(-6);
       S.totalBytes = S.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    }
+
+    if (S.active && S.speechDetected && !S.isSegmenting) {
+      this.scheduleLiveCaption('active', S);
     }
 
     // Emit live audio level for UI visualizer
@@ -432,6 +558,7 @@ class AgentRuntime extends EventEmitter {
     P.chunks.push(buffer);
     P.totalBytes += buffer.length;
     P.chunkCount++;
+    P.lastChunkBytes = buffer.length;
 
     // RMS VAD (same thresholds as main session)
     let sumSquares = 0;
@@ -479,6 +606,7 @@ class AgentRuntime extends EventEmitter {
         P.speechFramesCount = 0;
         P.consecutiveSilenceFrames = 0;
         P.pendingSpeechFrames = 0;
+        this.invalidateLiveCaptions();
       }
     } else {
       P.pendingSpeechFrames = 0;
@@ -492,6 +620,9 @@ class AgentRuntime extends EventEmitter {
       P.chunks = P.chunks.slice(-6);
       P.totalBytes = P.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     }
+    if (P.speechDetected) {
+      this.scheduleLiveCaption('pending', P);
+    }
   }
 
   /**
@@ -504,6 +635,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     const fullPcm = Buffer.concat(this.audioSession.chunks);
+    this.invalidateLiveCaptions();
     this.audioSession.active = false;
     this.audioSession.isSegmenting = false;
 
@@ -556,8 +688,9 @@ class AgentRuntime extends EventEmitter {
       }
       // Clear pending capture on session end
       if (!this.continuousVoice) {
+        this.resetLiveCaptions();
         this.pendingAudio = {
-          chunks: [], totalBytes: 0, chunkCount: 0,
+          chunks: [], totalBytes: 0, chunkCount: 0, lastChunkBytes: 0,
           speechDetected: false, pendingSpeechFrames: 0,
           speechFramesCount: 0, consecutiveSilenceFrames: 0, strayQuietFrames: 0
         };
@@ -619,10 +752,31 @@ class AgentRuntime extends EventEmitter {
     const now = Date.now();
     const HOLD_WINDOW_MS = 1500;
     const JOIN_WORD_CAP = 25;
+    const DUPLICATE_WINDOW_MS = 2500;
     const words = (t) => t.split(/\s+/).filter(Boolean).length;
     const endsMidPhrase = (t) => /\b(and|or|but|so|because|with|to|for|in|on|at|by|from|of)$/i.test(t);
+    const normalize = (t) => String(t || '').toLowerCase().replace(/[^\p{L}\p{N}\s]/gu, '').replace(/\s+/g, ' ').trim();
+    const markDispatched = (t) => {
+      S.lastCommandText = normalize(t);
+      S.lastCommandAt = Date.now();
+    };
+    const isRapidDuplicate = (t) => {
+      const n = normalize(t);
+      return Boolean(n) && S.lastCommandText === n && (Date.now() - S.lastCommandAt) < DUPLICATE_WINDOW_MS;
+    };
 
     let text = cleanText;
+    // VAD/STT can emit the same utterance twice while a command is still busy.
+    // Ignore an identical normalized command that was dispatched moments ago.
+    if (!S.heldText && isRapidDuplicate(text)) {
+      console.log(`[AgentRuntime Convo] Ignored duplicate utterance (${tag}): "${text}"`);
+      return;
+    }
+    if (S.heldText && normalize(S.heldText) === normalize(text) && (Date.now() - S.lastUtteranceTime) < HOLD_WINDOW_MS) {
+      console.log(`[AgentRuntime Convo] Ignored duplicate held fragment (${tag}): "${text}"`);
+      return;
+    }
+
     // Stale hold: previous fragment never got its continuation — run it as
     // its own command instead of silently dropping it.
     if (S.heldText && now - S.lastUtteranceTime >= HOLD_WINDOW_MS) {
@@ -631,6 +785,7 @@ class AgentRuntime extends EventEmitter {
       S.lastUtteranceTime = now;
       S.utteranceCount++;
       console.log(`[AgentRuntime Convo] Flushed stale held text (${tag}): "${stale}"`);
+      markDispatched(stale);
       await this.processCommand(stale);
     }
     // Fresh continuation: join, capped so separate tasks never splice.
@@ -642,11 +797,13 @@ class AgentRuntime extends EventEmitter {
       S.utteranceCount++;
       if (words(joinedText) > JOIN_WORD_CAP) {
         console.log(`[AgentRuntime Convo] Join over ${JOIN_WORD_CAP} words — split (${tag}): "${held}" | "${text}"`);
+        markDispatched(held);
         await this.processCommand(held);
         S.lastUtteranceTime = Date.now();
         // fall through: handle the new text as a fresh turn below
       } else {
         console.log(`[AgentRuntime Convo] Joined mid-phrase (${tag}): "${joinedText}"`);
+        markDispatched(joinedText);
         await this.processCommand(joinedText);
         return;
       }
@@ -665,6 +822,7 @@ class AgentRuntime extends EventEmitter {
     S.lastUtteranceTime = Date.now();
     S.utteranceCount++;
     this.clearConvoHold();
+    markDispatched(text);
     await this.processCommand(text);
   }
 
@@ -702,6 +860,7 @@ class AgentRuntime extends EventEmitter {
       clearTimeout(this._silenceWatchdog);
       this._silenceWatchdog = null;
     }
+    this.resetLiveCaptions();
     if (!this.audioSession.active && !providedTranscript) {
       this.setState(AgentState.IDLE);
       return { transcript: '' };
@@ -2767,21 +2926,86 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.NAVIGATE: {
         const destination = intent.url || intent.query || '';
+        const isWhatsAppNav = destination.includes('wa.me') || destination.includes('whatsapp.com');
+        const wc = activeTab?.view?.webContents;
+        const beforeUrl = wc && !wc.isDestroyed() ? wc.getURL() : '';
+        const navPromise = this.tabManager.navigateActiveTab(destination);
+        let navigation = null;
+
+        const normHost = (host) => String(host || '').toLowerCase().replace(/^www\./, '');
+        const destinationMatches = (landedUrl) => {
+          try {
+            const destUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(destination) ? destination : `https://${destination}`;
+            const expectedHost = normHost(new URL(destUrl).hostname);
+            const actualHost = normHost(new URL(landedUrl).hostname);
+            return Boolean(expectedHost && actualHost && expectedHost === actualHost);
+          } catch (_) {
+            return false;
+          }
+        };
+
         this.emit('feedback', { message: `Navigating to: ${destination}`, level: 'info' });
-        // loadURL's promise tracks this particular navigation, including failures.
-        // A timeout is inconclusive, not proof that the old page is the target.
-        let timer;
-        let navigation;
-        try {
-          navigation = await Promise.race([
-            this.tabManager.navigateActiveTab(destination),
-            new Promise(resolve => { timer = setTimeout(() => resolve({ success: false, reason: 'Navigation did not complete within 15 seconds; it may still finish' }), 15000); })
-          ]);
-        } catch (err) {
-          navigation = { success: false, reason: err.message || 'Navigation failed' };
-        } finally {
-          clearTimeout(timer);
+
+        // Fast path: a committed navigation (did-navigate) is enough to call the
+        // destination reached; heavy pages keep loading in the background instead
+        // of blocking the command for the full loadURL settle time.
+        if (!isWhatsAppNav && beforeUrl && wc && !wc.isDestroyed()) {
+          const commitPromise = waitForURLChange(wc, beforeUrl, { timeoutMs: 6000, pollMs: 120 })
+            .then((res) => (res && res.ok ? { success: true, url: res.url || '', committed: true } : null));
+          let timer;
+          try {
+            navigation = await Promise.race([
+              navPromise,
+              commitPromise,
+              new Promise((resolve) => { timer = setTimeout(() => resolve({ success: false, reason: 'Navigation commit timeout', timedOut: true }), 7000); })
+            ]);
+          } catch (err) {
+            navigation = { success: false, reason: err.message || 'Navigation failed' };
+          } finally {
+            clearTimeout(timer);
+          }
+
+          if (navigation && navigation.committed) {
+            const landed = wc.getURL() || navigation.url || '';
+            if (destinationMatches(landed)) {
+              this.emit('feedback', { message: `Navigation committed: ${landed}`, level: 'success' });
+              executionResult = { success: true, verified: true, committed: true, message: `Navigation committed: ${landed}` };
+              if (this.jarvisSession && landed) {
+                try { this.jarvisSession.updateEntities({ site: new URL(landed).hostname, action: 'NAVIGATE' }); } catch (_) {}
+              }
+            } else {
+              const message = landed
+                ? `Page committed at ${landed}, which does not match ${destination}; destination not independently verified.`
+                : 'Navigation committed but the final URL is unavailable.';
+              this.emit('feedback', { message, level: 'warning' });
+              executionResult = landed
+                ? { success: true, verified: false, redirected: true, message }
+                : { success: false, verified: false, reason: message };
+            }
+            break;
+          }
+
+          if (navigation && navigation.timedOut) {
+            const late = await Promise.race([
+              navPromise,
+              new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+            ]);
+            navigation = late || navigation;
+          }
+        } else {
+          let timer;
+          try {
+            navigation = await Promise.race([
+              navPromise,
+              new Promise((resolve) => { timer = setTimeout(() => resolve({ success: false, reason: 'Navigation did not complete within 15 seconds; it may still finish' }), 15000); })
+            ]);
+          } catch (err) {
+            navigation = { success: false, reason: err.message || 'Navigation failed' };
+          } finally {
+            clearTimeout(timer);
+          }
         }
+
         if (!navigation || !navigation.success) {
           const reason = navigation?.reason || 'Navigation could not be verified';
           this.emit('feedback', { message: `Navigation not verified: ${reason}`, level: 'warning' });
@@ -2805,7 +3029,7 @@ class AgentRuntime extends EventEmitter {
             : { success: false, verified: false, reason: message };
           break;
         }
-        if (destination.includes('wa.me') || destination.includes('whatsapp.com')) {
+        if (isWhatsAppNav) {
           let phone = intent.phone || '';
           let message = intent.message || '';
           try {
@@ -6203,6 +6427,15 @@ class AgentRuntime extends EventEmitter {
     } catch (_) {
       return '';
     }
+  }
+
+  /**
+   * Flush debounced conversation/session stores before process shutdown so the
+   * most recent turns are not lost when the app closes.
+   */
+  flushSessionState() {
+    try { if (this.sessionManager && typeof this.sessionManager.flushToFile === 'function') this.sessionManager.flushToFile({ immediate: true }); } catch (_) {}
+    try { if (this.jarvisSession && typeof this.jarvisSession.flushToFile === 'function') this.jarvisSession.flushToFile({ immediate: true }); } catch (_) {}
   }
 }
 
