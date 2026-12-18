@@ -1,6 +1,9 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const { UnifiedToolRegistry } = require('../src/control-plane/toolRegistry');
 const { resolveCapabilityRoute, ROUTES } = require('../src/control-plane/capabilityRouter');
 const ModelClient = require('../src/control-plane/modelClient');
@@ -41,10 +44,15 @@ async function main() {
     recordInteraction: (entry) => { interactions.push(entry); },
     buildHistoryContext: () => 'Previous local conversation note.'
   };
+  const chatDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adion-thread-routing-'));
+  sessionManager.baseDataDir = chatDataDir;
+  sessionManager.profileId = null;
+  sessionManager.isDefaultProfile = true;
   const runtime = new AgentRuntime({
     getActiveTab: () => fakeTab,
     getAllTabs: () => [fakeTab]
   }, null, null, null, null, sessionManager, null);
+  runtime.chatHistory.addTurn(runtime.chatHistory.getActiveConversationId(), 'Previous local question', 'Previous local conversation note.');
   runtime.taskModeEnabled = false;
   runtime.maxGoalIterations = 2;
   runtime.isAnySearchEnabled = () => false;
@@ -142,7 +150,9 @@ async function main() {
   assert.strictEqual(plan.assistantMessage.tool_calls.length, 2);
 
   if (runtime.skillManager?.destroy) runtime.skillManager.destroy();
+  runtime.flushSessionState();
   runtime.jarvisSession?.destroy?.();
+  fs.rmSync(chatDataDir, { recursive: true, force: true });
   console.log('Unified tool routing, Ask Jarvis scoping, local history recall, and native provider contract passed.');
 }
 

@@ -127,14 +127,24 @@ contextBridge.exposeInMainWorld('adionAPI', {
     getTelemetry: () => ipcRenderer.invoke('enterprise:get-telemetry')
   },
 
-  // ADION Interactive Assistant & Session Memory
+  // ADION Interactive Assistant & Persistent Chat Threads
   session: {
     getHistory: () => ipcRenderer.invoke('session:get-history'),
     clearSession: () => ipcRenderer.invoke('session:clear'),
     newSession: () => ipcRenderer.invoke('session:new-session'),
-    sendChat: (message) => ipcRenderer.invoke('session:send-chat', message),
+    getChats: () => ipcRenderer.invoke('chat-history:list'),
+    getChat: (conversationId) => ipcRenderer.invoke('chat-history:get', conversationId),
+    createChat: () => ipcRenderer.invoke('chat-history:create'),
+    selectChat: (conversationId) => ipcRenderer.invoke('chat-history:select', conversationId),
+    deleteChat: (conversationId) => ipcRenderer.invoke('chat-history:delete', conversationId),
+    recordChatTurn: (turn) => ipcRenderer.invoke('chat-history:record-turn', turn),
+    sendChat: (message, conversationId) => ipcRenderer.invoke('session:send-chat', {
+      message,
+      ...(conversationId ? { conversationId } : {})
+    }),
     onUpdated: (callback) => ipcRenderer.on('session:updated', (e, data) => callback(data)),
     onCleared: (callback) => ipcRenderer.on('session:cleared', (e, data) => callback(data)),
+    onChatsUpdated: (callback) => ipcRenderer.on('chat-history:updated', (e, data) => callback(data)),
     onNotification: (callback) => ipcRenderer.on('adion:notification', (e, data) => callback(data))
   },
 

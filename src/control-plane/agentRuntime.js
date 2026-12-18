@@ -47,6 +47,7 @@ const {
 const { evaluateAction } = require('./actionConsent');
 const { createSettleWatcher } = require('./settleWatcher');
 const JarvisSession = require('./jarvisSession');
+const ChatHistoryStore = require('./chatHistoryStore');
 const SkillManager = require('./skills/skillManager');
 
 // Only expose functions that have a concrete AgentRuntime dispatch case. The
@@ -77,7 +78,29 @@ class AgentRuntime extends EventEmitter {
     this.vision = visionGrounder;
     this.vault = securityVault;
     this.sessionManager = sessionManager || new SessionManager();
-    this.jarvisSession = new JarvisSession();
+    this.jarvisSession = new JarvisSession({
+      dataDir: this.sessionManager.baseDataDir,
+      profileId: this.sessionManager.profileId,
+      isDefaultProfile: this.sessionManager.isDefaultProfile
+    });
+    const legacyInteractions = this.sessionManager.getHistory?.()?.interactions || [];
+    const legacyChatTurns = this.jarvisSession.conversationHistory.length > 0
+      ? this.jarvisSession.conversationHistory
+      : legacyInteractions
+        .filter((interaction) => interaction && interaction.source === 'jarvis-chat')
+        .map((interaction) => ({
+          timestamp: interaction.timestamp,
+          user: interaction.prompt?.raw || interaction.prompt?.transcription || '',
+          assistant: interaction.response?.feedback || interaction.feedback || '',
+          status: interaction.response?.status || 'success',
+          pageContext: interaction.page
+        }));
+    this.chatHistory = new ChatHistoryStore({
+      dataDir: this.jarvisSession.dataDir,
+      profileId: this.jarvisSession.profileId,
+      isDefaultProfile: this.jarvisSession.isDefaultProfile,
+      legacyTurns: legacyChatTurns
+    });
     this.terminalBridge = terminalBridge;
     this.stt = new STTEngine();
     this.ensureLocalStt = null; // Wired by main process to the bundled offline Whisper server.
@@ -1045,11 +1068,32 @@ class AgentRuntime extends EventEmitter {
     }
   }
 
+  startNewChatSession(reason = 'user') {
+    if (!this.chatHistory) return { success: false, reason: 'Chat history is unavailable' };
+    const conversation = this.chatHistory.createConversation();
+    return {
+      success: true,
+      reason,
+      conversationId: conversation.id,
+      activeConversationId: this.chatHistory.getActiveConversationId()
+    };
+  }
+
+  recordConversationTurn(source, conversationId, userMessage, assistantMessage, pageContext = {}, status = 'success') {
+    if (source === 'jarvis-chat' && this.chatHistory) {
+      return this.chatHistory.addTurn(conversationId, userMessage, assistantMessage, pageContext, status);
+    }
+    if (this.jarvisSession && typeof this.jarvisSession.addTurn === 'function') {
+      return this.jarvisSession.addTurn(userMessage, assistantMessage, pageContext, status);
+    }
+    return null;
+  }
+
   /**
    * Process incoming voice or natural language text command
    * Every command is planned by the AI model; there is no local fast path.
    */
-  async processCommand(rawInput, source = 'voice') {
+  async processCommand(rawInput, source = 'voice', options = {}) {
     if (!rawInput) return { success: false, reason: 'Empty command' };
     if (this.commandRunning) {
       if (typeof rawInput === 'string' && /^(?:stop|cancel|never mind|stop the task)[.!\s]*$/i.test(rawInput.trim())) {
@@ -1063,14 +1107,20 @@ class AgentRuntime extends EventEmitter {
     }
     this.commandRunning = true;
     try {
-      return await this._processCommand(rawInput, source);
+      return await this._processCommand(rawInput, source, options);
     } finally {
       this.commandRunning = false;
     }
   }
 
-  async _processCommand(rawInput, source = 'voice') {
+  async _processCommand(rawInput, source = 'voice', options = {}) {
     if (!rawInput) return;
+    const requestedConversationId = options && typeof options.conversationId === 'string'
+      ? options.conversationId
+      : null;
+    const chatConversationId = source === 'jarvis-chat'
+      ? (this.chatHistory?.getConversation(requestedConversationId)?.id || this.chatHistory?.getActiveConversationId() || null)
+      : null;
 
     // Support direct structured action objects or JSON strings
     let directAction = null;
@@ -1087,7 +1137,7 @@ class AgentRuntime extends EventEmitter {
 
     if (directAction) {
       this.setState(AgentState.EXECUTING_ACTION, { action: directAction });
-      const execRes = await this.executeIntent(directAction);
+      const execRes = await this.executeIntent(directAction, { conversationId: chatConversationId });
       const isOk = execRes ? execRes.success !== false : true;
       this.setState(AgentState.IDLE);
       this.sessionManager.recordInteraction({
@@ -1099,9 +1149,14 @@ class AgentRuntime extends EventEmitter {
         status: isOk ? 'success' : 'failed',
         feedback: execRes?.report || `Action ${directAction.type} finished`
       });
-      if (this.jarvisSession) {
-        this.jarvisSession.addTurn(JSON.stringify(directAction), isOk ? `Action ${directAction.type} executed` : `Action ${directAction.type} failed: ${execRes?.reason || 'not verified'}`, {}, isOk ? 'success' : 'failed');
-      }
+      this.recordConversationTurn(
+        source,
+        chatConversationId,
+        options?.userMessage || JSON.stringify(directAction),
+        isOk ? `Action ${directAction.type} executed` : `Action ${directAction.type} failed: ${execRes?.reason || 'not verified'}`,
+        {},
+        isOk ? 'success' : 'failed'
+      );
       return;
     }
 
@@ -1295,7 +1350,9 @@ class AgentRuntime extends EventEmitter {
     // Explicit conversation-history recall stays local. It does not collect
     // the active page, call the model, or enter the AnySearch path.
     if (!isComputerUse && isExplicitMemoryRequest(exactPrompt)) {
-      const historyText = this.sessionManager?.buildHistoryContext?.(exactPrompt, { maxTurns: 20, maxChars: 4500 }) || '';
+      const historyText = source === 'jarvis-chat'
+        ? this.chatHistory?.buildHistoryContext?.(chatConversationId, exactPrompt, { maxTurns: 20, maxChars: 4500 }) || ''
+        : this.sessionManager?.buildHistoryContext?.(exactPrompt, { maxTurns: 20, maxChars: 4500 }) || '';
       const memoryReply = historyText
         ? `Here is the relevant conversation history I can recall locally:\n\n${historyText}`
         : 'I do not have matching conversation history saved in this session yet.';
@@ -1311,7 +1368,7 @@ class AgentRuntime extends EventEmitter {
         status: 'success',
         feedback: memoryReply
       });
-      this.jarvisSession?.addTurn?.(exactPrompt, memoryReply, { localMemoryOnly: true });
+      this.recordConversationTurn(source, chatConversationId, exactPrompt, memoryReply, { localMemoryOnly: true });
       this.setState(AgentState.IDLE);
       return;
     }
@@ -1407,7 +1464,7 @@ class AgentRuntime extends EventEmitter {
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
       }
-      if (this.lastDOMSelector) {
+      if (source !== 'jarvis-chat' && this.lastDOMSelector) {
         pageContext.lastDOMSelector = this.lastDOMSelector;
       }
 
@@ -1431,15 +1488,18 @@ class AgentRuntime extends EventEmitter {
             }
             this.emit('adion-notification', { type: ok ? 'info' : 'warning', message: pcResult.report || 'PC run finished.' });
             this.setState(AgentState.IDLE);
+            const pcPageContext = { isComputerUse: true, pc: true };
+            const pcFeedback = pcResult.report || (pcResult.text ? String(pcResult.text).slice(0, 8000) : 'PC run finished.');
             this.sessionManager.recordInteraction({
               source,
               rawPrompt: exactPrompt,
               transcription: text,
-              pageContext: { isComputerUse: true, pc: true },
+              pageContext: pcPageContext,
               modelResponse: { actions: [] },
               status: ok ? 'success' : 'failed',
-              feedback: pcResult.report || ''
+              feedback: pcFeedback
             });
+            this.recordConversationTurn(source, chatConversationId, exactPrompt, pcFeedback, pcPageContext, ok ? 'success' : 'failed');
             return;
           }
         } catch (pcError) {
@@ -1484,9 +1544,12 @@ class AgentRuntime extends EventEmitter {
         });
       }
 
-      // 2. Retrieve conversation history - unified Jarvis session (200k context) & SessionManager
+      // Keep Ask Jarvis threads isolated: only the selected local chat contributes
+      // context. Voice and non-chat browser commands retain their legacy session memory.
       let conversationHistory = [];
-      if (this.jarvisSession && this.jarvisSession.conversationHistory && this.jarvisSession.conversationHistory.length > 0) {
+      if (source === 'jarvis-chat') {
+        conversationHistory = this.chatHistory?.getConversationHistory(chatConversationId, 100) || [];
+      } else if (this.jarvisSession && this.jarvisSession.conversationHistory && this.jarvisSession.conversationHistory.length > 0) {
         const jarvisTurns = typeof this.jarvisSession.getRecentTurns === 'function'
           ? this.jarvisSession.getRecentTurns(100)
           : this.jarvisSession.conversationHistory.slice(-100);
@@ -1517,11 +1580,12 @@ class AgentRuntime extends EventEmitter {
         }
       }
 
-      // Pass recentEntities & lastReferencedFile in pageContext for zero-latency coreference resolution
-      if (this.jarvisSession && this.jarvisSession.recentEntities) {
+      // Non-chat commands may use the legacy global coreference hints. Do not
+      // leak those hints into a separate Ask Jarvis conversation thread.
+      if (source !== 'jarvis-chat' && this.jarvisSession && this.jarvisSession.recentEntities) {
         pageContext.recentEntities = this.jarvisSession.recentEntities;
       }
-      if (this.lastReferencedFile) {
+      if (source !== 'jarvis-chat' && this.lastReferencedFile) {
         pageContext.lastReferencedFile = this.lastReferencedFile;
       }
 
@@ -1619,6 +1683,7 @@ class AgentRuntime extends EventEmitter {
             feedbackMsg = 'I could not generate a response. Please check your model connection and try again.';
             this.emit('feedback', { message: feedbackMsg, level: 'warning', isCompletion: true });
             this.sessionManager.recordInteraction({ source, rawPrompt: exactPrompt, transcription: text, pageContext, modelResponse: initialPlan, status: 'failed', feedback: feedbackMsg });
+            this.recordConversationTurn(source, chatConversationId, exactPrompt, feedbackMsg, pageContext, 'failed');
             return;
           }
 
@@ -1633,9 +1698,7 @@ class AgentRuntime extends EventEmitter {
             status: 'success',
             feedback: feedbackMsg
           });
-          if (this.jarvisSession) {
-            this.jarvisSession.addTurn(exactPrompt, feedbackMsg, pageContext);
-          }
+          this.recordConversationTurn(source, chatConversationId, exactPrompt, feedbackMsg, pageContext, 'success');
           return;
         }
 
@@ -1971,7 +2034,7 @@ class AgentRuntime extends EventEmitter {
               break;
             }
             console.log(`[AgentRuntime Action] Dispatching ${act.type} (step ${i + 1}/${actionsInTurn.length})`);
-            const execRes = await this.executeIntent(intent, { savedMemories });
+            const execRes = await this.executeIntent(intent, { savedMemories, conversationId: chatConversationId });
             if (runId !== this.goalRunId) return;
             const isSuccess = Boolean(execRes && execRes.success === true);
 
@@ -2398,10 +2461,7 @@ class AgentRuntime extends EventEmitter {
           feedback: completionMsg
         });
         
-        // Also record in Jarvis session
-        if (this.jarvisSession) {
-          this.jarvisSession.addTurn(exactPrompt, completionMsg, pageContext, goalAborted ? 'failed' : 'success');
-        }
+        this.recordConversationTurn(source, chatConversationId, exactPrompt, completionMsg, pageContext, goalAborted ? 'failed' : 'success');
         this.emit('feedback', { message: completionMsg, level: goalAborted ? 'warning' : 'success', isCompletion: true });
         this.emit('adion-notification', {
           type: goalAborted ? 'warning' : 'success',
@@ -2426,6 +2486,7 @@ class AgentRuntime extends EventEmitter {
         status: 'failed',
         feedback: noPlanMsg
       });
+      this.recordConversationTurn(source, chatConversationId, exactPrompt, noPlanMsg, pageContext, 'failed');
     } catch (err) {
       console.warn('[AgentRuntime] Handled fault:', err.message);
       const generalizedMsg = ['MODEL_FAILED', 'MODEL_MISSING'].includes(err.code)
@@ -2443,6 +2504,7 @@ class AgentRuntime extends EventEmitter {
         status: 'error',
         feedback: generalizedMsg
       });
+      this.recordConversationTurn(source, chatConversationId, exactPrompt, generalizedMsg, pageContext, 'error');
 
       if (!this.continuousVoice) {
         setTimeout(() => this.setState(AgentState.IDLE), 2500);
@@ -2583,7 +2645,9 @@ class AgentRuntime extends EventEmitter {
         if (intent.query && this.model) {
           try {
             const pageContext = await this.getActivePageContext();
-            const history = this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : [];
+            const history = options.conversationId && this.chatHistory
+              ? this.chatHistory.getConversationHistory(options.conversationId, 5)
+              : (this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : []);
             
             const response = await this.model.synthesizeAnswer(intent.query, pageContext, history, {
               savedMemories: Array.isArray(options.savedMemories) ? options.savedMemories : []
@@ -3086,11 +3150,13 @@ class AgentRuntime extends EventEmitter {
         // Multi-turn conversational memory: if secretCode, contact, or message not in current turn, check recent session interactions
         if (this.sessionManager) {
           try {
-            const history = (this.sessionManager.getHistory().interactions || []).slice(-10);
+            const history = options.conversationId && this.chatHistory
+              ? (this.chatHistory.getConversation(options.conversationId)?.turns || []).slice(-10)
+              : (this.sessionManager.getHistory().interactions || []).slice(-10);
             for (let i = history.length - 1; i >= 0; i--) {
               const entry = history[i];
-              const raw = entry.prompt?.raw || entry.prompt?.transcription || entry.rawPrompt || '';
-              const actions = entry.response?.actions || entry.modelResponse?.actions || [];
+              const raw = entry.prompt?.raw || entry.prompt?.transcription || entry.rawPrompt || entry.user || '';
+              const actions = entry.response?.actions || entry.modelResponse?.actions || entry.actions || [];
               const pastWa = actions.find(a => a.type === 'WHATSAPP_CHAT_SEND' || a.type === 'WHATSAPP_SEND');
 
               if (!contact && pastWa) {
@@ -3369,7 +3435,7 @@ class AgentRuntime extends EventEmitter {
         // Coreference & Follow-up correction resolution (e.g. "I said red, not white", "no, turn it yellow")
         const rawText = String(intent.raw || '').toLowerCase();
         const isFollowUp = /(i said|not (white|red|green|blue|black|yellow)|instead|make it|turn it|change it|no,)/i.test(rawText);
-        if ((!selector || selector === 'body' || selector === 'button') && isFollowUp && this.lastDOMSelector) {
+        if (!options.conversationId && (!selector || selector === 'body' || selector === 'button') && isFollowUp && this.lastDOMSelector) {
           console.log(`[AgentRuntime Coreference] Re-targeting follow-up correction to previous element: ${this.lastDOMSelector}`);
           selector = this.lastDOMSelector;
         }
@@ -3389,8 +3455,8 @@ class AgentRuntime extends EventEmitter {
           // Active Dual Tracking: Render Chrome Inspect Overlay on modified element
           await this.renderChromeInspectOverlay(activeTab, res.resolvedSelector || selector, 'MODIFY', 2200);
 
-          // Remember last modified selector for conversational context / follow-ups
-          this.lastDOMSelector = res.resolvedSelector || selector;
+          // Preserve the legacy selector hint only outside isolated chat threads.
+          if (!options.conversationId) this.lastDOMSelector = res.resolvedSelector || selector;
 
           // File System Integration: If active tab is a local file, persist changes to disk
           let persisted = false;
@@ -6677,6 +6743,7 @@ class AgentRuntime extends EventEmitter {
   flushSessionState() {
     try { if (this.sessionManager && typeof this.sessionManager.flushToFile === 'function') this.sessionManager.flushToFile({ immediate: true }); } catch (_) {}
     try { if (this.jarvisSession && typeof this.jarvisSession.flushToFile === 'function') this.jarvisSession.flushToFile({ immediate: true }); } catch (_) {}
+    try { if (this.chatHistory && typeof this.chatHistory.flushToFile === 'function') this.chatHistory.flushToFile({ immediate: true }); } catch (_) {}
   }
 }
 

@@ -1,7 +1,7 @@
 'use strict';
 
 const assert = require('assert');
-const { classifyEndpoint, buildCapabilityCards, buildRecentHistoryEntries } = require('../src/shared/capabilitySummary');
+const { classifyEndpoint, buildCapabilityCards } = require('../src/shared/capabilitySummary');
 
 function getCard(cards, id) {
   const card = cards.find((item) => item.id === id);
@@ -32,20 +32,6 @@ function runTests() {
   assert.ok(!publicEndpoint.label.includes('must-not-leak'));
   assert.strictEqual(classifyEndpoint('file:///tmp/model').kind, 'unknown');
   assert.strictEqual(classifyEndpoint('not a URL').kind, 'unknown');
-
-  const historySummary = buildRecentHistoryEntries({
-    totalInteractions: 10,
-    interactions: Array.from({ length: 10 }, (_, index) => ({
-      timestamp: `2026-01-${String(index + 1).padStart(2, '0')}T12:00:00.000Z`,
-      source: 'jarvis-chat',
-      prompt: { raw: index === 9 ? 'x'.repeat(600) : `user turn ${index}` },
-      response: { thought: 'PRIVATE INTERNAL THOUGHT', feedback: `reply ${index}`, status: 'success' }
-    }))
-  }, 3);
-  assert.strictEqual(historySummary.totalInteractions, 10);
-  assert.deepStrictEqual(historySummary.entries.map((entry) => entry.prompt), ['user turn 7', 'user turn 8', 'x'.repeat(500)]);
-  assert.strictEqual(historySummary.entries[2].response, 'reply 9');
-  assert.ok(!JSON.stringify(historySummary).includes('PRIVATE INTERNAL THOUGHT'));
 
   const cards = buildCapabilityCards({
     settings: {

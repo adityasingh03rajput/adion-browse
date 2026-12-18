@@ -475,22 +475,6 @@
           </div>
         </div>
         <div class="capability-grid" id="capabilityGrid" aria-live="polite" aria-busy="false"></div>
-        <details class="capability-history" id="capabilityHistoryDetails">
-          <summary class="capability-history-summary">
-            <span>Recent chat history</span>
-            <span class="capability-history-count" id="capabilityHistoryCount">Expand to load</span>
-          </summary>
-          <div class="capability-history-body">
-            <p class="capability-history-note">Latest interactions from the current local session. This list loads only when expanded; viewing it does not send it to a provider. Entries may contain personal text, and recent context may still be included in future model requests as noted above. Archived sessions are not shown in this list.</p>
-            <div class="capability-history-tools">
-              <span class="capability-history-status" id="capabilityHistoryStatus" role="status" aria-live="polite">Expand this section to load history.</span>
-              <button type="button" class="btn-sm btn-secondary" id="btnRefreshCapabilityHistory">Refresh history</button>
-            </div>
-            <ol class="capability-history-list" id="capabilityHistoryList" aria-live="polite" aria-busy="false">
-              <li class="capability-history-empty">Expand to load recent interactions.</li>
-            </ol>
-          </div>
-        </details>
         <p class="capability-status-line" id="capabilityStatusLine" role="status" aria-live="polite">Open this panel or choose Refresh to check current status.</p>
         <div class="capability-modal-footer">
           <span>Readiness is not a guarantee of a successful task.</span>
@@ -797,11 +781,11 @@
           </div>
         </div>
         <div class="adion-header-actions">
-          <button class="btn-adion-action" id="btnNewSession" title="Clear current session memory">
+          <button class="btn-adion-action" id="btnNewSession" title="Start a separate chat without removing saved conversations">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
               <path d="M12 5v14M5 12h14"></path>
             </svg>
-            New Session
+            New Chat
           </button>
           <button class="btn-adion-close" id="btnCloseAdion">&times;</button>
         </div>
@@ -915,11 +899,19 @@
           </svg>
         </div>
         <div class="side-panel-brand-text">
-          <span class="side-panel-title">Adion Copilot</span>
+          <span class="side-panel-title" id="copilotChatTitle">New chat</span>
           <span class="side-panel-status-tag" id="copilotStatusPill">Ready</span>
         </div>
       </div>
       <div class="side-panel-header-actions">
+        <button class="btn-side-panel-chat" id="btnChatHistory" title="Chat history" aria-label="Open chat history" aria-haspopup="dialog" aria-expanded="false" aria-controls="chatHistoryPopover">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 12a9 9 0 1 0 2.64-6.36L3 8"></path><path d="M3 3v5h5"></path><path d="M12 7v5l3 2"></path>
+          </svg>
+        </button>
+        <button class="btn-side-panel-chat" id="btnNewChat" title="New chat" aria-label="Start a new chat">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M12 5v14M5 12h14"></path></svg>
+        </button>
         <button class="btn-side-panel-options" id="btnSidePanelOptions" title="Capabilities & privacy" aria-label="Open capabilities and privacy overview" aria-haspopup="dialog" aria-controls="capabilityModal">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
             <circle cx="12" cy="5" r="2"></circle>
@@ -929,6 +921,18 @@
         </button>
         <button class="btn-side-panel-close" id="btnCloseSidePanel" title="Close Copilot (Ctrl+J)">&times;</button>
       </div>
+    </div>
+
+    <div class="chat-history-popover" id="chatHistoryPopover" role="dialog" aria-label="Chat history" hidden>
+      <div class="chat-history-popover-header">
+        <strong>Chat history</strong>
+        <button type="button" class="chat-history-dismiss" id="btnCloseChatHistory" aria-label="Close chat history">&times;</button>
+      </div>
+      <button type="button" class="chat-history-new" id="btnHistoryNewChat">
+        <span aria-hidden="true">+</span> New chat
+      </button>
+      <div class="chat-history-list" id="chatHistoryList" role="list"></div>
+      <p class="chat-history-empty" id="chatHistoryEmpty" hidden>No saved chats yet. Start a new chat to begin.</p>
     </div>
 
     <!-- Quick Mode Control Strip -->

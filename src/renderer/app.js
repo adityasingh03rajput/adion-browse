@@ -42,11 +42,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const btnRefreshCapabilities = document.getElementById('btnRefreshCapabilities');
   const capabilityGrid = document.getElementById('capabilityGrid');
   const capabilityStatusLine = document.getElementById('capabilityStatusLine');
-  const capabilityHistoryDetails = document.getElementById('capabilityHistoryDetails');
-  const capabilityHistoryCount = document.getElementById('capabilityHistoryCount');
-  const capabilityHistoryStatus = document.getElementById('capabilityHistoryStatus');
-  const capabilityHistoryList = document.getElementById('capabilityHistoryList');
-  const btnRefreshCapabilityHistory = document.getElementById('btnRefreshCapabilityHistory');
   const btnCapabilitiesOpenSettings = document.getElementById('btnCapabilitiesOpenSettings');
   const settingSearchEngine = document.getElementById('settingSearchEngine');
   const settingShieldsDefault = document.getElementById('settingShieldsDefault');
@@ -82,6 +77,13 @@ document.addEventListener('DOMContentLoaded', () => {
   // Chrome Gemini-Architecture Copilot Side Panel Elements
   const btnAskAdion = document.getElementById('btnAskAdion');
   const adionSidePanel = document.getElementById('adionSidePanel');
+  const btnChatHistory = document.getElementById('btnChatHistory');
+  const btnNewChat = document.getElementById('btnNewChat');
+  const btnHistoryNewChat = document.getElementById('btnHistoryNewChat');
+  const chatHistoryPopover = document.getElementById('chatHistoryPopover');
+  const chatHistoryList = document.getElementById('chatHistoryList');
+  const chatHistoryEmpty = document.getElementById('chatHistoryEmpty');
+  const copilotChatTitle = document.getElementById('copilotChatTitle');
   const btnSidePanelOptions = document.getElementById('btnSidePanelOptions');
   const btnCloseSidePanel = document.getElementById('btnCloseSidePanel');
   const sidePanelPageTitle = document.getElementById('sidePanelPageTitle');
@@ -94,6 +96,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let currentTabs = [];
   let currentActiveTabId = null;
+  let activeChatId = null;
+  let chatRequestInFlight = 0;
   let currentActiveUrl = '';
   let currentActiveTitle = '';
   let currentDomain = '';
@@ -978,7 +982,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (window.adionAPI && window.adionAPI.agent && typeof window.adionAPI.agent.sendCommand === 'function') {
         await window.adionAPI.agent.sendCommand(task);
       } else if (window.adionAPI && window.adionAPI.session && typeof window.adionAPI.session.sendChat === 'function') {
-        await window.adionAPI.session.sendChat(task);
+        await sendCurrentChat(task);
       }
       loadSessionHistory();
     } catch (err) {
@@ -1349,106 +1353,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  let capabilityHistoryRefreshGeneration = 0;
-
-  async function refreshCapabilityHistory() {
-    if (!capabilityHistoryList) return;
-    const generation = ++capabilityHistoryRefreshGeneration;
-    capabilityHistoryList.setAttribute('aria-busy', 'true');
-    if (capabilityHistoryCount) capabilityHistoryCount.textContent = 'Loading…';
-    if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'Loading recent local interactions…';
-    if (btnRefreshCapabilityHistory) btnRefreshCapabilityHistory.disabled = true;
-
-    try {
-      const sessionApi = window.adionAPI && window.adionAPI.session;
-      if (!sessionApi || typeof sessionApi.getHistory !== 'function') {
-        throw new Error('Session history API is unavailable');
-      }
-      const history = await sessionApi.getHistory();
-      if (generation !== capabilityHistoryRefreshGeneration) return;
-
-      const summary = window.AdionCapabilitySummary &&
-        typeof window.AdionCapabilitySummary.buildRecentHistoryEntries === 'function'
-        ? window.AdionCapabilitySummary.buildRecentHistoryEntries(history, 8)
-        : null;
-      if (!summary) throw new Error('History summary is unavailable');
-
-      capabilityHistoryList.replaceChildren();
-      if (capabilityHistoryCount) {
-        capabilityHistoryCount.textContent = summary.totalInteractions > 0
-          ? `${Math.min(summary.entries.length, summary.totalInteractions)} of ${summary.totalInteractions}`
-          : 'No entries';
-      }
-
-      if (summary.entries.length === 0) {
-        const empty = document.createElement('li');
-        empty.className = 'capability-history-empty';
-        empty.textContent = 'No recorded interactions in this session yet.';
-        capabilityHistoryList.appendChild(empty);
-        if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'No recent chat history is available for this session.';
-        return;
-      }
-
-      for (const entry of summary.entries) {
-        const item = document.createElement('li');
-        item.className = 'capability-history-entry';
-
-        const header = document.createElement('div');
-        header.className = 'capability-history-entry-header';
-        const source = document.createElement('span');
-        source.className = 'capability-history-source';
-        source.textContent = entry.source ? entry.source.toUpperCase() : 'CHAT';
-        const timestamp = document.createElement('time');
-        timestamp.className = 'capability-history-time';
-        const date = new Date(entry.timestamp);
-        timestamp.textContent = entry.timestamp && !Number.isNaN(date.getTime())
-          ? date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
-          : 'Time unavailable';
-        if (entry.timestamp && !Number.isNaN(date.getTime())) timestamp.dateTime = date.toISOString();
-        header.append(source, timestamp);
-
-        const userLabel = document.createElement('strong');
-        userLabel.className = 'capability-history-label';
-        userLabel.textContent = 'You';
-        const userText = document.createElement('p');
-        userText.className = 'capability-history-text';
-        userText.textContent = entry.prompt || 'No prompt text recorded.';
-
-        const assistantLabel = document.createElement('strong');
-        assistantLabel.className = 'capability-history-label';
-        assistantLabel.textContent = 'Adion';
-        const assistantText = document.createElement('p');
-        assistantText.className = 'capability-history-text capability-history-response';
-        assistantText.textContent = entry.response || (entry.status === 'success'
-          ? 'Interaction completed; no reply text was saved.'
-          : 'No reply text was saved.');
-
-        item.append(header, userLabel, userText, assistantLabel, assistantText);
-        capabilityHistoryList.appendChild(item);
-      }
-
-      if (capabilityHistoryStatus) {
-        capabilityHistoryStatus.textContent = summary.totalInteractions > summary.entries.length
-          ? `Showing the latest ${summary.entries.length} of ${summary.totalInteractions} local interactions.`
-          : `Showing ${summary.entries.length} local interaction${summary.entries.length === 1 ? '' : 's'}.`;
-      }
-    } catch (_) {
-      if (generation !== capabilityHistoryRefreshGeneration) return;
-      capabilityHistoryList.replaceChildren();
-      const unavailable = document.createElement('li');
-      unavailable.className = 'capability-history-empty';
-      unavailable.textContent = 'Recent chat history could not be loaded.';
-      capabilityHistoryList.appendChild(unavailable);
-      if (capabilityHistoryCount) capabilityHistoryCount.textContent = 'Unavailable';
-      if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'The local session history is unavailable.';
-    } finally {
-      if (generation === capabilityHistoryRefreshGeneration) {
-        capabilityHistoryList.setAttribute('aria-busy', 'false');
-        if (btnRefreshCapabilityHistory) btnRefreshCapabilityHistory.disabled = false;
-      }
-    }
-  }
-
   async function refreshCapabilityOverview() {
     if (!capabilityGrid) return;
     const generation = ++capabilityRefreshGeneration;
@@ -1500,7 +1404,6 @@ document.addEventListener('DOMContentLoaded', () => {
       ? window.AdionCapabilitySummary.buildCapabilityCards(snapshot)
       : [];
     renderCapabilityCards(cards);
-    if (capabilityHistoryDetails && capabilityHistoryDetails.open) refreshCapabilityHistory();
 
     const failedChecks = [manifest, settings, providersData, memories, terminal, desktop, taskMode, localStt, mcp]
       .filter((value) => value === null).length + (typeof voiceTtsEnabled === 'boolean' ? 0 : 1);
@@ -1542,7 +1445,7 @@ document.addEventListener('DOMContentLoaded', () => {
     capabilityModal.addEventListener('keydown', (e) => {
       if (e.key !== 'Tab' || !capabilityModal.classList.contains('show')) return;
       const focusable = Array.from(capabilityModal.querySelectorAll(
-        'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
       )).filter((element) => element.getClientRects().length > 0 && element.getAttribute('aria-hidden') !== 'true');
       if (focusable.length === 0) {
         e.preventDefault();
@@ -1557,19 +1460,6 @@ document.addEventListener('DOMContentLoaded', () => {
         e.preventDefault();
         first.focus();
       }
-    });
-  }
-
-  if (capabilityHistoryDetails) {
-    capabilityHistoryDetails.addEventListener('toggle', () => {
-      if (capabilityHistoryDetails.open) refreshCapabilityHistory();
-    });
-  }
-
-  if (btnRefreshCapabilityHistory) {
-    btnRefreshCapabilityHistory.addEventListener('click', (e) => {
-      e.stopPropagation();
-      refreshCapabilityHistory();
     });
   }
 
@@ -1603,6 +1493,7 @@ document.addEventListener('DOMContentLoaded', () => {
       window.adionAPI.setSidePanelOpen(true);
     }
     updatePageSharingContext();
+    loadChatHistory();
     setTimeout(() => {
       if (sidePanelInput) sidePanelInput.focus();
     }, 50);
@@ -1610,6 +1501,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function closeSidePanel() {
     if (!adionSidePanel) return;
+    setChatHistoryPopoverOpen(false);
     adionSidePanel.classList.remove('open');
     if (btnAskAdion) btnAskAdion.classList.remove('active');
     if (window.adionAPI && typeof window.adionAPI.setSidePanelOpen === 'function') {
@@ -2038,42 +1930,261 @@ document.addEventListener('DOMContentLoaded', () => {
     return formatted;
   }
 
-  function updateCopilotPanel() {
-    // Refresh Copilot panel with latest session history
-    if (window.adionAPI && window.adionAPI.session) {
-      window.adionAPI.session.getHistory().then(history => {
-        const interactions = history.interactions || [];
-        const recent = interactions.slice(-10);
-        
-        // Get timeline container
-        const timeline = document.getElementById('sidePanelTimeline');
-        if (timeline) {
-          // If a task is actively running, don't wipe the live execution card
-          if (activeAntigravityCard && !activeAntigravityCard.isDone) {
-            return;
-          }
-          // Clear and rebuild timeline
-          timeline.innerHTML = '';
-          lastAssistantMsgText = '';
-          lastAssistantMsgTime = 0;
-          
-          // Add conversation entries
-          recent.forEach((entry) => {
-            const userMsg = entry.prompt?.raw || entry.prompt?.transcription || '';
-            const agentMsg = entry.response?.response || entry.response?.reply || entry.feedback || (typeof entry.response === 'string' ? entry.response : '');
-            
-            if (userMsg) {
-              appendCopilotUserMessage(userMsg);
-            }
-            if (agentMsg) {
-              appendCopilotAssistantResponse(agentMsg);
-            }
-          });
-        }
-      }).catch(err => {
-        console.warn('[Copilot] Could not update panel:', err);
+  function formatChatDate(value) {
+    const date = new Date(value || '');
+    if (Number.isNaN(date.getTime())) return '';
+    return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+  }
+
+  function renderChatHistoryList(state) {
+    if (!chatHistoryList) return;
+    const conversations = Array.isArray(state?.conversations) ? state.conversations : [];
+    const savedChats = conversations.filter((conversation) => conversation.turnCount > 0);
+    chatHistoryList.replaceChildren();
+    if (chatHistoryEmpty) chatHistoryEmpty.hidden = savedChats.length > 0;
+
+    for (const conversation of savedChats) {
+      const row = document.createElement('div');
+      row.className = 'chat-history-item';
+      row.setAttribute('role', 'listitem');
+      if (conversation.id === activeChatId) row.setAttribute('aria-current', 'true');
+
+      const select = document.createElement('button');
+      select.type = 'button';
+      select.className = 'chat-history-select';
+      select.disabled = chatRequestInFlight > 0;
+      select.setAttribute('aria-label', `Open chat: ${conversation.title || 'New chat'}`);
+
+      const title = document.createElement('span');
+      title.className = 'chat-history-item-title';
+      title.textContent = conversation.title || 'New chat';
+      const preview = document.createElement('span');
+      preview.className = 'chat-history-item-preview';
+      preview.textContent = conversation.preview || 'No messages';
+      const time = document.createElement('span');
+      time.className = 'chat-history-item-time';
+      time.textContent = formatChatDate(conversation.updatedAt);
+      select.append(title, preview, time);
+      select.addEventListener('click', () => selectChatConversation(conversation.id));
+
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'chat-history-delete';
+      remove.disabled = chatRequestInFlight > 0;
+      remove.title = `Delete ${conversation.title || 'chat'}`;
+      remove.setAttribute('aria-label', `Delete chat: ${conversation.title || 'New chat'}`);
+      remove.textContent = '×';
+      remove.addEventListener('click', (event) => {
+        event.stopPropagation();
+        deleteChatConversation(conversation.id);
+      });
+
+      row.append(select, remove);
+      chatHistoryList.appendChild(row);
+    }
+  }
+
+  function renderCopilotConversation(conversation) {
+    if (!sidePanelTimeline) return;
+    if (activeAntigravityCard && !activeAntigravityCard.isDone) return;
+    sidePanelTimeline.replaceChildren();
+    lastAssistantMsgText = '';
+    lastAssistantMsgTime = 0;
+    const turns = Array.isArray(conversation?.turns) ? conversation.turns : [];
+    if (sidePanelEmptyState) sidePanelEmptyState.style.display = turns.length > 0 ? 'none' : '';
+    for (const turn of turns) {
+      if (turn.user) appendCopilotUserMessage(turn.user);
+      if (turn.assistant) appendCopilotAssistantResponse(turn.assistant);
+    }
+  }
+
+  function renderAdionConversation(conversation) {
+    if (!adionTimeline) return;
+    const turns = Array.isArray(conversation?.turns) ? conversation.turns : [];
+    if (adionSessionId) adionSessionId.textContent = `Chat: ${conversation?.title || 'New chat'}`;
+    if (adionInteractionCount) adionInteractionCount.textContent = `${turns.length} ${turns.length === 1 ? 'Exchange' : 'Exchanges'}`;
+    adionTimeline.replaceChildren();
+
+    if (turns.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'adion-empty-state';
+      const title = document.createElement('div');
+      title.className = 'empty-title';
+      title.textContent = 'A new chat is ready';
+      const description = document.createElement('p');
+      description.textContent = 'Your conversations are saved locally and kept separate. Send a message to begin.';
+      empty.append(title, description);
+      adionTimeline.appendChild(empty);
+      return;
+    }
+
+    for (const turn of turns) {
+      const card = document.createElement('article');
+      card.className = 'adion-interaction-card';
+      const header = document.createElement('div');
+      header.className = 'adion-card-header';
+      const badge = document.createElement('span');
+      badge.className = 'adion-source-badge';
+      badge.textContent = 'CHAT';
+      const time = document.createElement('time');
+      const timestamp = new Date(turn.timestamp || '');
+      time.textContent = Number.isNaN(timestamp.getTime())
+        ? ''
+        : timestamp.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      header.append(badge, time);
+
+      const promptRow = document.createElement('div');
+      promptRow.className = 'adion-prompt-row';
+      const userLabel = document.createElement('span');
+      userLabel.className = 'adion-user-label';
+      userLabel.textContent = 'YOU';
+      const prompt = document.createElement('span');
+      prompt.className = 'adion-prompt-text';
+      prompt.textContent = turn.user || '';
+      promptRow.append(userLabel, prompt);
+
+      const responseRow = document.createElement('div');
+      responseRow.className = 'adion-response-row';
+      if (turn.status && !['success', 'completed'].includes(String(turn.status).toLowerCase())) {
+        responseRow.style.borderLeftColor = '#ff4b4b';
+      }
+      const assistantLabel = document.createElement('span');
+      assistantLabel.className = 'adion-bot-label';
+      assistantLabel.textContent = 'ADION';
+      const response = document.createElement('div');
+      response.className = 'adion-thought-text';
+      response.textContent = turn.assistant || 'No reply was saved.';
+      responseRow.append(assistantLabel, response);
+      card.append(header, promptRow, responseRow);
+      adionTimeline.appendChild(card);
+    }
+    adionTimeline.scrollTop = adionTimeline.scrollHeight;
+  }
+
+  function setChatHistoryPopoverOpen(open) {
+    if (!chatHistoryPopover || !btnChatHistory) return;
+    chatHistoryPopover.hidden = !open;
+    btnChatHistory.setAttribute('aria-expanded', String(Boolean(open)));
+  }
+
+  async function loadChatHistory() {
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!sessionApi || typeof sessionApi.getChats !== 'function' || typeof sessionApi.getChat !== 'function') return null;
+
+    try {
+      const state = await sessionApi.getChats();
+      if (!state) return null;
+      activeChatId = state.activeConversationId || null;
+      renderChatHistoryList(state);
+      const conversation = activeChatId ? await sessionApi.getChat(activeChatId) : null;
+      if (copilotChatTitle) {
+        copilotChatTitle.textContent = conversation?.title || 'New chat';
+        copilotChatTitle.title = conversation?.title || 'New chat';
+      }
+      renderCopilotConversation(conversation);
+      renderAdionConversation(conversation);
+      return conversation;
+    } catch (err) {
+      console.warn('[Chat History] Could not load conversations:', err);
+      return null;
+    }
+  }
+
+  async function selectChatConversation(conversationId) {
+    if (chatRequestInFlight > 0) {
+      showAdionToast('Wait for the current reply before switching chats.', 'info');
+      return;
+    }
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!sessionApi || typeof sessionApi.selectChat !== 'function') return;
+    const selected = await sessionApi.selectChat(conversationId);
+    if (!selected) return;
+    activeChatId = selected.id;
+    setChatHistoryPopoverOpen(false);
+    await loadChatHistory();
+  }
+
+  async function createNewChat() {
+    if (chatRequestInFlight > 0) {
+      showAdionToast('Wait for the current reply before starting another chat.', 'info');
+      return null;
+    }
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!sessionApi || typeof sessionApi.createChat !== 'function') return null;
+    const conversation = await sessionApi.createChat();
+    if (conversation) activeChatId = conversation.id;
+    setChatHistoryPopoverOpen(false);
+    await loadChatHistory();
+    if (sidePanelInput && adionSidePanel?.classList.contains('open')) sidePanelInput.focus();
+    return conversation;
+  }
+
+  async function deleteChatConversation(conversationId) {
+    if (chatRequestInFlight > 0) {
+      showAdionToast('Wait for the current reply before deleting a chat.', 'info');
+      return;
+    }
+    if (!window.confirm('Delete this saved conversation? This cannot be undone.')) return;
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!sessionApi || typeof sessionApi.deleteChat !== 'function') return;
+    await sessionApi.deleteChat(conversationId);
+    await loadChatHistory();
+  }
+
+  function updateChatHistoryControls() {
+    const busy = chatRequestInFlight > 0;
+    if (btnNewChat) btnNewChat.disabled = busy;
+    if (btnHistoryNewChat) btnHistoryNewChat.disabled = busy;
+    if (btnNewSession) btnNewSession.disabled = busy;
+    if (chatHistoryList) {
+      chatHistoryList.querySelectorAll('button').forEach((button) => {
+        button.disabled = busy;
       });
     }
+  }
+
+  async function sendCurrentChat(message) {
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!sessionApi || typeof sessionApi.sendChat !== 'function') throw new Error('Chat service is unavailable.');
+    if (!activeChatId) await loadChatHistory();
+    const conversationId = activeChatId;
+    chatRequestInFlight++;
+    updateChatHistoryControls();
+    try {
+      return await sessionApi.sendChat(message, conversationId);
+    } finally {
+      chatRequestInFlight = Math.max(0, chatRequestInFlight - 1);
+      updateChatHistoryControls();
+      await loadChatHistory();
+    }
+  }
+
+  async function runReflexActionInCurrentChat(decision, userMessage) {
+    const sessionApi = window.adionAPI && window.adionAPI.session;
+    if (!activeChatId) await loadChatHistory();
+    chatRequestInFlight++;
+    updateChatHistoryControls();
+    try {
+      const result = await executeReflexDecision(decision);
+      if (result?.executed && sessionApi && typeof sessionApi.recordChatTurn === 'function') {
+        const actionName = decision.action?.type || decision.intent || 'browser action';
+        await sessionApi.recordChatTurn({
+          conversationId: activeChatId,
+          user: userMessage,
+          assistant: `Completed ${actionName.replace(/_/g, ' ').toLowerCase()}.`,
+          status: 'success'
+        });
+      }
+      return result;
+    } finally {
+      chatRequestInFlight = Math.max(0, chatRequestInFlight - 1);
+      updateChatHistoryControls();
+      await loadChatHistory();
+    }
+  }
+
+  function updateCopilotPanel() {
+    loadChatHistory();
   }
 
   async function submitSidePanelTask(specifiedTask = null) {
@@ -2095,7 +2206,7 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       // The session route tags this request as jarvis-chat so the optional web-research fallback is scoped to Ask Jarvis.
       if (window.adionAPI && window.adionAPI.session && typeof window.adionAPI.session.sendChat === 'function') {
-        await window.adionAPI.session.sendChat(task);
+        await sendCurrentChat(task);
       } else if (window.adionAPI && window.adionAPI.agent && typeof window.adionAPI.agent.sendCommand === 'function') {
         await window.adionAPI.agent.sendCommand(task);
       }
@@ -2121,6 +2232,44 @@ document.addEventListener('DOMContentLoaded', () => {
     btnCloseSidePanel.addEventListener('click', (e) => {
       e.stopPropagation();
       closeSidePanel();
+    });
+  }
+
+  if (btnChatHistory) {
+    btnChatHistory.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      const shouldOpen = Boolean(chatHistoryPopover && chatHistoryPopover.hidden);
+      setChatHistoryPopoverOpen(shouldOpen);
+      if (shouldOpen) await loadChatHistory();
+    });
+  }
+
+  const btnCloseChatHistory = document.getElementById('btnCloseChatHistory');
+  if (btnCloseChatHistory) {
+    btnCloseChatHistory.addEventListener('click', (event) => {
+      event.stopPropagation();
+      setChatHistoryPopoverOpen(false);
+      if (btnChatHistory) btnChatHistory.focus();
+    });
+  }
+
+  if (btnNewChat) btnNewChat.addEventListener('click', () => createNewChat());
+  if (btnHistoryNewChat) btnHistoryNewChat.addEventListener('click', () => createNewChat());
+
+  document.addEventListener('click', (event) => {
+    if (chatHistoryPopover && !chatHistoryPopover.hidden &&
+        !chatHistoryPopover.contains(event.target) &&
+        !(btnChatHistory && btnChatHistory.contains(event.target))) {
+      setChatHistoryPopoverOpen(false);
+    }
+  });
+
+  if (chatHistoryPopover) {
+    chatHistoryPopover.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        setChatHistoryPopoverOpen(false);
+        if (btnChatHistory) btnChatHistory.focus();
+      }
     });
   }
 
@@ -4139,76 +4288,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // --- Session Memory Loader & Timeline Renderer ---
   async function loadSessionHistory() {
-    if (!window.adionAPI || !window.adionAPI.session) return;
-    try {
-      const history = await window.adionAPI.session.getHistory();
-      if (!history) return;
-
-      if (adionSessionId) {
-        adionSessionId.innerText = `Session: ${history.sessionId || 'Active'}`;
-      }
-      if (adionInteractionCount) {
-        adionInteractionCount.innerText = `${history.totalInteractions || 0} Exchanges`;
-      }
-
-      if (!adionTimeline) return;
-
-      if (!history.interactions || history.interactions.length === 0) {
-        adionTimeline.innerHTML = `
-          <div class="adion-empty-state" id="adionEmptyState">
-            <div class="empty-icon">
-              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#00f2fe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-              </svg>
-            </div>
-            <div class="empty-title">Session Memory Initialized</div>
-            <p>No commands executed yet in this session. Speak hands-free or enter a prompt below to interact with ADION.</p>
-          </div>
-        `;
-        return;
-      }
-
-      adionTimeline.innerHTML = '';
-      history.interactions.forEach((item) => {
-        const card = document.createElement('div');
-        card.className = 'adion-interaction-card';
-
-        const timeStr = item.timestamp ? new Date(item.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
-        const sourceBadge = item.source ? item.source.toUpperCase() : 'VOICE';
-        const rawPrompt = item.prompt?.raw || item.prompt?.transcription || 'Command executed';
-        const thought = item.response?.thought || item.response?.feedback || 'Action completed';
-        const isError = item.response?.status === 'error';
-
-        let actionTags = '';
-        if (Array.isArray(item.response?.actions) && item.response.actions.length > 0) {
-          actionTags = item.response.actions.map(a => `<span class="adion-action-tag">${a.type || 'ACTION'}</span>`).join(' ');
-        }
-
-        card.innerHTML = `
-          <div class="adion-card-header">
-            <span class="adion-source-badge">${sourceBadge}</span>
-            <span>${timeStr}</span>
-          </div>
-          <div class="adion-prompt-row">
-            <span class="adion-user-label">USER</span>
-            <span class="adion-prompt-text">${rawPrompt}</span>
-          </div>
-          <div class="adion-response-row" style="${isError ? 'border-left-color:#ff4b4b;' : ''}">
-            <span class="adion-bot-label" style="${isError ? 'color:#ff4b4b;' : ''}">ADION</span>
-            <div>
-              <div class="adion-thought-text">${thought}</div>
-              ${actionTags}
-            </div>
-          </div>
-        `;
-        adionTimeline.appendChild(card);
-      });
-
-      // Scroll to bottom of timeline
-      adionTimeline.scrollTop = adionTimeline.scrollHeight;
-    } catch (err) {
-      console.warn('[Adion UI] Could not load session history:', err);
-    }
+    return loadChatHistory();
   }
 
   // --- Toggle Adion Panel ---
@@ -4233,19 +4313,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // --- New Session Action ---
+  // --- New Chat Action ---
   if (btnNewSession) {
     btnNewSession.addEventListener('click', async () => {
-      if (window.adionAPI && window.adionAPI.session) {
-        if (typeof window.adionAPI.session.newSession === 'function') {
-          await window.adionAPI.session.newSession();
-          showAdionToast('New session started. Past chats are saved in history.', 'success');
-        } else {
-          await window.adionAPI.session.clearSession();
-          showAdionToast('Session memory cleared. Fresh session started.', 'success');
-        }
-        loadSessionHistory();
-      }
+      const conversation = await createNewChat();
+      if (conversation) showAdionToast('Started a new separate chat. Previous conversations remain in history.', 'success');
     });
   }
 
@@ -4270,10 +4342,10 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         // If reflex has high confidence, use its decision directly
         if (reflexDecision.confidence >= 0.8) {
-          await executeReflexDecision(reflexDecision);
+          await runReflexActionInCurrentChat(reflexDecision, processed.command);
         } else {
           // Fall back to agent runtime for complex decisions
-          await window.adionAPI.session.sendChat(processed.command);
+          await sendCurrentChat(processed.command);
         }
         await loadSessionHistory();
         
@@ -4598,21 +4670,9 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     });
 
-    window.adionAPI.session.onUpdated(() => {
-      if (adionPanelOverlay && adionPanelOverlay.classList.contains('open')) {
-        loadSessionHistory();
-      }
-      if (capabilityModal && capabilityModal.classList.contains('show') && capabilityHistoryDetails?.open) {
-        refreshCapabilityHistory();
-      }
-    });
-
-    window.adionAPI.session.onCleared(() => {
-      loadSessionHistory();
-      if (capabilityModal && capabilityModal.classList.contains('show') && capabilityHistoryDetails?.open) {
-        refreshCapabilityHistory();
-      }
-    });
+    if (typeof window.adionAPI.session.onChatsUpdated === 'function') {
+      window.adionAPI.session.onChatsUpdated(() => loadChatHistory());
+    }
   }
 
   if (window.adionAPI && window.adionAPI.agent) {

@@ -55,31 +55,6 @@
     return { id, title, status: 'Status unavailable', tone: 'warning', detail };
   }
 
-  function buildRecentHistoryEntries(history, limit = 8) {
-    const data = asObject(history);
-    const interactions = Array.isArray(data.interactions) ? data.interactions : [];
-    const maxEntries = Number.isSafeInteger(limit) ? Math.max(1, Math.min(limit, 20)) : 8;
-    const entries = interactions.slice(-maxEntries).map((item) => {
-      const record = asObject(item);
-      const prompt = asObject(record.prompt);
-      const response = asObject(record.response);
-      const status = text(response.status, 40).toLowerCase();
-      return {
-        timestamp: text(record.timestamp, 64),
-        source: text(record.source, 32),
-        prompt: text(prompt.transcription || prompt.raw, 500),
-        response: text(response.feedback, 500),
-        status: ['success', 'failed', 'error', 'aborted'].includes(status) ? status : ''
-      };
-    }).filter((entry) => entry.prompt || entry.response);
-    const reportedTotal = Number.isSafeInteger(data.totalInteractions) ? data.totalInteractions : interactions.length;
-
-    return {
-      entries,
-      totalInteractions: Math.max(0, interactions.length, reportedTotal)
-    };
-  }
-
   function buildCapabilityCards(snapshot = {}) {
     snapshot = asObject(snapshot);
     const settings = asObject(snapshot.settings);
@@ -381,5 +356,5 @@
     return cards;
   }
 
-  return { classifyEndpoint, buildCapabilityCards, buildRecentHistoryEntries };
+  return { classifyEndpoint, buildCapabilityCards };
 });

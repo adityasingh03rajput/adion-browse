@@ -447,19 +447,9 @@ function setupIPC() {
 
   // Navigation & Tabs
   ipcMain.on('tab-new', (e, url) => {
+    // Browser tabs are independent from Adion chat threads. Creating a web tab
+    // does not silently switch or reset the user's active conversation.
     tabManager.createTab(url || 'adion://newtab');
-    // A tab the user opens starts a fresh chat session. Old turns are archived
-    // and only shown when the user explicitly asks for chat history.
-    if (controlPlane && controlPlane.runtime) {
-      try {
-        const started = controlPlane.runtime.startNewChatSession('new-tab');
-        if (started && started.success && !started.skipped && mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('session:cleared', started);
-        }
-      } catch (err) {
-        console.warn('[Main] New tab session reset notice:', err.message);
-      }
-    }
   });
 
   ipcMain.on('tab-close', (e, id) => {

@@ -232,6 +232,12 @@ class ControlPlane {
       });
     }
 
+    if (this.runtime.chatHistory) {
+      this.runtime.chatHistory.on('updated', (event) => {
+        this.sendToUI('chat-history:updated', event && event.state ? event.state : this.runtime.chatHistory.getState());
+      });
+    }
+
     // Multi-Agent Pool events
     this.multiAgents.on('agent-spawned', (agent) => {
       this.sendToUI('multi-agent:spawned', agent);
@@ -443,9 +449,42 @@ class ControlPlane {
       return res;
     });
 
-    ipcMain.handle('session:send-chat', async (event, message) => {
-      await this.runtime.processCommand(message, 'jarvis-chat');
-      return this.runtime.sessionManager.getHistory();
+    ipcMain.handle('session:new-session', () => this.runtime.startNewChatSession('user'));
+
+    ipcMain.handle('chat-history:list', () => this.runtime.chatHistory.getState());
+    ipcMain.handle('chat-history:get', (_event, conversationId) => this.runtime.chatHistory.getConversation(conversationId));
+    ipcMain.handle('chat-history:create', () => this.runtime.startNewChatSession('user'));
+    ipcMain.handle('chat-history:select', (_event, conversationId) => this.runtime.chatHistory.selectConversation(conversationId));
+    ipcMain.handle('chat-history:delete', (_event, conversationId) => this.runtime.chatHistory.deleteConversation(conversationId));
+    ipcMain.handle('chat-history:record-turn', (event, turn = {}) => {
+      if (this.mainWindow && event.sender !== this.mainWindow.webContents) {
+        throw new Error('Chat history can only be updated by the trusted Adion UI.');
+      }
+      const conversationId = typeof turn.conversationId === 'string'
+        ? turn.conversationId
+        : this.runtime.chatHistory.getActiveConversationId();
+      return this.runtime.chatHistory.addTurn(
+        conversationId,
+        turn.user,
+        turn.assistant,
+        {},
+        turn.status || 'success'
+      );
+    });
+
+    ipcMain.handle('session:send-chat', async (_event, payload) => {
+      const request = typeof payload === 'string' ? { message: payload } : (payload || {});
+      const message = typeof request.message === 'string' ? request.message : '';
+      const requestedId = typeof request.conversationId === 'string' ? request.conversationId : null;
+      const conversationId = this.runtime.chatHistory.getConversation(requestedId)?.id || this.runtime.chatHistory.getActiveConversationId();
+      if (!message.trim()) return { success: false, reason: 'Empty chat message', conversationId };
+      const result = await this.runtime.processCommand(message, 'jarvis-chat', { conversationId });
+      return {
+        success: result?.success !== false,
+        ...(result?.reason ? { reason: result.reason } : {}),
+        conversationId,
+        state: this.runtime.chatHistory.getState()
+      };
     });
 
     // Gemini Task Mode (Stateful Observable Execution Loop, Work Panel, & Takeover)
