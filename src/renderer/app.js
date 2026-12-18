@@ -3189,9 +3189,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (agentTranscriptPreview) {
       agentTranscriptPreview.classList.remove('has-text');
     }
-    // Voice subtitles: keep a fresh final caption on screen; only clear a
-    // stale "Listening…" prompt (it would otherwise stick around forever).
-    try { if (voiceSubtitleBar && voiceSubtitleBar.classList.contains('listening')) hideVoiceSubtitle(); } catch (_) {}
+    // Voice subtitles: keep a fresh final caption on screen; clear stale
+    // "Listening…" prompts and unfinished interim captions on explicit stop.
+    try {
+      if (voiceSubtitleBar && (voiceSubtitleBar.classList.contains('listening') || voiceSubtitleBar.classList.contains('interim'))) {
+        hideVoiceSubtitle();
+      }
+    } catch (_) {}
 
     if (typeof voiceWorkletNode !== 'undefined' && voiceWorkletNode) {
       try { voiceWorkletNode.disconnect(); } catch (_) {}
@@ -3296,6 +3300,13 @@ document.addEventListener('DOMContentLoaded', () => {
         // Continuous hands-free voice mode: keep microphone open for consecutive commands
       }
     });
+
+    if (typeof window.adionAPI.agent.onTranscriptPartial === 'function') {
+      window.adionAPI.agent.onTranscriptPartial((data) => {
+        if (!data || !data.text || !isListening) return;
+        showVoiceSubtitle(data.text, { label: 'YOU', interim: true, dwellMs: 4000 });
+      });
+    }
 
     window.adionAPI.agent.onStateChange((data) => {
       companionPipelineState = data.state;

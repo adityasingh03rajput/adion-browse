@@ -72,6 +72,7 @@ contextBridge.exposeInMainWorld('adionAPI', {
     cancelTask: () => ipcRenderer.send('agent:cancel-task'),
     onStateChange: (callback) => ipcRenderer.on('agent:state-change', (e, data) => callback(data)),
     onTranscript: (callback) => ipcRenderer.on('agent:voice-transcript', (e, data) => callback(data)),
+    onTranscriptPartial: (callback) => ipcRenderer.on('agent:voice-partial', (e, data) => callback(data)),
     onActionStarted: (callback) => ipcRenderer.on('agent:action-started', (e, data) => callback(data)),
     onActionFinished: (callback) => ipcRenderer.on('agent:action-finished', (e, data) => callback(data)),
     onFeedback: (callback) => ipcRenderer.on('agent:feedback-message', (e, data) => callback(data)),

@@ -32,7 +32,7 @@ class MercuryProvider extends BaseProvider {
       targetUrl = targetUrl.replace(/\/+$/, '') + '/chat/completions';
     }
 
-    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 4096;
+    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 8192;
 
     const headers = {
       'Content-Type': 'application/json',

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
+const { DebouncedJsonWriter, readJsonSafeSync } = require('./atomicStorage');
 
 /**
  * Adion Browse - Jarvis Session Manager
@@ -17,10 +18,24 @@ const { EventEmitter } = require('events');
  * - Multi-turn dialogue with coreference resolution
  */
 class JarvisSession extends EventEmitter {
-  constructor(dataDir = null) {
+  constructor(dataDirOrOptions = null) {
     super();
-    this.dataDir = dataDir || path.resolve(process.cwd(), '.data');
-    this.jarvisFilePath = path.join(this.dataDir, 'jarvis_session.json');
+    let baseDir = path.resolve(process.cwd(), '.data');
+    let profileId = null;
+    let isDefaultProfile = true;
+    if (typeof dataDirOrOptions === 'string') {
+      baseDir = dataDirOrOptions;
+    } else if (dataDirOrOptions && typeof dataDirOrOptions === 'object') {
+      baseDir = dataDirOrOptions.dataDir || baseDir;
+      profileId = dataDirOrOptions.profileId || null;
+      isDefaultProfile = dataDirOrOptions.isDefaultProfile !== false;
+    }
+    this.dataDir = baseDir;
+    this.profileId = profileId;
+    this.isDefaultProfile = isDefaultProfile;
+    this.jarvisFilePath = (profileId && !isDefaultProfile)
+      ? path.join(baseDir, 'profiles', profileId, 'jarvis_session.json')
+      : path.join(baseDir, 'jarvis_session.json');
     
     // Jarvis session state
     this.sessionId = 'jarvis_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 6);
@@ -49,6 +64,10 @@ class JarvisSession extends EventEmitter {
     };
     
     this.maxHistoryEntries = 5000; // ~200k tokens worth of conversation
+    this.writer = new DebouncedJsonWriter(this.jarvisFilePath, () => this._buildPayload(), {
+      delayMs: 250,
+      pretty: false
+    });
     this.initStorage();
   }
 
@@ -72,44 +91,42 @@ class JarvisSession extends EventEmitter {
    * Load Jarvis session from disk
    */
   loadFromFile() {
-    if (!fs.existsSync(this.jarvisFilePath)) return;
+    const parsed = readJsonSafeSync(this.jarvisFilePath, null);
+    if (!parsed || typeof parsed !== 'object') return;
     
-    try {
-      const raw = fs.readFileSync(this.jarvisFilePath, 'utf8');
-      if (!raw || !raw.trim()) return;
-      
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object') {
-        this.sessionId = parsed.sessionId || this.sessionId;
-        this.createdAt = parsed.createdAt || this.createdAt;
-        this.conversationHistory = Array.isArray(parsed.conversationHistory) ? parsed.conversationHistory : [];
-        this.pageContext = parsed.pageContext || {};
-        this.taskState = parsed.taskState || this.taskState;
-        this.recentEntities = parsed.recentEntities || this.recentEntities;
-      }
-    } catch (err) {
-      console.warn('[JarvisSession] Could not read session file:', err.message);
-    }
+    this.sessionId = parsed.sessionId || this.sessionId;
+    this.createdAt = parsed.createdAt || this.createdAt;
+    this.conversationHistory = Array.isArray(parsed.conversationHistory) ? parsed.conversationHistory : [];
+    this.pageContext = parsed.pageContext || {};
+    this.taskState = parsed.taskState || this.taskState;
+    this.recentEntities = parsed.recentEntities || this.recentEntities;
+  }
+
+  _buildPayload() {
+    return {
+      sessionId: this.sessionId,
+      createdAt: this.createdAt,
+      lastUpdatedAt: new Date().toISOString(),
+      contextWindow: this.contextWindow,
+      conversationHistory: this.conversationHistory.slice(-this.maxHistoryEntries),
+      pageContext: this.pageContext,
+      taskState: this.taskState,
+      recentEntities: this.recentEntities,
+      totalInteractions: this.conversationHistory.length
+    };
   }
 
   /**
-   * Flush session to disk
+   * Flush session to disk. Rapid updates are debounced so a long conversation
+   * never blocks the control-plane event loop with a full-file rewrite.
    */
-  flushToFile() {
+  flushToFile({ immediate = false } = {}) {
     try {
-      const payload = {
-        sessionId: this.sessionId,
-        createdAt: this.createdAt,
-        lastUpdatedAt: new Date().toISOString(),
-        contextWindow: this.contextWindow,
-        conversationHistory: this.conversationHistory.slice(-this.maxHistoryEntries),
-        pageContext: this.pageContext,
-        taskState: this.taskState,
-        recentEntities: this.recentEntities,
-        totalInteractions: this.conversationHistory.length
-      };
-      
-      fs.writeFileSync(this.jarvisFilePath, JSON.stringify(payload, null, 2), 'utf8');
+      if (immediate) {
+        this.writer.flushSync();
+      } else {
+        this.writer.schedule();
+      }
     } catch (err) {
       console.warn('[JarvisSession] Could not flush to file:', err.message);
     }
@@ -119,6 +136,7 @@ class JarvisSession extends EventEmitter {
    * Add a conversation turn (user message + assistant response)
    */
   addTurn(userMessage, assistantResponse, pageContext = {}, status = 'success') {
+    const turnStatus = (status && typeof status === 'object' && status.status) ? status.status : status;
     // Extract key context information for session memory
     const contextSummary = {
       url: pageContext.url || this.pageContext.url || 'adion://newtab',
@@ -134,7 +152,7 @@ class JarvisSession extends EventEmitter {
       timestamp: new Date().toISOString(),
       user: userMessage,
       assistant: assistantResponse,
-      status,
+      status: turnStatus || 'success',
       pageContext: contextSummary,
       contextSummary: `On page "${contextSummary.title}" with ${contextSummary.buttons.length} buttons, ${contextSummary.headings.length} headings`
     };
@@ -240,7 +258,7 @@ class JarvisSession extends EventEmitter {
       lastFile: null,
       lastAction: null
     };
-    this.flushToFile();
+    this.flushToFile({ immediate: true });
     this.emit('session-cleared', { sessionId: this.sessionId });
     console.log(`[JarvisSession] Session cleared. New session: ${this.sessionId}`);
   }

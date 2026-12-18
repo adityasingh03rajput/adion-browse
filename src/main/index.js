@@ -6,6 +6,7 @@ const store = require('./store');
 const TabManager = require('./tabManager');
 const ControlPlane = require('../control-plane/controlPlane');
 const profiles = require('./profiles');
+const LocalSttServer = require('./localSttServer');
 
 // Single instance lock to prevent multi-process database and cache lock conflicts
 const gotTheLock = app.requestSingleInstanceLock();
@@ -33,6 +34,22 @@ let mainWindow = null;
 let tabManager = null;
 let controlPlane = null;
 let isShuttingDown = false;
+const localSttServer = new LocalSttServer({
+  scriptPath: path.join(__dirname, '..', '..', 'scripts', 'local_stt_server.py'),
+  log: (...args) => console.log('[LocalSTT]', ...args)
+});
+
+function syncLocalSttPreference(enabled) {
+  const on = Boolean(enabled);
+  if (controlPlane && controlPlane.runtime && controlPlane.runtime.stt) {
+    controlPlane.runtime.stt.preferLocal = on;
+  }
+  if (on) {
+    localSttServer.start().catch((err) => console.warn('[LocalSTT] startup notice:', err.message));
+  }
+  // When the preference is off we intentionally leave any already-running
+  // server alone: STTEngine still uses it as the offline fallback after cloud STT.
+}
 
 /**
  * Graceful process termination and flush handler
@@ -51,6 +68,7 @@ function gracefulShutdown(signal) {
       controlPlane.destroy();
     } catch (_) {}
   }
+  try { localSttServer.stop(); } catch (_) {}
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.destroy();
   }
@@ -346,6 +364,12 @@ async function createWindow() {
 
   // Initialize Decoupled AI Voice & Autonomous Control Plane
   controlPlane = new ControlPlane(mainWindow, tabManager);
+  controlPlane.runtime.stt.ensureLocal = () => localSttServer.ensureReady(8000);
+  controlPlane.runtime.ensureLocalStt = () => {
+    localSttServer.ensureReady(20000).catch((err) => console.warn('[LocalSTT] warmup notice:', err.message));
+  };
+  const savedPreferLocalStt = store.getSetting('preferLocalStt');
+  syncLocalSttPreference(savedPreferLocalStt === true || savedPreferLocalStt === 'true' || savedPreferLocalStt === 1);
   tabManager.tabSwitchedCallback = (tab) => {
     controlPlane.onActiveTabChanged(tab);
   };
@@ -569,8 +593,8 @@ function setupIPC() {
     }
     if (key !== undefined) {
       store.setSetting(key, value);
-      if (key === 'preferLocalStt' && controlPlane && controlPlane.runtime && controlPlane.runtime.stt) {
-        controlPlane.runtime.stt.preferLocal = Boolean(value);
+      if (key === 'preferLocalStt') {
+        syncLocalSttPreference(value === true || value === 'true' || value === 1);
       }
     }
     return store.get('settings');
@@ -609,6 +633,7 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') {
+    try { localSttServer.stop(); } catch (_) {}
     app.quit();
   }
 });

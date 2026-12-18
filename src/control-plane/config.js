@@ -48,7 +48,10 @@ function loadEnv() {
     // Auto-switched in for screenshot/visual grounding when DOM grounding fails.
     groqVisionModel: process.env.GROQ_VISION_MODEL || 'qwen/qwen3.8-27b',
     groqWhisperUrl: process.env.GROQ_WHISPER_URL || 'https://api.groq.com/openai/v1/audio/transcriptions',
+    // Live captions prioritize latency; final commands prioritize accuracy.
     groqWhisperModel: process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+    groqWhisperLiveModel: process.env.GROQ_WHISPER_LIVE_MODEL || process.env.GROQ_WHISPER_MODEL || 'whisper-large-v3-turbo',
+    groqWhisperFinalModel: process.env.GROQ_WHISPER_FINAL_MODEL || 'whisper-large-v3',
     mercuryApiKey: process.env.MERCURY_API_KEY || '',
     mercuryApiUrl: process.env.MERCURY_API_URL || 'https://api.inceptionlabs.ai/v1/chat/completions',
     mercuryModel: process.env.MERCURY_MODEL || 'mercury-3',
