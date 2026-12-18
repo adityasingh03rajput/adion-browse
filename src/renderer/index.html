@@ -291,101 +291,122 @@
         <button class="btn-close-sm" id="btnCloseSettings">&times;</button>
       </div>
       <div class="modal-body">
-        <div class="settings-group">
-          <label class="settings-label">Default Search Engine</label>
-          <select id="settingSearchEngine" class="settings-select">
-            <option value="brave">Brave Search (Private & Independent)</option>
-            <option value="duckduckgo">DuckDuckGo (Privacy focused)</option>
-            <option value="google">Google</option>
-            <option value="bing">Microsoft Bing</option>
-          </select>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">Adion Shields Default</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingShieldsDefault" checked>
-            <span>Enable Shields by default on all sites</span>
-          </label>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">HTTPS Upgrade</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingUpgradeHttps" checked>
-            <span>Always upgrade insecure HTTP to HTTPS</span>
-          </label>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">Appearance</label>
-          <div class="theme-row">
-            <span>Dark Cyber Theme (Default)</span>
-            <span class="status-pill active">Active</span>
+        <!-- General Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">General</h4>
+          <div class="settings-group">
+            <label class="settings-label">Default Search Engine</label>
+            <select id="settingSearchEngine" class="settings-select">
+              <option value="brave">Brave Search (Private & Independent)</option>
+              <option value="duckduckgo">DuckDuckGo (Privacy focused)</option>
+              <option value="google">Google</option>
+              <option value="bing">Microsoft Bing</option>
+            </select>
+          </div>
+          <div class="settings-group">
+            <label class="settings-label">Appearance</label>
+            <div class="theme-row">
+              <span>Dark Cyber Theme (Default)</span>
+              <span class="status-pill active">Active</span>
+            </div>
           </div>
         </div>
-        <div class="settings-group">
-          <label class="settings-label">Model Context Protocol (MCP) Server</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingMcpServer">
-            <span>Launch MCP server automatically on startup (Port 9224)</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Optional component for external agents (Claude, Cursor, Antigravity). Leave unchecked to keep MCP server dormant on startup.
+
+        <!-- Privacy & Security Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">Privacy & Security</h4>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingShieldsDefault" checked>
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Enable Shields by default on all sites</span>
+                <span class="checkbox-label-desc">Blocks trackers, ads, and fingerprinting automatically</span>
+              </div>
+            </label>
+          </div>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingUpgradeHttps" checked>
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Always upgrade insecure HTTP to HTTPS</span>
+                <span class="checkbox-label-desc">Ensures encrypted connections whenever possible</span>
+              </div>
+            </label>
+          </div>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingPreferLocalStt">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Prefer on-device speech-to-text (local Whisper)</span>
+                <span class="checkbox-label-desc">Audio stays on this computer; falls back to cloud if server unavailable</span>
+              </div>
+            </label>
           </div>
         </div>
-        <div class="settings-group">
-          <label class="settings-label">Assistant Web Research (AnySearch)</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingAnySearch">
-            <span>Allow eligible assistant-chat questions to use web lookup</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Off by default. When enabled, only the current query is sent to AnySearch; page text and chat history stay local. Optional API key: ANYSEARCH_API_KEY in .env.
+
+        <!-- Voice Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">Voice & Speech</h4>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingVoiceTts">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Read final agent replies aloud</span>
+                <span class="checkbox-label-desc">Interrupts immediately when you speak; short status steps are silent</span>
+              </div>
+            </label>
           </div>
         </div>
-        <div class="settings-group">
-          <label class="settings-label">Local PC Terminal Bridge</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingTerminalBridge">
-            <span>Connect local PC terminal bridge on startup (Port 9225)</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Enables integrated AI to execute local system commands directly from the browser.
+
+        <!-- Advanced Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">Advanced</h4>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingMcpServer">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Launch MCP server on startup (Port 9224)</span>
+                <span class="checkbox-label-desc">For external agents (Claude, Cursor, Antigravity). Leave unchecked to keep dormant.</span>
+              </div>
+            </label>
+          </div>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingTerminalBridge">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Connect local PC terminal bridge (Port 9225)</span>
+                <span class="checkbox-label-desc">Enables AI to execute local system commands from the browser</span>
+              </div>
+            </label>
+          </div>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingAnySearch">
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Allow assistant web research (AnySearch)</span>
+                <span class="checkbox-label-desc">Off by default. Only current query sent; page/chat history stays local.</span>
+              </div>
+            </label>
+          </div>
+          <div class="settings-group">
+            <label class="checkbox-row">
+              <input type="checkbox" id="settingDiagnosticLogging" checked>
+              <div class="checkbox-label-group">
+                <span class="checkbox-label-text">Persist system diagnostics & monitoring</span>
+                <span class="checkbox-label-desc">Structured logging and performance metrics across restarts</span>
+              </div>
+            </label>
           </div>
         </div>
-        <div class="settings-group">
-          <label class="settings-label">System Diagnostics & Monitoring</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingDiagnosticLogging" checked>
-            <span>Persist continuous structured telemetry and system monitoring</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Maintains structured logging and performance metrics across restarts without terminal buffering lockups.
-          </div>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">Voice Input Privacy</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingPreferLocalStt">
-            <span>Prefer on-device speech-to-text (local Whisper server)</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Tries a local Whisper server on http://127.0.0.1:8080/inference first, so your audio stays on this computer. Falls back to cloud speech-to-text when the local server is not running. The spoken text still goes to your chosen model.
-          </div>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">Spoken Replies (Voice Output)</label>
-          <label class="checkbox-row">
-            <input type="checkbox" id="settingVoiceTts">
-            <span>Read final agent replies aloud with the system voice</span>
-          </label>
-          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
-            Off by default. When on, new speech from you stops the voice at once so you can interrupt. Short status steps are not spoken.
-          </div>
-        </div>
-        <div class="settings-group">
-          <label class="settings-label">AI Model & Custom API Providers</label>
-          <div style="display:flex; align-items:center; justify-content:space-between; margin-top:6px;">
-            <span style="font-size: 12px; color: var(--text-muted);">Configure Custom endpoints (DeepSeek, Ollama, OpenRouter) and API keys</span>
-            <button type="button" class="btn-sm" id="btnSettingsOpenModelConfig" style="background: rgba(0,242,254,0.15); border: 1px solid rgba(0,242,254,0.35); color:#00f2fe; cursor:pointer; padding: 4px 10px; border-radius: 6px; font-weight: 500;">Configure</button>
+
+        <!-- AI Models Section -->
+        <div class="settings-section">
+          <h4 class="settings-section-title">AI Models</h4>
+          <div class="settings-group">
+            <div class="model-config-row">
+              <span class="model-config-desc">Configure custom endpoints (DeepSeek, Ollama, OpenRouter) and API keys</span>
+              <button type="button" class="btn-sm btn-accent" id="btnSettingsOpenModelConfig">Configure</button>
+            </div>
           </div>
         </div>
       </div>

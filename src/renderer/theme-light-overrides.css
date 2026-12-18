@@ -1081,6 +1081,38 @@ html[data-theme="light"] .btn-modal-secondary:hover {
   background: rgba(18, 18, 18, 0.06);
 }
 
+/* Settings modal light theme overrides */
+html[data-theme="light"] .settings-section {
+  border-bottom-color: rgba(18, 18, 18, 0.08);
+}
+
+html[data-theme="light"] .settings-section-title {
+  color: #0950c4;
+}
+
+html[data-theme="light"] .checkbox-label-text {
+  color: #121212;
+}
+
+html[data-theme="light"] .checkbox-label-desc {
+  color: #616a74;
+}
+
+html[data-theme="light"] .model-config-desc {
+  color: #616a74;
+}
+
+html[data-theme="light"] .btn-accent {
+  background: rgba(1, 243, 255, 0.15);
+  border-color: rgba(1, 243, 255, 0.35);
+  color: #015eb0;
+}
+
+html[data-theme="light"] .btn-accent:hover {
+  background: rgba(1, 243, 255, 0.25);
+  border-color: rgba(1, 243, 255, 0.5);
+}
+
 /* from newtab.css */
 html[data-theme="light"] {
   --bg-gradient: radial-gradient(circle at 50% 30%, #cfd3e1 0%, #e8eaee 100%);
