@@ -43,6 +43,7 @@ class Store {
         activeAIProvider: '',
         aiProviderConfigs: {},
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)
+        anySearchEnabled: false, // Explicit opt-in: assistant chat may send eligible queries to AnySearch
         diagnosticLogging: true, // Continuous structured telemetry and diagnostic monitoring
         preferLocalStt: false,   // Try on-device Whisper first so voice audio stays local
         logLevel: 'structured'   // 'structured' | 'verbose' | 'minimal'

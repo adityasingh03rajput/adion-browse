@@ -108,6 +108,12 @@ npm run mcp
 npm run mcp:tunnel
 ```
 
+### Optional assistant web research (AnySearch)
+
+Web research is disabled by default. Enable **Assistant Web Research (AnySearch)** in Settings to allow eligible information questions in the assistant chat to search the hosted AnySearch MCP service. Browser-action commands and voice requests do not trigger the fallback. Only the current query is sent to AnySearch; page text and conversation history are never included. Results are bounded and treated as untrusted data.
+
+For account-level limits, set `ANYSEARCH_API_KEY` in the local, ignored `.env` file. Anonymous requests are supported with lower service limits. The AnySearch test suite can be run with `node tests/anysearch.test.js`.
+
 ---
 
 ## 📂 Directory Structure

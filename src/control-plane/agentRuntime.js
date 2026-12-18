@@ -5,6 +5,15 @@ const { AgentState, ActionType } = require('./protocol');
 const STTEngine = require('./sttEngine');
 const ModelClient = require('./modelClient');
 const SessionManager = require('./sessionManager');
+const AnySearchClient = require('./anySearchClient');
+const config = require('./config');
+const {
+  buildSearchQuery,
+  isPotentialWebResearchRequest,
+  shouldSearchForContext,
+  shouldSearchAfterUncertainty,
+  isInsufficientContextThought
+} = require('./anySearchPolicy');
 const { buildDOMGroundingScript, detectSemanticCluster } = require('./universalGrounder');
 const { scoreTokenOverlap } = require('./tokenMatch');
 const {
@@ -44,6 +53,8 @@ class AgentRuntime extends EventEmitter {
     this.terminalBridge = terminalBridge;
     this.stt = new STTEngine();
     this.model = new ModelClient();
+    this.anySearchClient = new AnySearchClient({ apiKey: config.anySearchApiKey });
+    this.isAnySearchEnabled = () => false; // ControlPlane enables this only after explicit user opt-in.
     this.skillManager = new SkillManager(this);
     this.skillManager.init();
     this.activeSkill = null;
@@ -785,6 +796,32 @@ class AgentRuntime extends EventEmitter {
     return tasks;
   }
 
+  isWebResearchEnabled() {
+    try {
+      return typeof this.isAnySearchEnabled === 'function' && this.isAnySearchEnabled() === true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async searchWebForContext(input) {
+    const query = buildSearchQuery(input);
+    if (!query || !this.anySearchClient) return '';
+
+    this.emit('feedback', { message: 'Looking up a few web sources for context…', level: 'info' });
+    try {
+      // Privacy boundary: only the current, sanitized query is sent to AnySearch.
+      return await this.anySearchClient.search(query, 5);
+    } catch (err) {
+      console.warn('[AgentRuntime] AnySearch lookup notice:', err.message);
+      this.emit('feedback', {
+        message: 'Web lookup was unavailable; continuing with the context already available.',
+        level: 'warning'
+      });
+      return '';
+    }
+  }
+
   /**
    * Process incoming voice or natural language text command
    * Every command is planned by the AI model; there is no local fast path.
@@ -888,6 +925,10 @@ class AgentRuntime extends EventEmitter {
     const exactPrompt = commandInput; // Strict prompt fidelity preservation
     const text = exactPrompt;
     if (!text) return;
+
+    // External research is exclusive to the optional assistant chat route; voice,
+    // direct actions, and mechanical browser tasks never trigger this fallback.
+    const researchCandidate = source === 'jarvis-chat' && this.isWebResearchEnabled() && isPotentialWebResearchRequest(text);
 
     // Detect ongoing/sustained activities (games, monitoring, "until X") so the
     // goal loop keeps acting across many turns instead of ending after one step.
@@ -1055,13 +1096,18 @@ class AgentRuntime extends EventEmitter {
       return;
     }
 
+    const useAnySearch = researchCandidate && !isComputerUse;
+    let webSearchContext = '';
+    let searchAttempted = false;
     let activeTab = null;
     let pageContext = {};
     let executedPlan = null;
 
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
-      pageContext = activeTab ? { url: activeTab.url, title: activeTab.title } : {};
+      pageContext = activeTab
+        ? { url: activeTab.url, title: activeTab.title, isShared: this.isPageShared !== false }
+        : { isShared: this.isPageShared !== false };
       pageContext.voiceInput = source === 'voice';
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
@@ -1157,6 +1203,14 @@ class AgentRuntime extends EventEmitter {
         pageContext.lastReferencedFile = this.lastReferencedFile;
       }
 
+      // Search only opted-in assistant-chat information requests. Only `text`
+      // is passed to AnySearch; page context and conversation history remain local.
+      if (useAnySearch && shouldSearchForContext(text, pageContext)) {
+        searchAttempted = true;
+        webSearchContext = await this.searchWebForContext(text);
+        if (webSearchContext) pageContext = { ...pageContext, webSearchContext };
+      }
+
       // 3. TIER 1: AI-FIRST AUTONOMOUS GOAL EXECUTION & RE-PLANNING LOOP
       // Sense -> Plan -> Act -> Verify. The agent senses live state after each action,
       // reports execution results back to the model, tracks subtask breakdown, and iteratively replans until the goal is accomplished.
@@ -1193,6 +1247,26 @@ class AgentRuntime extends EventEmitter {
         }
       }
 
+      const uncertaintyText = initialPlan
+        ? [initialPlan.thought, initialPlan.response, initialPlan.reply, initialPlan.message].filter(Boolean).join('\n')
+        : '';
+      const modelNeedsContext = !initialPlan || (
+        Array.isArray(initialPlan.actions) && initialPlan.actions.length === 0 &&
+        isInsufficientContextThought(uncertaintyText)
+      );
+      if (useAnySearch && !searchAttempted && modelNeedsContext && shouldSearchAfterUncertainty(text)) {
+        searchAttempted = true;
+        webSearchContext = await this.searchWebForContext(text);
+        if (webSearchContext) {
+          pageContext = { ...pageContext, webSearchContext };
+          try {
+            initialPlan = await this.model.planActions(plannedText, pageContext, conversationHistory);
+          } catch (err) {
+            console.warn('[AgentRuntime] Re-planning with AnySearch context notice:', err.message);
+          }
+        }
+      }
+
       if (runId !== this.goalRunId) return;
       if (initialPlan && (Array.isArray(initialPlan.actions) || initialPlan.thought || initialPlan.response)) {
         if (!Array.isArray(initialPlan.actions)) initialPlan.actions = [];
@@ -1213,6 +1287,9 @@ class AgentRuntime extends EventEmitter {
                 console.warn('[AgentRuntime] Conversational synthesis notice:', synthErr.message);
               }
             }
+          }
+          if ((!feedbackMsg || typeof feedbackMsg !== 'string' || !feedbackMsg.trim()) && webSearchContext) {
+            feedbackMsg = `I found these web results, but couldn't synthesize a summary right now:\n\n${webSearchContext.slice(0, 3000)}`;
           }
 
           if (runId !== this.goalRunId) return;

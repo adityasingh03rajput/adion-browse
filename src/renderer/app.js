@@ -41,6 +41,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const settingShieldsDefault = document.getElementById('settingShieldsDefault');
   const settingUpgradeHttps = document.getElementById('settingUpgradeHttps');
   const settingMcpServer = document.getElementById('settingMcpServer');
+  const settingAnySearch = document.getElementById('settingAnySearch');
   const settingDiagnosticLogging = document.getElementById('settingDiagnosticLogging');
   const settingVoiceTts = document.getElementById('settingVoiceTts');
   const settingPreferLocalStt = document.getElementById('settingPreferLocalStt');
@@ -611,6 +612,7 @@ document.addEventListener('DOMContentLoaded', () => {
     settingShieldsDefault.checked = settings.shieldsEnabled !== false;
     settingUpgradeHttps.checked = settings.upgradeHttps !== false;
     if (settingMcpServer) settingMcpServer.checked = Boolean(settings.mcpServerEnabled);
+    if (settingAnySearch) settingAnySearch.checked = Boolean(settings.anySearchEnabled);
     if (settingDiagnosticLogging) settingDiagnosticLogging.checked = settings.diagnosticLogging !== false;
     if (settingVoiceTts) settingVoiceTts.checked = Boolean(voiceTts && voiceTts.isEnabled());
     if (settingPreferLocalStt) settingPreferLocalStt.checked = Boolean(settings.preferLocalStt);
@@ -645,6 +647,17 @@ document.addEventListener('DOMContentLoaded', () => {
         updateMcpUI(res.running, res.port);
         showAdionToast(res.running ? `MCP server started on port ${res.port}` : 'MCP server stopped', res.running ? 'success' : 'alert');
       }
+    });
+  }
+
+  if (settingAnySearch) {
+    settingAnySearch.addEventListener('change', async () => {
+      const enabled = settingAnySearch.checked;
+      await window.adionAPI.updateSetting('anySearchEnabled', enabled);
+      showAdionToast(
+        enabled ? 'Assistant web research enabled. Eligible queries may be sent to AnySearch.' : 'Assistant web research disabled.',
+        enabled ? 'success' : 'info'
+      );
     });
   }
 
@@ -1562,10 +1575,11 @@ document.addEventListener('DOMContentLoaded', () => {
     showAdionToast(`Copilot: Coordinating "${task.slice(0, 35)}..."`, 'success');
 
     try {
-      if (window.adionAPI && window.adionAPI.agent && typeof window.adionAPI.agent.sendCommand === 'function') {
-        await window.adionAPI.agent.sendCommand(task);
-      } else if (window.adionAPI && window.adionAPI.session && typeof window.adionAPI.session.sendChat === 'function') {
+      // The session route tags this request as jarvis-chat so the optional web-research fallback is scoped to Ask Jarvis.
+      if (window.adionAPI && window.adionAPI.session && typeof window.adionAPI.session.sendChat === 'function') {
         await window.adionAPI.session.sendChat(task);
+      } else if (window.adionAPI && window.adionAPI.agent && typeof window.adionAPI.agent.sendCommand === 'function') {
+        await window.adionAPI.agent.sendCommand(task);
       }
       loadSessionHistory();
     } catch (err) {

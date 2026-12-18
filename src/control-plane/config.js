@@ -56,7 +56,7 @@ function loadEnv() {
     freemodelApiKey: process.env.FREEMODEL_API_KEY || '',
     freemodelApiUrl: process.env.FREEMODEL_API_URL || 'https://freemodel.in/v1',
     freemodelModel: process.env.FREEMODEL_MODEL || 'deepseek-v4.1-flash',
-
+    anySearchApiKey: process.env.ANYSEARCH_API_KEY || '',
   };
 }
 

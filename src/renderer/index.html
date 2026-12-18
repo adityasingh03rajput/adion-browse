@@ -332,6 +332,16 @@
           </div>
         </div>
         <div class="settings-group">
+          <label class="settings-label">Assistant Web Research (AnySearch)</label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="settingAnySearch">
+            <span>Allow eligible assistant-chat questions to use web lookup</span>
+          </label>
+          <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;">
+            Off by default. When enabled, only the current query is sent to AnySearch; page text and chat history stay local. Optional API key: ANYSEARCH_API_KEY in .env.
+          </div>
+        </div>
+        <div class="settings-group">
           <label class="settings-label">Local PC Terminal Bridge</label>
           <label class="checkbox-row">
             <input type="checkbox" id="settingTerminalBridge">
