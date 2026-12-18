@@ -452,6 +452,54 @@
     </div>
   </div>
 
+  <!-- Live capability, provider destination, and privacy overview opened from Copilot Options. -->
+  <div class="modal-overlay capability-overlay" id="capabilityModal">
+    <section class="modal-card capability-modal-card" role="dialog" aria-modal="true" aria-labelledby="capabilityModalTitle" aria-describedby="capabilityModalIntro">
+      <div class="modal-header capability-modal-header">
+        <div class="capability-heading">
+          <span class="capability-kicker">LIVE RUNTIME SNAPSHOT</span>
+          <h3 id="capabilityModalTitle">Capabilities &amp; privacy</h3>
+        </div>
+        <div class="capability-header-actions">
+          <button type="button" class="btn-sm btn-secondary" id="btnRefreshCapabilities" title="Refresh runtime status">Refresh</button>
+          <button type="button" class="btn-close-sm" id="btnCloseCapabilities" title="Close capabilities overview" aria-label="Close capabilities overview">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body capability-modal-body">
+        <p class="capability-modal-intro" id="capabilityModalIntro">A point-in-time summary of enabled features and local service readiness. Provider destinations are shown as host names only; API keys and full URLs are never displayed here.</p>
+        <div class="capability-privacy-note">
+          <span class="capability-privacy-icon" aria-hidden="true">!</span>
+          <div>
+            <strong>What may leave this device</strong>
+            <p>Model requests can include your prompt, recent conversation context, and shared page context. Optional AnySearch receives only an eligible sanitized query; search results may then go to the active model provider. Voice audio may use cloud transcription when configured, including as a fallback after local Whisper. Provider and local-service data handling cannot be verified by this overview.</p>
+          </div>
+        </div>
+        <div class="capability-grid" id="capabilityGrid" aria-live="polite" aria-busy="false"></div>
+        <details class="capability-history" id="capabilityHistoryDetails">
+          <summary class="capability-history-summary">
+            <span>Recent chat history</span>
+            <span class="capability-history-count" id="capabilityHistoryCount">Expand to load</span>
+          </summary>
+          <div class="capability-history-body">
+            <p class="capability-history-note">Latest interactions from the current local session. This list loads only when expanded; viewing it does not send it to a provider. Entries may contain personal text, and recent context may still be included in future model requests as noted above. Archived sessions are not shown in this list.</p>
+            <div class="capability-history-tools">
+              <span class="capability-history-status" id="capabilityHistoryStatus" role="status" aria-live="polite">Expand this section to load history.</span>
+              <button type="button" class="btn-sm btn-secondary" id="btnRefreshCapabilityHistory">Refresh history</button>
+            </div>
+            <ol class="capability-history-list" id="capabilityHistoryList" aria-live="polite" aria-busy="false">
+              <li class="capability-history-empty">Expand to load recent interactions.</li>
+            </ol>
+          </div>
+        </details>
+        <p class="capability-status-line" id="capabilityStatusLine" role="status" aria-live="polite">Open this panel or choose Refresh to check current status.</p>
+        <div class="capability-modal-footer">
+          <span>Readiness is not a guarantee of a successful task.</span>
+          <button type="button" class="btn-sm btn-accent" id="btnCapabilitiesOpenSettings">Open Settings</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
   <!-- AI Task Commander Modal (Ctrl+K) -->
   <div class="modal-overlay" id="taskModal">
     <div class="modal-card task-modal-card">
@@ -745,7 +793,7 @@
           </div>
           <div>
             <div class="adion-title">ADION ASSISTANT</div>
-            <div class="adion-subtitle">Autonomous Browser Intelligence & Session Memory</div>
+            <div class="adion-subtitle">Browser assistance, session context &amp; tools</div>
           </div>
         </div>
         <div class="adion-header-actions">
@@ -872,7 +920,7 @@
         </div>
       </div>
       <div class="side-panel-header-actions">
-        <button class="btn-side-panel-options" id="btnSidePanelOptions" title="Options">
+        <button class="btn-side-panel-options" id="btnSidePanelOptions" title="Capabilities & privacy" aria-label="Open capabilities and privacy overview" aria-haspopup="dialog" aria-controls="capabilityModal">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor">
             <circle cx="12" cy="5" r="2"></circle>
             <circle cx="12" cy="12" r="2"></circle>
@@ -885,7 +933,7 @@
 
     <!-- Quick Mode Control Strip -->
     <div class="side-panel-toolbar">
-      <div class="copilot-task-mode-pill active" id="copilotTaskModePill" title="Task Mode: Autonomous multi-step execution">
+      <div class="copilot-task-mode-pill active" id="copilotTaskModePill" title="Task Mode: Multi-step runs while Adion is open">
         <span class="task-mode-status-dot dot-on" id="copilotTaskModeDot"></span>
         <span class="task-mode-status-label" id="copilotTaskModeLabel">Task Mode</span>
         <button class="copilot-toggle-switch active" id="btnToggleTaskMode" title="Toggle Task Mode">
@@ -907,10 +955,10 @@
       <div class="task-work-panel" id="taskWorkPanel" style="display: none;">
         <div class="task-work-header">
           <div class="task-work-badge-row">
-            <span class="task-mode-badge">GEMINI TASK MODE</span>
+            <span class="task-mode-badge">TASK MODE</span>
             <span class="task-state-pill pill-executing" id="taskStatePill">EXECUTING</span>
           </div>
-          <div class="task-work-title" id="taskWorkGoal">Autonomous Web Task</div>
+          <div class="task-work-title" id="taskWorkGoal">Multi-step browser task</div>
           <div class="task-progress-bar-bg">
             <div class="task-progress-bar-fill" id="taskProgressBarFill" style="width: 0%;"></div>
           </div>
@@ -1010,7 +1058,7 @@
           </svg>
         </div>
         <h2 class="side-panel-greeting" id="sidePanelGreeting">How can I assist you?</h2>
-        <p class="side-panel-subgreeting">Autonomous browser agent powered by Chromium hardware execution.</p>
+        <p class="side-panel-subgreeting">A browser-aware assistant. Available tools depend on your settings and device.</p>
         
         <div class="contextual-chips-container" id="contextualChipsContainer">
           <button class="gemini-chip" data-task="Summarize this page">
@@ -1073,7 +1121,7 @@
         </div>
 
         <div class="side-panel-mode-pills">
-          <button class="btn-mode-chip active" id="btnSidePanelTaskToggle" title="Task Mode: Autonomous multi-step execution">
+          <button class="btn-mode-chip active" id="btnSidePanelTaskToggle" title="Task Mode: Multi-step runs while Adion is open">
             <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
             <span>Task</span>
           </button>
@@ -1164,6 +1212,7 @@
   <script src="theme.js"></script>
   <script src="adionReflex.js"></script>
   <script src="ttsHelper.js"></script>
+  <script src="../shared/capabilitySummary.js"></script>
   <script src="app.js"></script>
 </body>
 

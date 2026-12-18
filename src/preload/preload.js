@@ -178,6 +178,11 @@ contextBridge.exposeInMainWorld('adionAPI', {
     onDone: (callback) => ipcRenderer.on('pc:done', (e, data) => callback(data))
   },
 
+  // Read-only local speech-transcription readiness (no process details exposed).
+  localStt: {
+    getStatus: () => ipcRenderer.invoke('local-stt:get-status')
+  },
+
   // Continuous Diagnostic Logging & Telemetry Configuration
   diagnostics: {
     getConfig: () => ipcRenderer.invoke('diagnostics:get-config'),

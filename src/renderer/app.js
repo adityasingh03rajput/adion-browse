@@ -37,6 +37,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
   const settingsModal = document.getElementById('settingsModal');
   const btnCloseSettings = document.getElementById('btnCloseSettings');
+  const capabilityModal = document.getElementById('capabilityModal');
+  const btnCloseCapabilities = document.getElementById('btnCloseCapabilities');
+  const btnRefreshCapabilities = document.getElementById('btnRefreshCapabilities');
+  const capabilityGrid = document.getElementById('capabilityGrid');
+  const capabilityStatusLine = document.getElementById('capabilityStatusLine');
+  const capabilityHistoryDetails = document.getElementById('capabilityHistoryDetails');
+  const capabilityHistoryCount = document.getElementById('capabilityHistoryCount');
+  const capabilityHistoryStatus = document.getElementById('capabilityHistoryStatus');
+  const capabilityHistoryList = document.getElementById('capabilityHistoryList');
+  const btnRefreshCapabilityHistory = document.getElementById('btnRefreshCapabilityHistory');
+  const btnCapabilitiesOpenSettings = document.getElementById('btnCapabilitiesOpenSettings');
   const settingSearchEngine = document.getElementById('settingSearchEngine');
   const settingShieldsDefault = document.getElementById('settingShieldsDefault');
   const settingUpgradeHttps = document.getElementById('settingUpgradeHttps');
@@ -71,6 +82,7 @@ document.addEventListener('DOMContentLoaded', () => {
   // Chrome Gemini-Architecture Copilot Side Panel Elements
   const btnAskAdion = document.getElementById('btnAskAdion');
   const adionSidePanel = document.getElementById('adionSidePanel');
+  const btnSidePanelOptions = document.getElementById('btnSidePanelOptions');
   const btnCloseSidePanel = document.getElementById('btnCloseSidePanel');
   const sidePanelPageTitle = document.getElementById('sidePanelPageTitle');
   const sidePanelBody = document.getElementById('sidePanelBody');
@@ -304,6 +316,7 @@ document.addEventListener('DOMContentLoaded', () => {
       (bookmarksModal && bookmarksModal.classList.contains('show')) ||
       (historyModal && historyModal.classList.contains('show')) ||
       (settingsModal && settingsModal.classList.contains('show')) ||
+      (capabilityModal && capabilityModal.classList.contains('show')) ||
       (telemetryOverlay && telemetryOverlay.classList.contains('show')) ||
       (adionPanelOverlay && adionPanelOverlay.classList.contains('open')) ||
       (taskModal && taskModal.classList.contains('show')) ||
@@ -320,6 +333,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (except !== 'bookmarks' && bookmarksModal) bookmarksModal.classList.remove('show');
     if (except !== 'history' && historyModal) historyModal.classList.remove('show');
     if (except !== 'settings' && settingsModal) settingsModal.classList.remove('show');
+    if (except !== 'capability' && capabilityModal) capabilityModal.classList.remove('show');
     if (except !== 'telemetry' && telemetryOverlay) telemetryOverlay.classList.remove('show');
     if (except !== 'adion' && adionPanelOverlay) adionPanelOverlay.classList.remove('open');
     if (except !== 'modelConfig' && modelConfigModal) modelConfigModal.classList.remove('show');
@@ -332,10 +346,12 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function closeAllModals() {
+    const capabilityWasOpen = Boolean(capabilityModal && capabilityModal.classList.contains('show'));
     closeAllModalsExcept('');
     const modelMenu = document.getElementById('modelSelectorMenu');
     if (modelMenu) modelMenu.classList.remove('open');
     updateOverlayState();
+    if (capabilityWasOpen && btnSidePanelOptions) btnSidePanelOptions.focus({ preventScroll: true });
   }
 
   // Bookmarking
@@ -1293,6 +1309,290 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     updatePageSharingContext();
+  }
+
+  let capabilityRefreshGeneration = 0;
+
+  function callCapabilityApi(method) {
+    if (typeof method !== 'function') return Promise.resolve(null);
+    return Promise.resolve().then(() => method()).catch(() => null);
+  }
+
+  function renderCapabilityCards(cards) {
+    if (!capabilityGrid) return;
+    capabilityGrid.replaceChildren();
+
+    for (const item of cards) {
+      const card = document.createElement('article');
+      card.className = 'capability-card';
+
+      const header = document.createElement('div');
+      header.className = 'capability-card-header';
+
+      const title = document.createElement('h4');
+      title.className = 'capability-card-title';
+      title.textContent = item.title || 'Capability';
+
+      const status = document.createElement('span');
+      status.className = 'capability-status';
+      status.dataset.tone = item.tone || 'neutral';
+      status.textContent = item.status || 'Status unavailable';
+      status.setAttribute('aria-label', `Status: ${status.textContent}`);
+
+      const detail = document.createElement('p');
+      detail.className = 'capability-card-detail';
+      detail.textContent = item.detail || '';
+
+      header.append(title, status);
+      card.append(header, detail);
+      capabilityGrid.appendChild(card);
+    }
+  }
+
+  let capabilityHistoryRefreshGeneration = 0;
+
+  async function refreshCapabilityHistory() {
+    if (!capabilityHistoryList) return;
+    const generation = ++capabilityHistoryRefreshGeneration;
+    capabilityHistoryList.setAttribute('aria-busy', 'true');
+    if (capabilityHistoryCount) capabilityHistoryCount.textContent = 'Loading…';
+    if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'Loading recent local interactions…';
+    if (btnRefreshCapabilityHistory) btnRefreshCapabilityHistory.disabled = true;
+
+    try {
+      const sessionApi = window.adionAPI && window.adionAPI.session;
+      if (!sessionApi || typeof sessionApi.getHistory !== 'function') {
+        throw new Error('Session history API is unavailable');
+      }
+      const history = await sessionApi.getHistory();
+      if (generation !== capabilityHistoryRefreshGeneration) return;
+
+      const summary = window.AdionCapabilitySummary &&
+        typeof window.AdionCapabilitySummary.buildRecentHistoryEntries === 'function'
+        ? window.AdionCapabilitySummary.buildRecentHistoryEntries(history, 8)
+        : null;
+      if (!summary) throw new Error('History summary is unavailable');
+
+      capabilityHistoryList.replaceChildren();
+      if (capabilityHistoryCount) {
+        capabilityHistoryCount.textContent = summary.totalInteractions > 0
+          ? `${Math.min(summary.entries.length, summary.totalInteractions)} of ${summary.totalInteractions}`
+          : 'No entries';
+      }
+
+      if (summary.entries.length === 0) {
+        const empty = document.createElement('li');
+        empty.className = 'capability-history-empty';
+        empty.textContent = 'No recorded interactions in this session yet.';
+        capabilityHistoryList.appendChild(empty);
+        if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'No recent chat history is available for this session.';
+        return;
+      }
+
+      for (const entry of summary.entries) {
+        const item = document.createElement('li');
+        item.className = 'capability-history-entry';
+
+        const header = document.createElement('div');
+        header.className = 'capability-history-entry-header';
+        const source = document.createElement('span');
+        source.className = 'capability-history-source';
+        source.textContent = entry.source ? entry.source.toUpperCase() : 'CHAT';
+        const timestamp = document.createElement('time');
+        timestamp.className = 'capability-history-time';
+        const date = new Date(entry.timestamp);
+        timestamp.textContent = entry.timestamp && !Number.isNaN(date.getTime())
+          ? date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })
+          : 'Time unavailable';
+        if (entry.timestamp && !Number.isNaN(date.getTime())) timestamp.dateTime = date.toISOString();
+        header.append(source, timestamp);
+
+        const userLabel = document.createElement('strong');
+        userLabel.className = 'capability-history-label';
+        userLabel.textContent = 'You';
+        const userText = document.createElement('p');
+        userText.className = 'capability-history-text';
+        userText.textContent = entry.prompt || 'No prompt text recorded.';
+
+        const assistantLabel = document.createElement('strong');
+        assistantLabel.className = 'capability-history-label';
+        assistantLabel.textContent = 'Adion';
+        const assistantText = document.createElement('p');
+        assistantText.className = 'capability-history-text capability-history-response';
+        assistantText.textContent = entry.response || (entry.status === 'success'
+          ? 'Interaction completed; no reply text was saved.'
+          : 'No reply text was saved.');
+
+        item.append(header, userLabel, userText, assistantLabel, assistantText);
+        capabilityHistoryList.appendChild(item);
+      }
+
+      if (capabilityHistoryStatus) {
+        capabilityHistoryStatus.textContent = summary.totalInteractions > summary.entries.length
+          ? `Showing the latest ${summary.entries.length} of ${summary.totalInteractions} local interactions.`
+          : `Showing ${summary.entries.length} local interaction${summary.entries.length === 1 ? '' : 's'}.`;
+      }
+    } catch (_) {
+      if (generation !== capabilityHistoryRefreshGeneration) return;
+      capabilityHistoryList.replaceChildren();
+      const unavailable = document.createElement('li');
+      unavailable.className = 'capability-history-empty';
+      unavailable.textContent = 'Recent chat history could not be loaded.';
+      capabilityHistoryList.appendChild(unavailable);
+      if (capabilityHistoryCount) capabilityHistoryCount.textContent = 'Unavailable';
+      if (capabilityHistoryStatus) capabilityHistoryStatus.textContent = 'The local session history is unavailable.';
+    } finally {
+      if (generation === capabilityHistoryRefreshGeneration) {
+        capabilityHistoryList.setAttribute('aria-busy', 'false');
+        if (btnRefreshCapabilityHistory) btnRefreshCapabilityHistory.disabled = false;
+      }
+    }
+  }
+
+  async function refreshCapabilityOverview() {
+    if (!capabilityGrid) return;
+    const generation = ++capabilityRefreshGeneration;
+    const api = window.adionAPI || {};
+    const get = (group, method) => group && typeof group[method] === 'function' ? group[method] : null;
+    const totalTabs = Array.isArray(currentTabs) ? currentTabs.length : 0;
+    const selectedCount = hasUserCustomizedSharedTabs
+      ? Array.from(selectedSharedTabIds).filter((id) => currentTabs.some((tab) => tab.id === id)).length
+      : totalTabs;
+
+    capabilityGrid.setAttribute('aria-busy', 'true');
+    if (capabilityStatusLine) capabilityStatusLine.textContent = 'Checking current settings and service readiness…';
+    if (btnRefreshCapabilities) btnRefreshCapabilities.disabled = true;
+
+    const [manifest, settings, providersData, memories, terminal, desktop, taskMode, localStt, mcp] = await Promise.all([
+      callCapabilityApi(get(api.agent, 'getCapabilities')),
+      callCapabilityApi(get(api, 'getSettings')),
+      callCapabilityApi(get(api.ai, 'getProviders')),
+      callCapabilityApi(get(api.memories, 'list')),
+      callCapabilityApi(get(api.terminal, 'getStatus')),
+      callCapabilityApi(get(api.pc, 'getStatus')),
+      callCapabilityApi(get(api.taskMode, 'getStatus')),
+      callCapabilityApi(get(api.localStt, 'getStatus')),
+      callCapabilityApi(get(api.mcp, 'getStatus'))
+    ]);
+
+    if (generation !== capabilityRefreshGeneration) return;
+
+    let voiceTtsEnabled = null;
+    if (voiceTts && typeof voiceTts.isEnabled === 'function') {
+      try { voiceTtsEnabled = Boolean(voiceTts.isEnabled()); } catch (_) {}
+    }
+    const snapshot = {
+      manifest,
+      settings,
+      providersData,
+      memories: Array.isArray(memories) ? memories : null,
+      terminal,
+      desktop,
+      taskMode,
+      localStt,
+      mcp,
+      pageSharing: typeof isPageShared === 'boolean' ? isPageShared : null,
+      sharedTabCount: selectedCount,
+      sharedTabsTotal: totalTabs,
+      voiceTtsEnabled
+    };
+    const cards = window.AdionCapabilitySummary && typeof window.AdionCapabilitySummary.buildCapabilityCards === 'function'
+      ? window.AdionCapabilitySummary.buildCapabilityCards(snapshot)
+      : [];
+    renderCapabilityCards(cards);
+    if (capabilityHistoryDetails && capabilityHistoryDetails.open) refreshCapabilityHistory();
+
+    const failedChecks = [manifest, settings, providersData, memories, terminal, desktop, taskMode, localStt, mcp]
+      .filter((value) => value === null).length + (typeof voiceTtsEnabled === 'boolean' ? 0 : 1);
+    const checkedAt = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    if (capabilityStatusLine) {
+      capabilityStatusLine.textContent = cards.length === 0
+        ? 'The capabilities summary could not be loaded. Restart Adion Browse after updating.'
+        : failedChecks > 0
+          ? `Checked ${checkedAt}. Some runtime statuses could not be read; affected cards are marked unavailable.`
+          : `Checked ${checkedAt}. Provider destinations are classified from configuration; remote provider health is not probed.`;
+    }
+    capabilityGrid.setAttribute('aria-busy', 'false');
+    if (btnRefreshCapabilities) btnRefreshCapabilities.disabled = false;
+  }
+
+  function closeCapabilityOverview({ restoreFocus = true } = {}) {
+    if (capabilityModal) capabilityModal.classList.remove('show');
+    updateOverlayState();
+    if (restoreFocus && btnSidePanelOptions) btnSidePanelOptions.focus();
+  }
+
+  function openCapabilityOverview() {
+    if (!capabilityModal) return;
+    closeAllModalsExcept('capability');
+    capabilityModal.classList.add('show');
+    updateOverlayState();
+    if (btnCloseCapabilities) btnCloseCapabilities.focus({ preventScroll: true });
+    refreshCapabilityOverview();
+  }
+
+  if (btnSidePanelOptions) {
+    btnSidePanelOptions.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openCapabilityOverview();
+    });
+  }
+
+  if (capabilityModal) {
+    capabilityModal.addEventListener('keydown', (e) => {
+      if (e.key !== 'Tab' || !capabilityModal.classList.contains('show')) return;
+      const focusable = Array.from(capabilityModal.querySelectorAll(
+        'a[href], button:not([disabled]), summary, input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )).filter((element) => element.getClientRects().length > 0 && element.getAttribute('aria-hidden') !== 'true');
+      if (focusable.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    });
+  }
+
+  if (capabilityHistoryDetails) {
+    capabilityHistoryDetails.addEventListener('toggle', () => {
+      if (capabilityHistoryDetails.open) refreshCapabilityHistory();
+    });
+  }
+
+  if (btnRefreshCapabilityHistory) {
+    btnRefreshCapabilityHistory.addEventListener('click', (e) => {
+      e.stopPropagation();
+      refreshCapabilityHistory();
+    });
+  }
+
+  if (btnCloseCapabilities) {
+    btnCloseCapabilities.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeCapabilityOverview();
+    });
+  }
+
+  if (btnRefreshCapabilities) {
+    btnRefreshCapabilities.addEventListener('click', (e) => {
+      e.stopPropagation();
+      refreshCapabilityOverview();
+    });
+  }
+
+  if (btnCapabilitiesOpenSettings) {
+    btnCapabilitiesOpenSettings.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeCapabilityOverview({ restoreFocus: false });
+      if (btnSettings) btnSettings.click();
+    });
   }
 
   function openSidePanel() {
@@ -2751,6 +3051,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (settingsModal.classList.contains('show') && (e.target === settingsModal || !settingsModal.querySelector('.modal-card').contains(e.target))) {
       settingsModal.classList.remove('show');
+      changed = true;
+    }
+    if (capabilityModal && capabilityModal.classList.contains('show') && (e.target === capabilityModal || !capabilityModal.querySelector('.modal-card').contains(e.target))) {
+      capabilityModal.classList.remove('show');
+      if (btnSidePanelOptions) btnSidePanelOptions.focus();
       changed = true;
     }
     if (taskModal && taskModal.classList.contains('show') && (e.target === taskModal || !taskModal.querySelector('.modal-card').contains(e.target))) {
@@ -4297,10 +4602,16 @@ document.addEventListener('DOMContentLoaded', () => {
       if (adionPanelOverlay && adionPanelOverlay.classList.contains('open')) {
         loadSessionHistory();
       }
+      if (capabilityModal && capabilityModal.classList.contains('show') && capabilityHistoryDetails?.open) {
+        refreshCapabilityHistory();
+      }
     });
 
     window.adionAPI.session.onCleared(() => {
       loadSessionHistory();
+      if (capabilityModal && capabilityModal.classList.contains('show') && capabilityHistoryDetails?.open) {
+        refreshCapabilityHistory();
+      }
     });
   }
 
@@ -4651,10 +4962,10 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnSidePanelTaskToggle) {
       if (taskModeActiveState) {
         btnSidePanelTaskToggle.classList.add('active');
-        btnSidePanelTaskToggle.title = 'Gemini Task Mode: Active (Stateful loop with Work Panel & checkpoints)';
+        btnSidePanelTaskToggle.title = 'Task Mode: Active · multi-step runs while Adion is open';
       } else {
         btnSidePanelTaskToggle.classList.remove('active');
-        btnSidePanelTaskToggle.title = 'Gemini Task Mode: Inactive (Click to enable)';
+        btnSidePanelTaskToggle.title = 'Task Mode: Off · click to enable multi-step runs';
       }
     }
   }
@@ -4666,7 +4977,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const res = await window.adionAPI.taskMode.toggle();
       updateTaskModeToggleUI(res.enabled);
       if (res.enabled) {
-        showAdionToast('Gemini Task Mode enabled: Stateful execution loop with Work Panel & checkpoints', 'success');
+        showAdionToast('Task Mode enabled: multi-step execution with the Work Panel and checkpoints', 'success');
       } else {
         showAdionToast('Task Mode disabled: Fast one-shot action execution', 'alert');
       }
@@ -4743,7 +5054,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 1. Goal
     if (taskWorkGoal) {
-      taskWorkGoal.textContent = task.goal || 'Autonomous Web Task';
+      taskWorkGoal.textContent = task.goal || 'Multi-step browser task';
     }
 
     // 2. Status Pill
@@ -4918,7 +5229,7 @@ document.addEventListener('DOMContentLoaded', () => {
         window.adionAPI.taskMode.onCompleted((data) => {
           if (data && data.task) renderTaskWorkPanel(data.task);
           if (data.status === 'COMPLETED') {
-            showAdionToast('Gemini Task completed successfully!', 'success', 5000);
+            showAdionToast('Task completed successfully!', 'success', 5000);
           } else {
             showAdionToast(`Task ${data.status.toLowerCase()}: ${data.error || 'Stopped'}`, 'alert', 5000);
           }
@@ -4960,7 +5271,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Initial toast greeting on startup
   setTimeout(() => {
-    showAdionToast('ADION Online • Browser Autonomous Control Plane Active', 'success', 5000);
+    showAdionToast('Adion ready · browser-aware assistance is active', 'success', 5000);
   }, 1200);
 });
 

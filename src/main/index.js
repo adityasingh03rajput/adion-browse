@@ -7,6 +7,7 @@ const TabManager = require('./tabManager');
 const ControlPlane = require('../control-plane/controlPlane');
 const profiles = require('./profiles');
 const LocalSttServer = require('./localSttServer');
+const config = require('../control-plane/config');
 
 // Single instance lock to prevent multi-process database and cache lock conflicts
 const gotTheLock = app.requestSingleInstanceLock();
@@ -620,6 +621,23 @@ function setupIPC() {
     assertTrustedMemoryUI(event);
     const count = store.clearMemories();
     return { success: true, count, memories: [] };
+  });
+
+  // Expose a minimal local STT status to the trusted chrome renderer. Do not
+  // return process IDs, filesystem paths, full URLs, or provider credentials.
+  ipcMain.handle('local-stt:get-status', async () => {
+    const status = localSttServer.status();
+    let health = null;
+    try { health = await localSttServer.checkHealth(600); } catch (_) {}
+    const preference = store.getSetting('preferLocalStt');
+    return {
+      preferLocal: preference === true || preference === 'true' || preference === 1,
+      running: status.running === true,
+      starting: status.starting === true,
+      adopted: status.adopted === true,
+      healthy: Boolean(health && health.ok && health.ready !== false),
+      cloudConfigured: Boolean(config.groqApiKey)
+    };
   });
 
   // Settings
