@@ -94,6 +94,7 @@ const ActionType = {
 const IPCChannels = {
   // Renderer -> Control Plane
   AGENT_SEND_COMMAND: 'agent:send-command',
+  AGENT_GET_CAPABILITIES: 'agent:get-capabilities',
   AGENT_VOICE_STREAM_START: 'agent:voice-start',
   AGENT_VOICE_STREAM_DATA: 'agent:voice-data',
   AGENT_VOICE_STREAM_STOP: 'agent:voice-stop',
@@ -103,6 +104,7 @@ const IPCChannels = {
 
   // Control Plane -> Renderer
   AGENT_STATE_CHANGE: 'agent:state-change',
+  AGENT_CAPABILITY_ROUTE: 'agent:capability-route',
   AGENT_VOICE_TRANSCRIPT: 'agent:voice-transcript',
   AGENT_VOICE_PARTIAL: 'agent:voice-partial',
   AGENT_ACTION_STARTED: 'agent:action-started',

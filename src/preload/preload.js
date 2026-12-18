@@ -46,6 +46,14 @@ contextBridge.exposeInMainWorld('adionAPI', {
   getHistory: () => ipcRenderer.invoke('get-history'),
   clearHistory: () => ipcRenderer.invoke('clear-history'),
 
+  // Explicitly saved assistant memories (only the trusted chrome UI can manage these)
+  memories: {
+    list: () => ipcRenderer.invoke('memories:list'),
+    save: (memory) => ipcRenderer.invoke('memories:save', memory),
+    delete: (id) => ipcRenderer.invoke('memories:delete', id),
+    clear: () => ipcRenderer.invoke('memories:clear')
+  },
+
   // Browser profiles (multi-account)
   profile: {
     list: () => ipcRenderer.invoke('profile:list'),
@@ -71,6 +79,8 @@ contextBridge.exposeInMainWorld('adionAPI', {
   // AI Voice & Autonomous Control Plane API
   agent: {
     sendCommand: (commandText) => ipcRenderer.invoke('agent:send-command', commandText),
+    getCapabilities: () => ipcRenderer.invoke('agent:get-capabilities'),
+    onCapabilityRoute: (callback) => ipcRenderer.on('agent:capability-route', (e, data) => callback(data)),
     startVoice: (mode) => ipcRenderer.send('agent:voice-start', mode),
     sendVoiceChunk: (audioBuffer) => ipcRenderer.send('agent:voice-data', audioBuffer),
     sendVoicePartial: (text) => ipcRenderer.send('agent:voice-partial', text),

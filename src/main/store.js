@@ -1,6 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const electron = require('electron');
+const crypto = require('crypto');
+const {
+  MAX_SAVED_MEMORIES,
+  MAX_MEMORY_TEXT_CHARS,
+  normalizeMemoryText,
+  containsSensitiveMemory
+} = require('../shared/savedMemories');
 
 class Store {
   constructor() {
@@ -44,6 +50,7 @@ class Store {
         aiProviderConfigs: {},
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)
         anySearchEnabled: false, // Explicit opt-in: assistant chat may send eligible queries to AnySearch
+        useSavedMemories: false, // Explicit opt-in: user-entered memories may be included in Ask Jarvis prompts
         diagnosticLogging: true, // Continuous structured telemetry and diagnostic monitoring
         preferLocalStt: false,   // Try on-device Whisper first so voice audio stays local
         logLevel: 'structured'   // 'structured' | 'verbose' | 'minimal'
@@ -54,6 +61,7 @@ class Store {
         estimatedTimeSavedSec: 0
       },
       siteShields: {}, // { "domain.com": { enabled: boolean, blockScripts: boolean } }
+      memories: [], // User-authored preferences/facts only; never auto-extracted from chat
       bookmarks: [
         { id: '1', title: 'Brave Search', url: 'https://search.brave.com' },
         { id: '2', title: 'DuckDuckGo', url: 'https://duckduckgo.com' },
@@ -153,6 +161,28 @@ class Store {
     merged.shortcuts = saved.shortcuts === undefined
       ? defaults.shortcuts
       : urls(saved.shortcuts, s => s && typeof s === 'object' && typeof s.url === 'string');
+
+    const memoryIds = new Set();
+    merged.memories = (Array.isArray(saved.memories) ? saved.memories : [])
+      .filter((item) => item && typeof item === 'object' && !Array.isArray(item))
+      .map((item) => {
+        const id = typeof item.id === 'string' ? item.id.trim().slice(0, 80) : '';
+        const text = normalizeMemoryText(item.text);
+        if (!/^[A-Za-z0-9_-]{1,80}$/.test(id) || text.length < 2 || text.length > MAX_MEMORY_TEXT_CHARS || containsSensitiveMemory(text) || memoryIds.has(id)) return null;
+        memoryIds.add(id);
+        const type = item.type === 'preference' ? 'preference' : 'fact';
+        const createdAt = Number(item.createdAt);
+        const updatedAt = Number(item.updatedAt);
+        return {
+          id,
+          type,
+          text,
+          createdAt: Number.isFinite(createdAt) && createdAt > 0 ? createdAt : Date.now(),
+          updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : Date.now()
+        };
+      })
+      .filter(Boolean)
+      .slice(-MAX_SAVED_MEMORIES);
 
     return merged;
   }
@@ -314,6 +344,57 @@ class Store {
     this.init();
     this.data.history = [];
     this.save();
+  }
+
+  listMemories() {
+    this.init();
+    return (this.data.memories || []).map((item) => ({ ...item }));
+  }
+
+  saveMemory(input = {}) {
+    this.init();
+    if (!input || typeof input !== 'object' || Array.isArray(input)) input = {};
+    const text = normalizeMemoryText(input.text);
+    if (text.length < 2) throw new Error('Enter a preference or fact to save.');
+    if (text.length > MAX_MEMORY_TEXT_CHARS) throw new Error(`Saved memory must be ${MAX_MEMORY_TEXT_CHARS} characters or fewer.`);
+    if (containsSensitiveMemory(text)) throw new Error('Do not save passwords, passcodes, access tokens, payment details, or one-time codes.');
+
+    const type = input.type === 'preference' ? 'preference' : 'fact';
+    const now = Date.now();
+    const requestedId = typeof input.id === 'string' ? input.id.trim() : '';
+    let entry;
+    if (requestedId) {
+      const index = (this.data.memories || []).findIndex((item) => item.id === requestedId);
+      if (index < 0) throw new Error('Saved memory was not found. Refresh the list and try again.');
+      const previous = this.data.memories[index];
+      entry = { ...previous, type, text, updatedAt: now };
+      this.data.memories[index] = entry;
+    } else {
+      if ((this.data.memories || []).length >= MAX_SAVED_MEMORIES) {
+        throw new Error(`You can save up to ${MAX_SAVED_MEMORIES} memories. Delete one before adding another.`);
+      }
+      entry = { id: crypto.randomUUID(), type, text, createdAt: now, updatedAt: now };
+      this.data.memories.push(entry);
+    }
+    this.save(true);
+    return { ...entry };
+  }
+
+  deleteMemory(id) {
+    this.init();
+    const normalizedId = String(id || '').trim();
+    const before = (this.data.memories || []).length;
+    this.data.memories = (this.data.memories || []).filter((item) => item.id !== normalizedId);
+    if (this.data.memories.length !== before) this.save(true);
+    return this.data.memories.length !== before;
+  }
+
+  clearMemories() {
+    this.init();
+    const count = (this.data.memories || []).length;
+    this.data.memories = [];
+    this.save(true);
+    return count;
   }
 }
 

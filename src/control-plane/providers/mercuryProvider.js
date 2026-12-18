@@ -14,6 +14,7 @@ class MercuryProvider extends BaseProvider {
       apiUrl: options.apiUrl || process.env.MERCURY_API_URL || 'https://api.inceptionlabs.ai/v1/chat/completions',
       model: options.model || process.env.MERCURY_MODEL || 'mercury-3'
     });
+    this.supportsNativeTools = true;
     this.supportedModels = ['mercury-3', 'mercury-decide'];
   }
 
@@ -32,27 +33,29 @@ class MercuryProvider extends BaseProvider {
       targetUrl = targetUrl.replace(/\/+$/, '') + '/chat/completions';
     }
 
-    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 8192;
+    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 4096;
 
     const headers = {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${this.apiKey}`
     };
 
+    const buildPayload = (tokenLimit) => this.applyNativeTools({
+      model: modelToUse,
+      messages: this.planningMessages(systemPrompt, prompt, options),
+      response_format: { type: 'json_object' },
+      temperature: 0.1,
+      max_tokens: tokenLimit
+    }, options);
+
     console.log(`[MercuryProvider] Querying ${modelToUse} at ${targetUrl} (max_tokens: ${maxTokens})...`);
 
-    let res = await this.fetchFn(targetUrl, {
+    let res = await this.fetchWithTimeout(targetUrl, {
       method: 'POST',
       signal: options.signal,
       headers,
-      body: JSON.stringify({
-        model: modelToUse,
-        messages: this.conversationMessages(systemPrompt, prompt, options.history),
-        response_format: { type: 'json_object' },
-        temperature: 0.1,
-        max_tokens: maxTokens
-      })
-    });
+      body: JSON.stringify(buildPayload(maxTokens))
+    }, options.timeoutMs);
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
@@ -66,18 +69,12 @@ class MercuryProvider extends BaseProvider {
     if (choice?.finish_reason === 'length' && maxTokens < 8192) {
       console.warn(`[MercuryProvider] Response hit length limit (${maxTokens} tokens). Auto-retrying with extended budget (8192 tokens)...`);
       maxTokens = 8192;
-      res = await this.fetchFn(targetUrl, {
+      res = await this.fetchWithTimeout(targetUrl, {
         method: 'POST',
         signal: options.signal,
         headers,
-        body: JSON.stringify({
-          model: modelToUse,
-          messages: this.conversationMessages(systemPrompt, prompt, options.history),
-          response_format: { type: 'json_object' },
-          temperature: 0.1,
-          max_tokens: maxTokens
-        })
-      });
+        body: JSON.stringify(buildPayload(maxTokens))
+      }, options.timeoutMs);
       if (res.ok) {
         data = await res.json();
         choice = data.choices?.[0];
@@ -85,7 +82,7 @@ class MercuryProvider extends BaseProvider {
     }
 
     const rawContent = choice?.message?.content || '';
-    const parsed = this.parseJSONResponse(rawContent);
+    const parsed = this.parsePlanChoice(choice, rawContent);
 
     if (!parsed || (!parsed.thought && !Array.isArray(parsed.actions))) {
       throw new Error(`Mercury returned invalid plan schema: ${rawContent.slice(0, 100)}`);

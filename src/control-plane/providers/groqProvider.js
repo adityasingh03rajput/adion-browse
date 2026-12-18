@@ -16,6 +16,7 @@ class GroqProvider extends BaseProvider {
       model: options.model || process.env.GROQ_MODEL || 'openai/gpt-oss-120b'
     });
 
+    this.supportsNativeTools = true;
     this.zeroCostCandidates = [
       this.model || 'openai/gpt-oss-120b',
       'openai/gpt-oss-120b',
@@ -63,17 +64,17 @@ class GroqProvider extends BaseProvider {
           ? prompt
           : prompt + '\n\nOutput strictly as a valid RAW JSON object.';
 
-        const payload = {
+        const payload = this.applyNativeTools({
           model: candidateModel,
-          messages: [
-            { role: 'system', content: systemPrompt + '\nRespond strictly with RAW JSON format. No markdown, no prose.' },
-            ...this.coalesceMessages(options.history),
-            { role: 'user', content: userPromptWithJson }
-          ],
+          messages: this.planningMessages(
+            systemPrompt + '\nRespond strictly with RAW JSON format. No markdown, no prose.',
+            userPromptWithJson,
+            options
+          ),
           response_format: { type: 'json_object' },
           temperature: 0.1,
           max_tokens: 1400
-        };
+        }, options);
 
         const res = await this.fetchFn(this.apiUrl, {
           method: 'POST',
@@ -90,8 +91,9 @@ class GroqProvider extends BaseProvider {
 
         if (res && res.ok) {
           const data = await res.json();
-          const rawContent = data.choices?.[0]?.message?.content || '';
-          const parsed = this.parseJSONResponse(rawContent);
+          const choice = data.choices?.[0];
+          const rawContent = choice?.message?.content || '';
+          const parsed = this.parsePlanChoice(choice, rawContent);
           // If model returned a refusal (e.g. "I'm sorry, but I can't help with that") with 0 actions, failover to next candidate model
           const thoughtLower = (parsed?.thought || '').toLowerCase();
           const isRefusal = thoughtLower.includes("can't help") || thoughtLower.includes("cannot help") || thoughtLower.includes("i'm sorry");

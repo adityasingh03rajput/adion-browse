@@ -590,6 +590,38 @@ function setupIPC() {
     return [];
   });
 
+  // Saved memories are private user-authored data. Keep their management API
+  // restricted to the trusted browser chrome renderer (never embedded pages).
+  const assertTrustedMemoryUI = (event) => {
+    const isMainFrame = !event.senderFrame || event.senderFrame === event.sender.mainFrame;
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents || !isMainFrame) {
+      throw new Error('Saved memories can only be managed from the Adion Browse UI.');
+    }
+  };
+  ipcMain.handle('memories:list', (event) => {
+    assertTrustedMemoryUI(event);
+    return store.listMemories();
+  });
+  ipcMain.handle('memories:save', (event, input) => {
+    assertTrustedMemoryUI(event);
+    try {
+      const memory = store.saveMemory(input);
+      return { success: true, memory, memories: store.listMemories() };
+    } catch (err) {
+      return { success: false, error: err.message, memories: store.listMemories() };
+    }
+  });
+  ipcMain.handle('memories:delete', (event, id) => {
+    assertTrustedMemoryUI(event);
+    const success = store.deleteMemory(id);
+    return { success, error: success ? undefined : 'Saved memory was not found.', memories: store.listMemories() };
+  });
+  ipcMain.handle('memories:clear', (event) => {
+    assertTrustedMemoryUI(event);
+    const count = store.clearMemories();
+    return { success: true, count, memories: [] };
+  });
+
   // Settings
   ipcMain.handle('get-settings', () => {
     return store.get('settings');
