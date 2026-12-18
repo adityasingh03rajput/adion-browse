@@ -87,6 +87,21 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  async function writeClipboardText(text) {
+    const value = String(text ?? '');
+    if (window.adionAPI) {
+      const clipboardApi = window.adionAPI.clipboard;
+      if (clipboardApi && typeof clipboardApi.writeText === 'function') {
+        return clipboardApi.writeText(value);
+      }
+      throw new Error('The native clipboard bridge is unavailable. Restart Adion Browse after updating.');
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(value);
+    }
+    throw new Error('Clipboard writing is not available in this context.');
+  }
+
   // --- TABS RENDERING ---
   function renderTabs(tabs, activeId) {
     currentTabs = tabs;
@@ -1483,14 +1498,19 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const copyBtn = msgEl.querySelector('.btn-copy-resp');
     if (copyBtn) {
-      copyBtn.addEventListener('click', (e) => {
+      copyBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const contentEl = msgEl.querySelector('.antigravity-assistant-content');
         const textToCopy = contentEl ? contentEl.innerText.trim() : msgEl.innerText.trim();
-        navigator.clipboard.writeText(textToCopy);
-        const original = copyBtn.innerHTML;
-        copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>';
-        setTimeout(() => { copyBtn.innerHTML = original; }, 1400);
+        try {
+          await writeClipboardText(textToCopy);
+          const original = copyBtn.innerHTML;
+          copyBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+          setTimeout(() => { copyBtn.innerHTML = original; }, 1400);
+        } catch (err) {
+          console.warn('[Clipboard] Assistant response copy failed:', err.message);
+          showAdionToast('Could not copy response to clipboard.', 'warning');
+        }
       });
     }
 
@@ -4205,10 +4225,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const copyBtn = card.querySelector('.terminal-copy-btn');
     if (copyBtn) {
-      copyBtn.addEventListener('click', (e) => {
+      copyBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        navigator.clipboard.writeText(outputText);
-        showAdionToast('Terminal output copied to clipboard', 'success');
+        try {
+          await writeClipboardText(outputText);
+          showAdionToast('Terminal output copied to clipboard', 'success');
+        } catch (err) {
+          console.warn('[Clipboard] Terminal output copy failed:', err.message);
+          showAdionToast('Could not copy terminal output to clipboard.', 'warning');
+        }
       });
     }
 

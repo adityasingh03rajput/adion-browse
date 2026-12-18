@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, session, Menu, clipboard } = require('electron');
 const { CHROME_USER_AGENT, SEC_CH_UA, CHROME_MAJOR } = require('./userAgent');
 const path = require('path');
 const shield = require('./shield');
@@ -431,6 +431,19 @@ async function createWindow() {
 
 // Setup IPC handlers
 function setupIPC() {
+  // Only the trusted browser chrome window may request a clipboard write.
+  // Web content remains denied by the session permission policy below.
+  ipcMain.handle('clipboard:write-text', (event, text) => {
+    if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents) {
+      throw new Error('Clipboard writes are only available to the Adion UI.');
+    }
+    if (typeof text !== 'string') {
+      throw new TypeError('Clipboard text must be a string.');
+    }
+    clipboard.writeText(text);
+    return true;
+  });
+
   // Navigation & Tabs
   ipcMain.on('tab-new', (e, url) => {
     tabManager.createTab(url || 'adion://newtab');
