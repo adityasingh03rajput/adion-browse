@@ -50,6 +50,10 @@ class STTEngine {
     if (this.preferLocal) {
       try {
         const localFirst = await this.queryLocalWhisper(pcmBuffer);
+        // A completed local request counts as a provider response even when the
+        // transcript is empty. Otherwise a valid preferred-local transcript is
+        // logged above but then rejected by the no-provider guard below.
+        providerResponded = true;
         if (localFirst && localFirst.trim()) {
           console.log(`[STTEngine] Local Whisper (preferred) transcribed: "${localFirst}"`);
           rawTranscript = localFirst.trim();
@@ -91,7 +95,8 @@ class STTEngine {
       }
     }
     if (!providerResponded && !this.acousticFallback) {
-      throw new Error(`Speech transcription unavailable. ${errors.join('; ')}. Check the Groq key/network or start the local Whisper server.`);
+      const details = errors.length ? ` ${errors.join('; ')}.` : '';
+      throw new Error(`Speech transcription unavailable.${details} Check the Groq key/network or start the local Whisper server.`);
     }
 
     // 4. Fast Acoustic & Phonetic Pattern Matcher (GATED — see constructor).

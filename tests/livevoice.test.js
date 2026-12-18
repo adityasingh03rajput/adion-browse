@@ -5,6 +5,7 @@ const path = require('path');
 
 const JarvisSession = require('../src/control-plane/jarvisSession');
 const AgentRuntime = require('../src/control-plane/agentRuntime');
+const STTEngine = require('../src/control-plane/sttEngine');
 
 function loudChunk() {
   const chunk = Buffer.alloc(2730);
@@ -26,6 +27,19 @@ async function runTests() {
 
   try {
     process.chdir(tmpRoot);
+
+    // A successful preferred-local Whisper response must be returned directly,
+    // not rejected by the fallback guard as if no provider had responded.
+    const localStt = new STTEngine({ preferLocal: true });
+    let localSttCalls = 0;
+    localStt.queryLocalWhisper = async () => {
+      localSttCalls++;
+      return "I can't go.";
+    };
+    const localTranscript = await localStt.transcribePCM(Buffer.alloc(4096));
+    assert.strictEqual(localTranscript, "I can't go.");
+    assert.strictEqual(localSttCalls, 1, 'A preferred-local transcript should not trigger a duplicate fallback request');
+    console.log('  ✔ Preferred-local Whisper transcript is returned without a false provider-unavailable error.');
 
     // Jarvis persistence must be debounced: a turn returns before the full
     // session file is rewritten, then an explicit/immediate flush persists it.
