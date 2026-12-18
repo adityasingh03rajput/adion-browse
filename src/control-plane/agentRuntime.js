@@ -68,6 +68,37 @@ const LOCAL_COMPUTER_TOOL_NAMES = new Set([
   'TERMINAL_EXEC', 'OPEN_APP', 'PC_CLICK', 'PC_MOVE', 'PC_TYPE', 'PC_PRESS', 'PC_READ',
   'SYSTEM_VOLUME', 'DESKTOP_SCREENSHOT'
 ]);
+const TASK_STATUS_RANK = { pending: 0, in_progress: 1, completed: 2 };
+
+function isWaitingForUserPlan(plan = {}) {
+  if (plan.awaitingUser === true) return true;
+  const text = [plan.next_goal, plan.response].filter((value) => typeof value === 'string').join('\n');
+  return /\b(?:wait|await|pause)\b[\s\S]{0,120}\b(?:user|you|your)\b/i.test(text) ||
+    /\b(?:ask|request|need|require)\b[\s\S]{0,100}\b(?:user|you|your)\b/i.test(text) ||
+    /\b(?:what would you like|what do you want|could you clarify|can you clarify|please clarify|please specify|need more (?:information|details))\b/i.test(text);
+}
+
+function handoffReply(plan = {}, goalCompleted = false) {
+  const response = typeof plan.response === 'string' ? plan.response.trim() : '';
+  if (response) return response;
+  return goalCompleted
+    ? 'The current task is complete. What would you like me to do next?'
+    : 'I need your input before I can continue. What would you like me to do next?';
+}
+
+function mergeTaskProgress(currentTasks, plannedTasks) {
+  if (!Array.isArray(currentTasks) || !Array.isArray(plannedTasks) || plannedTasks.length === 0) return currentTasks;
+  const normalizeTitle = (value) => String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return currentTasks.map((current) => {
+    const planned = plannedTasks.find((task) => task && current.id !== undefined && task.id !== undefined &&
+      String(task.id) === String(current.id)) ||
+      plannedTasks.find((task) => task && normalizeTitle(task.title) === normalizeTitle(current.title));
+    if (!planned || !Object.prototype.hasOwnProperty.call(TASK_STATUS_RANK, planned.status)) return current;
+    const currentRank = TASK_STATUS_RANK[current.status] ?? TASK_STATUS_RANK.pending;
+    const plannedRank = TASK_STATUS_RANK[planned.status];
+    return plannedRank > currentRank ? { ...current, status: planned.status } : current;
+  });
+}
 
 class AgentRuntime extends EventEmitter {
   constructor(tabManager, cdpBridge, contextEngine, visionGrounder, securityVault, sessionManager = null, terminalBridge = null) {
@@ -1609,6 +1640,7 @@ class AgentRuntime extends EventEmitter {
       // (stall, anti-loop, cross-question) set it too — goalAborted keeps the
       // distinction so logs/persistence never report a failed run as success.
       let goalAborted = false;
+      let goalPausedForUser = false;
       const stepHistory = [];
       let finalFeedback = '';
       let initialPlan = null;
@@ -1622,7 +1654,7 @@ class AgentRuntime extends EventEmitter {
       // Screen stagnation detection (inspired by nus-companion)
       let lastScreenSignature = '';
       let sameScreenCount = 0;
-      const SCREEN_STAGNATION_LIMIT = 2;
+      const SCREEN_STAGNATION_LIMIT = 3;
 
       if (this.model) {
         try {
@@ -1656,6 +1688,15 @@ class AgentRuntime extends EventEmitter {
       if (runId !== this.goalRunId) return;
       if (initialPlan && (Array.isArray(initialPlan.actions) || initialPlan.thought || initialPlan.response)) {
         if (!Array.isArray(initialPlan.actions)) initialPlan.actions = [];
+        const initialPlanWaitsForUser = isWaitingForUserPlan(initialPlan);
+        if (initialPlanWaitsForUser && !initialPlan.response) {
+          initialPlan.response = handoffReply(initialPlan, initialPlan.goalAccomplished === true);
+        }
+        if (initialPlanWaitsForUser && initialPlan.actions.length > 0) {
+          console.log('[AgentRuntime GoalLoop] Planner requested user input; discarding unexecuted actions.');
+          initialPlan.actions = [];
+          initialPlan.goalAccomplished = true;
+        }
 
         // If model returned 0 actions: pure conversational turn, greeting, or direct Q&A
         if (initialPlan.actions.length === 0) {
@@ -1704,7 +1745,10 @@ class AgentRuntime extends EventEmitter {
 
         // Synthesize or extract structured subtasks for user visibility
         let activeTasks = (Array.isArray(initialPlan.tasks) && initialPlan.tasks.length > 0)
-          ? initialPlan.tasks.map(task => ({ ...task, status: 'pending' }))
+          ? initialPlan.tasks.map((task) => ({
+            ...task,
+            status: Object.prototype.hasOwnProperty.call(TASK_STATUS_RANK, task.status) ? task.status : 'pending'
+          }))
           : this.synthesizeTasksFromPrompt(exactPrompt, initialPlan.actions);
 
         // Emit initial task breakdown to Adion Copilot
@@ -2239,10 +2283,6 @@ class AgentRuntime extends EventEmitter {
           const planNeedsFollowup = hasSubsequentAction && actionsInTurn.length === 1;
           if (((currentPlan.goalAccomplished === true && !planNeedsFollowup) || (allTasksCompleted && !hasSubsequentAction)) && allSubActionsSucceeded) {
             goalAccomplished = true;
-            if (activeTasks && activeTasks.length > 0) {
-              activeTasks.forEach(t => { t.status = 'completed'; });
-              this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
-            }
             break;
           }
 
@@ -2274,15 +2314,20 @@ class AgentRuntime extends EventEmitter {
               sameScreenCount = 0;
               if (currentDomHash) lastScreenSignature = currentDomHash;
             }
-            if (sameScreenCount >= 3) {
-              console.log(`[AgentRuntime GoalLoop] DOM Stagnation detected: ${sameScreenCount} iterations without state change`);
-              this.emit('feedback', { message: 'Screen unchanged across 3 iterations. Adapting strategy...', level: 'warning' });
+            if (sameScreenCount >= SCREEN_STAGNATION_LIMIT) {
+              const stagnationSummary = `DOM unchanged for ${sameScreenCount} consecutive iterations.`;
+              console.warn(`[AgentRuntime GoalLoop] ${stagnationSummary} Stopping to prevent a no-progress loop.`);
               stepHistory.push({
                 iteration,
                 action: 'STAGNATION_DETECTED',
                 status: 'INFO',
-                summary: `DOM unchanged for ${sameScreenCount} iterations. Target panel or element may already be open, or requires scrolling or pressing Enter.`
+                summary: stagnationSummary
               });
+              goalAccomplished = true;
+              goalAborted = true;
+              finalFeedback = 'I stopped because the page stayed unchanged after several attempts, rather than continue looping. Please give me a different target or a more specific instruction.';
+              this.emit('feedback', { message: finalFeedback, level: 'warning' });
+              break;
             }
           }
 
@@ -2344,6 +2389,20 @@ class AgentRuntime extends EventEmitter {
             }
             if (nextPlan && (Array.isArray(nextPlan.actions) || nextPlan.thought)) {
               if (!Array.isArray(nextPlan.actions)) nextPlan.actions = [];
+              if (Array.isArray(nextPlan.tasks) && activeTasks && activeTasks.length > 0) {
+                activeTasks = mergeTaskProgress(activeTasks, nextPlan.tasks);
+              }
+
+              if (isWaitingForUserPlan(nextPlan)) {
+                const lastStep = stepHistory[stepHistory.length - 1];
+                const currentGoalVerified = nextPlan.goalAccomplished === true && (!lastStep || lastStep.status === 'SUCCESS');
+                goalAccomplished = true;
+                goalAborted = false;
+                goalPausedForUser = !currentGoalVerified;
+                finalFeedback = handoffReply(nextPlan, currentGoalVerified);
+                console.log(`[AgentRuntime GoalLoop] Stopped for user input${currentGoalVerified ? ' after completing the current goal' : ' before the current goal was verified'}.`);
+                break;
+              }
               
               // Feedback: Show memory if available and verified against ground truth
               if (nextPlan.memory && !goalAborted) {
@@ -2366,10 +2425,6 @@ class AgentRuntime extends EventEmitter {
                 finalFeedback = goalAborted
                   ? `The requested result was not verified.${nextPlan.response ? ` ${nextPlan.response}` : ''}`
                   : (nextPlan.response || finalFeedback || 'The planned steps completed.');
-                if (!goalAborted && activeTasks && activeTasks.length > 0) {
-                  activeTasks.forEach(t => { t.status = 'completed'; });
-                  this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
-                }
                 break;
               }
               currentPlan = nextPlan;
@@ -2440,15 +2495,36 @@ class AgentRuntime extends EventEmitter {
 
         // A cancelled or superseded run must not overwrite the newer task's UI.
         if (runId !== this.goalRunId) return;
+
+        if (activeTasks && activeTasks.length > 0) {
+          if (!goalAborted && !goalPausedForUser) {
+            activeTasks.forEach((task) => { task.status = 'completed'; });
+            if (this.currentTask) this.currentTask.remainingSteps = [];
+          }
+          this.emit('task-breakdown', { prompt: exactPrompt, tasks: activeTasks });
+        }
+
         // Record interaction in session memory log
         if (this.currentTask) {
-          this.currentTask.status = goalAborted ? 'FAILED' : 'COMPLETED';
-          this.currentTask.finalOutcome = completionMsg;
-          this.setState(goalAborted ? AgentState.IDLE : AgentState.COMPLETED);
-          this.emitTaskModeUpdate();
-          if (!goalAborted) {
-            this.emit('task-mode:completed', this.currentTask);
+          if (goalPausedForUser) {
+            this.currentTask.status = 'PAUSED_FOR_USER';
+            this.currentTask.pauseReason = completionMsg;
+            this.currentTask.finalOutcome = completionMsg;
+            this.currentTask.remainingSteps = (activeTasks || []).filter((task) => task.status !== 'completed');
+            this.setState(AgentState.PAUSED_FOR_USER);
+            this.emitTaskModeUpdate();
+            this.emit('task-mode:paused', this.currentTask);
+          } else {
+            this.currentTask.status = goalAborted ? 'FAILED' : 'COMPLETED';
+            this.currentTask.finalOutcome = completionMsg;
+            this.setState(goalAborted ? AgentState.IDLE : AgentState.COMPLETED);
+            this.emitTaskModeUpdate();
+            if (!goalAborted) {
+              this.emit('task-mode:completed', this.currentTask);
+            }
           }
+        } else if (goalPausedForUser) {
+          this.setState(AgentState.PAUSED_FOR_USER);
         }
 
         this.sessionManager.recordInteraction({
@@ -2457,14 +2533,18 @@ class AgentRuntime extends EventEmitter {
           transcription: text,
           pageContext: pageContext,
           modelResponse: executedPlan || initialPlan,
-          status: goalAborted ? 'aborted' : 'success',
+          status: goalPausedForUser ? 'paused_for_user' : (goalAborted ? 'aborted' : 'success'),
           feedback: completionMsg
         });
         
         this.recordConversationTurn(source, chatConversationId, exactPrompt, completionMsg, pageContext, goalAborted ? 'failed' : 'success');
-        this.emit('feedback', { message: completionMsg, level: goalAborted ? 'warning' : 'success', isCompletion: true });
+        this.emit('feedback', {
+          message: completionMsg,
+          level: goalAborted ? 'warning' : (goalPausedForUser ? 'info' : 'success'),
+          isCompletion: true
+        });
         this.emit('adion-notification', {
-          type: goalAborted ? 'warning' : 'success',
+          type: goalAborted ? 'warning' : (goalPausedForUser ? 'info' : 'success'),
           message: completionMsg
         });
         return;
@@ -3576,62 +3656,17 @@ class AgentRuntime extends EventEmitter {
           break;
         }
         const before = await this.captureInteractionState({ visual: false });
-        try {
-          contents.sendInputEvent({ type: 'mouseMove', x: px, y: py });
-          await new Promise(r => setTimeout(r, 20));
-          contents.sendInputEvent({ type: 'mouseDown', x: px, y: py, button: 'left', clickCount: 1 });
-          await new Promise(r => setTimeout(r, 40));
-          contents.sendInputEvent({ type: 'mouseUp', x: px, y: py, button: 'left', clickCount: 1 });
-        } catch (_) {}
-        if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(px, py); } catch (_) {} }
-        // Tier 3: in-page DOM event sequence at the point (React/SPAs register
-        // handlers on synthetic dispatched events too — same triple-tier as
-        // autonomousInspectAndClick).
-        await contents.executeJavaScript(`
-          (() => {
-            const el = document.elementFromPoint(${px}, ${py});
-            // Animated AI pointer & ripple feedback
-            let p = document.getElementById('__adion_web_cursor__');
-            if (!p) {
-              p = document.createElement('div');
-              p.id = '__adion_web_cursor__';
-              p.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;transition:transform 0.22s cubic-bezier(0.2,0.8,0.2,1);';
-              p.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3 3L10.5 21L14 13.5L21.5 10L3 3Z" fill="#00f2fe" stroke="#fff" stroke-width="1.5"/></svg>';
-              document.body.appendChild(p);
-            }
-            p.style.transform = 'translate3d(' + ${px} + 'px,' + ${py} + 'px,0)';
-            const r = document.createElement('div');
-            r.style.cssText = 'position:fixed;left:' + ${px} + 'px;top:' + ${py} + 'px;width:10px;height:10px;margin-left:-5px;margin-top:-5px;border-radius:50%;border:2px solid #00f2fe;box-shadow:0 0 12px #00f2fe;pointer-events:none;z-index:2147483647;transition:all 0.5s ease-out;';
-            document.body.appendChild(r);
-            requestAnimationFrame(() => {
-              r.style.transform = 'scale(4.5)';
-              r.style.opacity = '0';
-            });
-            setTimeout(() => r.remove(), 550);
-            if (!el) return;
-            const opts = { bubbles: true, cancelable: true, clientX: ${px}, clientY: ${py}, button: 0, buttons: 1, view: window };
-            el.dispatchEvent(new PointerEvent('pointerdown', opts));
-            el.dispatchEvent(new MouseEvent('mousedown', opts));
-            el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-            el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-            el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-          })()
-        `).catch(() => null);
-        let coordChanged = !before;
-        if (before) {
-          const coordDeadline = Date.now() + 1400;
-          while (Date.now() < coordDeadline) {
-            await new Promise(r => setTimeout(r, 120));
-            const now = await this.captureInteractionState({ visual: false });
-            if (now && this.interactionStateChanged(before, now)) { coordChanged = true; break; }
-          }
-        }
-        if (coordChanged) {
+        const dispatch = await this.dispatchBrowserClickOnce(activeTab, px, py);
+        const clickResult = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1400, giveUpMs: 350 });
+        if (clickResult.success) {
           this.emit('feedback', { message: `Clicked at (${px}, ${py})`, level: 'success' });
-          executionResult = { success: true, verified: true, x: px, y: py };
+          executionResult = { ...clickResult, x: px, y: py };
         } else {
-          this.emit('feedback', { message: `Click at (${px}, ${py}) produced no visible change`, level: 'warning' });
-          executionResult = { success: false, reason: 'CLICK_NO_EFFECT', verified: false, x: px, y: py };
+          const message = clickResult.reason === 'CLICK_STATE_UNAVAILABLE'
+            ? `The click at (${px}, ${py}) was sent, but I could not capture page state to verify it. I did not retry.`
+            : `The click at (${px}, ${py}) could not be verified. I did not send a second click.`;
+          this.emit('feedback', { message, level: 'warning' });
+          executionResult = { ...clickResult, x: px, y: py, message };
         }
         break;
       }
@@ -3678,11 +3713,27 @@ class AgentRuntime extends EventEmitter {
         // One CDP call returns every semantic control; ~100ms vs seconds of
         // DOM-grounding retries. Falls through to DOM grounding on no-match.
         let clickRes = await this.groundClickAX(activeTab, intent.target);
-        if (!clickRes?.success && clickRes?.reason && clickRes.reason !== 'CLICK_NO_EFFECT') {
-          console.log(`[AgentRuntime Click] AXTree could not ground "${intent.target}" (${clickRes.reason}); falling back to DOM grounding`);
+        if (clickRes?.actionDispatched) {
+          // An input event may have landed even when effect verification failed.
+          // Keep the result as uncertain; no coordinate, DOM or vision fallback
+          // is allowed to replay this target in the same action.
+          clickRes = {
+            ...clickRes,
+            actionDispatched: true,
+            label: clickRes.label || intent.target,
+            tag: clickRes.role || 'ax'
+          };
+        } else if (!clickRes?.success) {
+          console.log(`[AgentRuntime Click] AXTree could not ground "${intent.target}" (${clickRes?.reason || 'unknown'}); falling back to DOM grounding`);
           clickRes = await this.autonomousInspectAndClick(activeTab, intent.target);
-        } else if (clickRes?.success) {
-          clickRes = { success: true, x: clickRes.x, y: clickRes.y, label: clickRes.label, tag: clickRes.role || 'ax' };
+        } else {
+          clickRes = {
+            ...clickRes,
+            x: clickRes.x,
+            y: clickRes.y,
+            label: clickRes.label,
+            tag: clickRes.role || 'ax'
+          };
         }
         // Asynchronously rendered UI (panels, menus, result grids) often needs
         // a beat after the click that opened it. Re-ground before failing.
@@ -3699,31 +3750,58 @@ class AgentRuntime extends EventEmitter {
         if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && activeTab?.view?.webContents) {
           const coordRes = await this.attemptCoordinateFallback(activeTab, intent.target);
           if (coordRes && coordRes.success) {
-            clickRes = { success: true, x: coordRes.x, y: coordRes.y, label: coordRes.label, tag: 'coord' };
+            clickRes = { ...coordRes, tag: 'coord' };
           }
         }
-        if (clickRes && clickRes.success) {
-          const domChanged = preClickState
+        if (clickRes?.actionDispatched) {
+          if (clickRes.success && clickRes.verified) {
+            this.emit('feedback', { message: `Clicked "${clickRes.label || intent.target}" at (${clickRes.x}, ${clickRes.y})`, level: 'success' });
+            executionResult = {
+              success: true,
+              verified: true,
+              actionDispatched: true,
+              label: clickRes.label || intent.target,
+              x: clickRes.x,
+              y: clickRes.y
+            };
+          } else {
+            const message = `The click on "${clickRes.label || intent.target}" was sent or may have been sent, but its effect could not be verified. I did not click again.`;
+            this.emit('feedback', { message, level: 'warning' });
+            executionResult = {
+              success: false,
+              verified: false,
+              status: 'UNVERIFIED',
+              actionDispatched: true,
+              reason: clickRes.reason || 'CLICK_UNVERIFIED',
+              message,
+              label: clickRes.label || intent.target,
+              x: clickRes.x,
+              y: clickRes.y
+            };
+          }
+        } else if (clickRes && clickRes.success) {
+          // A success from a legacy/custom click adapter without dispatch
+          // metadata still requires independent verification; never infer from
+          // the adapter's acknowledgement alone.
+          const changed = preClickState
             ? await this.waitForPageChange(preClickState, { timeoutMs: 1600, giveUpMs: 800 })
-            : true;
-
-          if (domChanged) {
+            : false;
+          if (changed) {
             this.emit('feedback', { message: `Clicked "${clickRes.label || intent.target}" at (${clickRes.x}, ${clickRes.y})`, level: 'success' });
             executionResult = { success: true, verified: true, label: clickRes.label || intent.target, x: clickRes.x, y: clickRes.y };
           } else {
-            // The DOM element was clicked but nothing changed: escalate to the
-            // vision model and only accept it if the page visibly responds.
-            this.emit('feedback', {
-              message: `Click on "${clickRes.label || intent.target}" produced no visible change; switching to vision grounding...`,
-              level: 'warning'
-            });
-            const visionRes = await this.attemptVisionClick(intent.target, false);
-            if (visionRes.success) {
-              executionResult = visionRes;
-            } else {
-              this.emit('feedback', { message: `Vision grounding could not land a change for "${intent.target}".`, level: 'warning' });
-              executionResult = { success: false, reason: visionRes.reason || 'CLICK_NO_VISIBLE_CHANGE' };
-            }
+            const message = `The click on "${clickRes.label || intent.target}" could not be verified. I did not retry it.`;
+            this.emit('feedback', { message, level: 'warning' });
+            executionResult = {
+              success: false,
+              verified: false,
+              status: 'UNVERIFIED',
+              reason: preClickState ? 'CLICK_NO_VISIBLE_CHANGE' : 'CLICK_STATE_UNAVAILABLE',
+              message,
+              label: clickRes.label || intent.target,
+              x: clickRes.x,
+              y: clickRes.y
+            };
           }
         } else {
           // If cross-questioning is recommended (e.g. Sign Up vs Sign In conflict, or multiple candidates)
@@ -4024,6 +4102,83 @@ class AgentRuntime extends EventEmitter {
   }
 
   /**
+   * Dispatch one browser click through a single input path. If the primary
+   * path fails before mouse-down, CDP may be used; after mouse-down starts, the
+   * outcome is uncertain and must not be replayed through another mechanism.
+   */
+  async dispatchBrowserClickOnce(tab, x, y) {
+    const contents = tab?.view?.webContents;
+    if (!contents) {
+      return { success: false, actionDispatched: false, reason: 'NO_ACTIVE_TAB' };
+    }
+
+    if (typeof contents.sendInputEvent === 'function') {
+      let clickStarted = false;
+      try {
+        contents.sendInputEvent({ type: 'mouseMove', x, y });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        clickStarted = true;
+        contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+        return { success: true, actionDispatched: true, method: 'webContents.sendInputEvent' };
+      } catch (error) {
+        if (clickStarted) {
+          return {
+            success: false,
+            actionDispatched: true,
+            reason: 'CLICK_DISPATCH_UNCERTAIN',
+            error: error?.message || String(error)
+          };
+        }
+      }
+    }
+
+    if (this.cdp?.isAttached && typeof this.cdp.dispatchClick === 'function') {
+      try {
+        await this.cdp.dispatchClick(x, y);
+        return { success: true, actionDispatched: true, method: 'cdp' };
+      } catch (error) {
+        return {
+          success: false,
+          actionDispatched: true,
+          reason: 'CLICK_DISPATCH_UNCERTAIN',
+          error: error?.message || String(error)
+        };
+      }
+    }
+
+    return { success: false, actionDispatched: false, reason: 'CLICK_DISPATCH_UNAVAILABLE' };
+  }
+
+  async verifyBrowserClick(beforeState, dispatchResult, options = {}) {
+    if (!dispatchResult?.actionDispatched) {
+      return { ...dispatchResult, success: false, verified: false };
+    }
+
+    let changed = false;
+    if (beforeState) {
+      changed = await this.waitForPageChange(beforeState, options).catch(() => false);
+    }
+    if (changed) {
+      return { ...dispatchResult, success: true, verified: true, status: 'SUCCESS' };
+    }
+
+    const reason = !beforeState
+      ? 'CLICK_STATE_UNAVAILABLE'
+      : dispatchResult.success
+        ? 'CLICK_NO_VISIBLE_CHANGE'
+        : 'CLICK_DISPATCH_UNCERTAIN';
+    return {
+      ...dispatchResult,
+      success: false,
+      verified: false,
+      status: 'UNVERIFIED',
+      reason
+    };
+  }
+
+  /**
    * File System Integration: Persist DOM element mutations directly into the local source file on disk
    * Writes live styles, inner texts, and HTML changes directly into local workspace files (e.g. audio.html).
    */
@@ -4177,26 +4332,24 @@ class AgentRuntime extends EventEmitter {
     if (!contents) return { success: false, reason: 'no-active-tab' };
 
     const beforeState = await this.captureInteractionState();
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: match.x, y: match.y });
-      await new Promise((r) => setTimeout(r, 25));
-      contents.sendInputEvent({ type: 'mouseDown', x: match.x, y: match.y, button: 'left', clickCount: 1 });
-      await new Promise((r) => setTimeout(r, 50));
-      contents.sendInputEvent({ type: 'mouseUp', x: match.x, y: match.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
+    const dispatch = await this.dispatchBrowserClickOnce(tab, match.x, match.y);
+    const landed = await this.verifyBrowserClick(beforeState, dispatch, { timeoutMs: 1800, giveUpMs: 900 });
     if (this.cdp && this.cdp.isAttached) {
       try {
         await this.cdp.highlightElement(match.x, match.y, match.width || 40, match.height || 40, `Target: ${targetQuery}`);
       } catch (_) {}
     }
 
-    const landed = await this.waitForPageChange(beforeState, { timeoutMs: 1800, giveUpMs: 900 });
-    if (!landed) {
-      this.emit('feedback', {
-        message: `Visual click at (${match.x}, ${match.y}) produced no visible page change; not reporting success.`,
-        level: 'warning'
-      });
-      return { success: false, reason: 'VISUAL_CLICK_NO_EFFECT', label: match.label, x: match.x, y: match.y };
+    if (!landed.success) {
+      const message = `Visual click on "${match.label || targetQuery}" was not verified. I did not repeat it.`;
+      this.emit('feedback', { message, level: 'warning' });
+      return {
+        ...landed,
+        message,
+        label: match.label,
+        x: match.x,
+        y: match.y
+      };
     }
 
     this.emit('feedback', {
@@ -4204,7 +4357,7 @@ class AgentRuntime extends EventEmitter {
       level: 'success'
     });
     return {
-      success: true,
+      ...landed,
       label: match.label || targetQuery,
       x: match.x,
       y: match.y,
@@ -4958,38 +5111,10 @@ class AgentRuntime extends EventEmitter {
     if (!center) return { success: false, reason: 'AXTREE_NO_BOX', label: best.name };
 
     const before = await this.captureInteractionState({ visual: false });
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: center.x, y: center.y });
-      await new Promise(r => setTimeout(r, 20));
-      contents.sendInputEvent({ type: 'mouseDown', x: center.x, y: center.y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 40));
-      contents.sendInputEvent({ type: 'mouseUp', x: center.x, y: center.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-    if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(center.x, center.y); } catch (_) {} }
-    await contents.executeJavaScript(`
-      (() => {
-        const el = document.elementFromPoint(${center.x}, ${center.y});
-        if (!el) return;
-        const opts = { bubbles: true, cancelable: true, clientX: ${center.x}, clientY: ${center.y}, button: 0, buttons: 1, view: window };
-        el.dispatchEvent(new PointerEvent('pointerdown', opts));
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
-        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-      })()
-    `).catch(() => null);
-
-    let changed = !before;
-    if (before) {
-      const dl = Date.now() + 1400;
-      while (Date.now() < dl) {
-        await new Promise(r => setTimeout(r, 120));
-        const now = await this.captureInteractionState({ visual: false });
-        if (now && this.interactionStateChanged(before, now)) { changed = true; break; }
-      }
-    }
-    console.log(`[AgentRuntime AXClick] "${best.name}" (${best.role}) @${center.x},${center.y} score=${best.score?.toFixed?.(2)} changed=${changed}`);
-    return { success: changed, x: center.x, y: center.y, label: best.name, role: best.role, score: best.score, verified: changed };
+    const dispatch = await this.dispatchBrowserClickOnce(tab, center.x, center.y);
+    const result = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1400, giveUpMs: 350 });
+    console.log(`[AgentRuntime AXClick] "${best.name}" (${best.role}) @${center.x},${center.y} score=${best.score?.toFixed?.(2)} verified=${result.verified}`);
+    return { ...result, x: center.x, y: center.y, label: best.name, role: best.role, score: best.score };
   }
 
   /**
@@ -5059,41 +5184,13 @@ class AgentRuntime extends EventEmitter {
       return { success: false, reason: found?.error || 'NO_COORD_MATCH' };
     }
 
-    // Real OS-level mouse click at resolved coordinates + effect verification
+    // Resolve one input path, then verify the page; never fan one click out to
+    // multiple dispatch mechanisms because that can submit/send twice.
     const before = await this.captureInteractionState({ visual: false });
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x: found.x, y: found.y });
-      await new Promise(r => setTimeout(r, 20));
-      contents.sendInputEvent({ type: 'mouseDown', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 40));
-      contents.sendInputEvent({ type: 'mouseUp', x: found.x, y: found.y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-    if (this.cdp && this.cdp.isAttached) { try { await this.cdp.dispatchClick(found.x, found.y); } catch (_) {} }
-    // Tier 3: in-page DOM event sequence at the resolved point.
-    await contents.executeJavaScript(`
-      (() => {
-        const el = document.elementFromPoint(${found.x}, ${found.y});
-        if (!el) return;
-        const opts = { bubbles: true, cancelable: true, clientX: ${found.x}, clientY: ${found.y}, button: 0, buttons: 1, view: window };
-        el.dispatchEvent(new PointerEvent('pointerdown', opts));
-        el.dispatchEvent(new MouseEvent('mousedown', opts));
-        el.dispatchEvent(new PointerEvent('pointerup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('mouseup', { ...opts, buttons: 0 }));
-        el.dispatchEvent(new MouseEvent('click', { ...opts, buttons: 0 }));
-      })()
-    `).catch(() => null);
-
-    let changed = !before;
-    if (before) {
-      const dl = Date.now() + 1400;
-      while (Date.now() < dl) {
-        await new Promise(r => setTimeout(r, 120));
-        const now = await this.captureInteractionState({ visual: false });
-        if (now && this.interactionStateChanged(before, now)) { changed = true; break; }
-      }
-    }
-    console.log(`[AgentRuntime CoordFallback] Clicked "${found.label}" at (${found.x},${found.y}) score=${found.score?.toFixed?.(2)} changed=${changed}`);
-    return { success: changed, x: found.x, y: found.y, label: found.label, verified: changed };
+    const dispatch = await this.dispatchBrowserClickOnce(tab, found.x, found.y);
+    const result = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1400, giveUpMs: 350 });
+    console.log(`[AgentRuntime CoordFallback] Clicked "${found.label}" at (${found.x},${found.y}) score=${found.score?.toFixed?.(2)} verified=${result.verified}`);
+    return { ...result, x: found.x, y: found.y, label: found.label };
   }
 
   /**
@@ -5240,30 +5337,15 @@ class AgentRuntime extends EventEmitter {
       action: 'CLICK'
     });
 
-    // Step 2: Dispatch Native Chromium OS-Level Hardware Mouse Events
-    try {
-      contents.sendInputEvent({ type: 'mouseMove', x, y });
-      await new Promise(r => setTimeout(r, 25));
-      contents.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
-      await new Promise(r => setTimeout(r, 50));
-      contents.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
-    } catch (_) {}
-
-    // Step 3: Dispatch CDP Mouse Events (if attached)
-    if (this.cdp && this.cdp.isAttached) {
-      try {
-        await this.cdp.dispatchClick(x, y);
-      } catch (_) {}
-    }
-
-    // Step 4: Verify the click actually changed the page before claiming success.
-    // A dispatched click is not proof of effect — React handlers may ignore it.
-    const changed = before ? await this.waitForPageChange(before, { timeoutMs: 1200, giveUpMs: 500 }) : true;
-    if (before && !changed) {
+    // Dispatch through one input path only; when the state probe is absent or
+    // unchanged, report UNVERIFIED and let the planner re-observe before retrying.
+    const dispatch = await this.dispatchBrowserClickOnce(tab, x, y);
+    const clickResult = await this.verifyBrowserClick(before, dispatch, { timeoutMs: 1200, giveUpMs: 500 });
+    if (!clickResult.success) {
       return {
-        success: false,
-        reason: 'CLICK_NO_EFFECT',
-        x, y, width, height, tag, label
+        ...clickResult,
+        x, y, width, height, tag, label,
+        message: `The click on "${label}" was not verified. I did not repeat it.`
       };
     }
 
@@ -5272,7 +5354,7 @@ class AgentRuntime extends EventEmitter {
     this.emit('feedback', { message: successMsg, level: 'success' });
 
     return {
-      success: true,
+      ...clickResult,
       x,
       y,
       width,

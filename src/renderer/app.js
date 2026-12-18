@@ -5197,9 +5197,9 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="task-step-row step-completed">
             <span class="step-icon"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><polyline points="20 6 9 17 4 12"></polyline></svg></span>
             <div class="step-info">
-              <span class="step-title">${escapeHTML(st.action || `Action #${idx + 1}`)}</span>
+              <span class="step-title">${escapeHTML(st.action || st.title || `Action #${idx + 1}`)}</span>
               ${st.target ? `<span class="step-target">${escapeHTML(st.target)}</span>` : ''}
-              ${st.outcome ? `<span class="step-outcome">${escapeHTML(st.outcome)}</span>` : ''}
+              ${(st.outcome || st.summary || st.expectedOutcome) ? `<span class="step-outcome">${escapeHTML(st.outcome || st.summary || st.expectedOutcome)}</span>` : ''}
             </div>
             ${st.durationMs ? `<span class="step-meta">${st.durationMs}ms</span>` : ''}
           </div>
@@ -5224,7 +5224,7 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="task-step-row step-pending">
             <span class="step-icon">○</span>
             <div class="step-info">
-              <span class="step-title">${escapeHTML(rem.action || `Planned step #${completed.length + idx + 2}`)}</span>
+              <span class="step-title">${escapeHTML(rem.action || rem.title || rem.description || `Planned step #${completed.length + idx + 2}`)}</span>
             </div>
             <span class="step-meta">Planned</span>
           </div>
@@ -5269,32 +5269,37 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         const taskStatus = await window.adionAPI.taskMode.getStatus();
         updateTaskModeToggleUI(taskStatus.enabled);
-        if (taskStatus.currentTask) {
-          renderTaskWorkPanel(taskStatus.currentTask);
+        const currentTask = taskStatus.currentTask || taskStatus.activeTask || null;
+        if (currentTask) {
+          renderTaskWorkPanel(currentTask);
         }
         window.adionAPI.taskMode.onStatusChange((status) => {
           updateTaskModeToggleUI(status.enabled);
         });
-        window.adionAPI.taskMode.onUpdate((task) => {
-          renderTaskWorkPanel(task);
+        window.adionAPI.taskMode.onUpdate((data) => {
+          renderTaskWorkPanel(data?.task || data);
         });
         window.adionAPI.taskMode.onPaused((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
-          showAdionToast(`Task Checkpoint: ${data?.reason || 'User confirmation required'}`, 'alert', 8000);
+          const task = data?.task || data;
+          if (task) renderTaskWorkPanel(task);
+          showAdionToast(`Task Checkpoint: ${data?.reason || task?.pauseReason || 'User confirmation required'}`, 'alert', 8000);
         });
         window.adionAPI.taskMode.onResumed((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
+          const task = data?.task || data;
+          if (task) renderTaskWorkPanel(task);
           showAdionToast('Task resumed by user', 'success');
         });
         window.adionAPI.taskMode.onCompleted((data) => {
-          if (data && data.task) renderTaskWorkPanel(data.task);
-          if (data.status === 'COMPLETED') {
+          const task = data?.task || data;
+          if (task) renderTaskWorkPanel(task);
+          const status = data?.status || task?.status || 'STOPPED';
+          if (status === 'COMPLETED') {
             showAdionToast('Task completed successfully!', 'success', 5000);
           } else {
-            showAdionToast(`Task ${data.status.toLowerCase()}: ${data.error || 'Stopped'}`, 'alert', 5000);
+            showAdionToast(`Task ${status.toLowerCase()}: ${data?.error || task?.pauseReason || 'Stopped'}`, 'alert', 5000);
           }
           setTimeout(() => {
-            if (taskWorkPanel && (!data.task || data.task.status === 'COMPLETED' || data.task.status === 'FAILED')) {
+            if (taskWorkPanel && (!task || task.status === 'COMPLETED' || task.status === 'FAILED' || task.status === 'STOPPED')) {
               taskWorkPanel.style.display = 'none';
             }
           }, 10000);

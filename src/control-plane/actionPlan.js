@@ -201,6 +201,7 @@ function normalizePlan(parsed) {
   }
 
   plan.goalAccomplished = parsed.goalAccomplished === true || parsed.accomplished === true;
+  plan.awaitingUser = parsed.awaitingUser === true;
   plan.extendCapBy = Number.isFinite(Number(parsed.extendCapBy)) ? Number(parsed.extendCapBy) : 0;
 
   return plan;

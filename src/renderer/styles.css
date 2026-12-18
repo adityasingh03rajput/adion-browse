@@ -5577,51 +5577,92 @@ input:checked+.slider:before {
   flex-direction: column;
 }
 
-.task-step-item {
+.task-step-row {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 8px;
   padding: 5px 14px;
   font-size: 11.5px;
   border-bottom: 1px solid rgba(255, 255, 255, 0.02);
 }
 
-.task-step-item:last-child {
+.task-step-row:last-child {
   border-bottom: none;
 }
 
-.task-step-icon {
+.step-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   font-size: 11px;
   width: 14px;
+  min-height: 14px;
   text-align: center;
   flex-shrink: 0;
+  color: #6b7280;
 }
 
-.task-step-item.step-completed .task-step-icon { color: #10b981; }
-.task-step-item.step-in-progress .task-step-icon { color: #60a5fa; }
-.task-step-item.step-pending .task-step-icon { color: #6b7280; }
-.task-step-item.step-failed .task-step-icon { color: #ef4444; }
+.task-step-row.step-completed .step-icon { color: #10b981; }
+.task-step-row.step-in-flight .step-icon { color: #60a5fa; }
+.task-step-row.step-pending .step-icon { color: #6b7280; }
+.task-step-row.step-failed .step-icon { color: #ef4444; }
 
-.task-step-text {
+.step-spinner {
+  width: 10px;
+  height: 10px;
+  min-height: 10px;
+  border: 2px solid rgba(96, 165, 250, 0.25);
+  border-top-color: #60a5fa;
+  border-radius: 50%;
+  animation: task-step-spin 0.8s linear infinite;
+}
+
+@keyframes task-step-spin {
+  to { transform: rotate(360deg); }
+}
+
+.step-info {
+  display: flex;
   flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.step-title {
   color: #c9d1d9;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.task-step-item.step-completed .task-step-text {
+.task-step-row.step-completed .step-title {
   color: #8b949e;
 }
 
-.task-step-item.step-pending .task-step-text {
+.task-step-row.step-pending .step-title {
   color: #6b7280;
 }
 
-.task-step-dur {
+.step-target,
+.step-outcome {
+  color: #8b949e;
+  font-size: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.step-meta {
   font-size: 10px;
   color: #6b7280;
   flex-shrink: 0;
+}
+
+.task-steps-empty {
+  padding: 10px 14px;
+  color: #6b7280;
+  font-size: 11px;
 }
 
 /* Resources Touched Row */

@@ -12,6 +12,7 @@ const TerminalBridge = require('../terminal/terminalBridge');
 const { createPcEngine } = require('../pc');
 const store = require('../main/store');
 const { IPCChannels, AgentState } = require('./protocol');
+const { createTaskModeStatus } = require('../shared/taskModeContract');
 
 /**
  * Decoupled Control Plane Orchestrator
@@ -488,22 +489,14 @@ class ControlPlane {
     });
 
     // Gemini Task Mode (Stateful Observable Execution Loop, Work Panel, & Takeover)
-    ipcMain.handle('task-mode:get-status', () => {
-      return {
-        enabled: Boolean(this.runtime.taskModeEnabled),
-        activeTask: this.runtime.currentTask || null
-      };
-    });
+    ipcMain.handle('task-mode:get-status', () => createTaskModeStatus(this.runtime));
 
     ipcMain.handle('task-mode:toggle', (event, requestedState) => {
       const willEnable = requestedState !== undefined ? Boolean(requestedState) : !this.runtime.taskModeEnabled;
       store.setSetting('taskModeEnabled', willEnable);
       this.runtime.taskModeEnabled = willEnable;
       console.log(`[ControlPlane] ⚡ Gemini Task Mode toggled: ${willEnable ? 'ENABLED' : 'DISABLED'}`);
-      const status = {
-        enabled: willEnable,
-        activeTask: this.runtime.currentTask || null
-      };
+      const status = createTaskModeStatus(this.runtime);
       this.sendToUI('task-mode:status-change', status);
       return status;
     });
