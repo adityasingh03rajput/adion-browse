@@ -6,7 +6,7 @@ const STTEngine = require('./sttEngine');
 const ModelClient = require('./modelClient');
 const SessionManager = require('./sessionManager');
 const AnySearchClient = require('./anySearchClient');
-const { UnifiedToolRegistry } = require('./toolRegistry');
+const { UnifiedToolRegistry, BUILTIN_TOOLS } = require('./toolRegistry');
 const {
   ROUTES,
   ROUTE_DESCRIPTIONS,
@@ -50,11 +50,14 @@ const { createSettleWatcher } = require('./settleWatcher');
 const JarvisSession = require('./jarvisSession');
 const ChatHistoryStore = require('./chatHistoryStore');
 const SkillManager = require('./skills/skillManager');
+const { ModelContextProvider } = require('./modelContextProvider');
+const BrowserTelemetry = require('./browserTelemetry');
+const VadGate = require('./vadGate');
 
 // Only expose functions that have a concrete AgentRuntime dispatch case. The
 // catalog also contains future/IPC-only entries; those must not appear as
 // callable model tools until this runtime can safely execute them.
-const ROUTABLE_TOOL_NAMES = new Set([
+const CONCRETE_DISPATCH_TOOL_NAMES = new Set([
   'NAVIGATE', 'NEW_TAB', 'CLOSE_TAB', 'SWITCH_TAB', 'RELOAD', 'GO_BACK', 'GO_FORWARD',
   'SCROLL', 'CLICK_COORDINATE', 'CLICK_SELECTOR', 'INPUT_TEXT', 'CAPTURE_VIEWPORT',
   'PLAY_VIDEO_FROM_THUMBNAIL', 'TOGGLE_DEVTOOLS', 'DEVTOOLS_SWITCH_PANEL', 'FOCUS_PAGE',
@@ -65,10 +68,45 @@ const ROUTABLE_TOOL_NAMES = new Set([
   'ANALYZE_IMAGES', 'WAIT_FOR_ELEMENT', 'WHATSAPP_SEND', 'WHATSAPP_CHAT_SEND',
   'WHATSAPP_UNREAD_CLICK', 'PAGE_ANALYSIS_OR_QA'
 ]);
+const ROUTABLE_TOOL_NAMES = new Set(
+  BUILTIN_TOOLS.map((tool) => tool.name).filter((name) => CONCRETE_DISPATCH_TOOL_NAMES.has(name))
+);
 const LOCAL_COMPUTER_TOOL_NAMES = new Set([
   'TERMINAL_EXEC', 'OPEN_APP', 'PC_CLICK', 'PC_MOVE', 'PC_TYPE', 'PC_PRESS', 'PC_READ',
   'SYSTEM_VOLUME', 'DESKTOP_SCREENSHOT'
 ]);
+// Meta tools whose backends currently return simulated results. They stay
+// registered for compatibility but are hidden from the planner and routed to
+// real fallbacks unless ADION_ENABLE_MOCK_AGENTS=true is set explicitly.
+const MOCK_AGENT_TOOL_NAMES = new Set(['RESEARCH_TOPIC', 'COMPARE_PRICES']);
+const mockAgentsEnabled = () => process.env.ADION_ENABLE_MOCK_AGENTS === 'true';
+
+/**
+ * Native tool-call protocol requires every assistant tool_calls message to
+ * keep a paired tool response, so older results can't be dropped — but their
+ * payloads can be collapsed to a one-line status. Only the last few results
+ * stay full-fidelity; stale stdout/DOM dumps are what bloats replans.
+ */
+function compactToolMessagesForPlanner(messages) {
+  const msgs = (messages || []).map((message) => ({ ...message }));
+  const toolIndexes = msgs.map((m, i) => (m && m.role === 'tool' ? i : -1)).filter((i) => i >= 0);
+  const keepFullFrom = toolIndexes.length > 3 ? toolIndexes[toolIndexes.length - 3] : 0;
+  for (let i = 0; i < msgs.length; i++) {
+    const m = msgs[i];
+    if (!m || m.role !== 'tool' || i >= keepFullFrom) continue;
+    let status = '';
+    try {
+      const parsed = JSON.parse(m.content);
+      status = [parsed.status, parsed.success === false ? 'failed' : 'ok', parsed.reason || parsed.error || ''].filter(Boolean).join(' ').slice(0, 160);
+    } catch (_) {
+      status = String(m.content || '').slice(0, 160);
+    }
+    m.content = JSON.stringify({ compacted: true, tool: m.name || 'tool', result: status });
+  }
+  return msgs;
+}
+const BROWSER_PLANNER_BACKENDS = new Set(['browser', 'meta']);
+const PC_PLANNER_BACKENDS = new Set(['browser', 'desktop', 'terminal', 'meta', 'forge']);
 const TASK_STATUS_RANK = { pending: 0, in_progress: 1, completed: 2 };
 
 function isWaitingForUserPlan(plan = {}) {
@@ -81,6 +119,22 @@ function isWaitingForUserPlan(plan = {}) {
 
 function isBrowserClickAction(type) {
   return type === ActionType.CLICK_SELECTOR || type === ActionType.CLICK_COORDINATE;
+}
+
+/**
+ * Models sometimes emit automation-style selectors as click targets
+ * (e.g. text: 'Your designs', css=button.primary, "Submit"). Reduce them to
+ * the human-meaningful label so grounders match real page text instead of
+ * the selector syntax itself.
+ */
+function normalizeClickTarget(target) {
+  let s = String(target || '').trim();
+  const prefixed = s.match(/^(?:text|css|xpath|selector)\s*[:=]\s*(.+)$/i);
+  if (prefixed) s = prefixed[1].trim();
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  return s;
 }
 
 function pageShowsSelectedItemInLibrary(pageContext = {}) {
@@ -131,6 +185,12 @@ class AgentRuntime extends EventEmitter {
     this.vision = visionGrounder;
     this.vault = securityVault;
     this.sessionManager = sessionManager || new SessionManager();
+    this.forge = { registry: null };
+    this.contextProvider = new ModelContextProvider({ browserSnapshot: null, tabManager: this.tabManager });
+    this.telemetry = new BrowserTelemetry({ contextProvider: this.contextProvider });
+    if (this.tabManager?.addTabListener) this.telemetry.attachTabManager(this.tabManager);
+    this.vadGate = new VadGate({ threshold: 12, confirmationFrames: 4 });
+    this.currentTurnAbortController = null;
     this.jarvisSession = new JarvisSession({
       dataDir: this.sessionManager.baseDataDir,
       profileId: this.sessionManager.profileId,
@@ -201,7 +261,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
-      speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
+      speechRms: 12,       // Lower normalized threshold matching DSP sensitivity
       pauseMs: 450,          // Quiet duration to end segment
       minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
@@ -254,9 +314,13 @@ class AgentRuntime extends EventEmitter {
   }
 
   getNativeToolDefinitions(options = {}) {
-    return this.getToolRegistry().toOpenAITools()
+    const allowLocalComputer = options.allowLocalComputer === true;
+    return this.getToolRegistry().toOpenAITools({
+      includeBackends: allowLocalComputer ? [...PC_PLANNER_BACKENDS] : [...BROWSER_PLANNER_BACKENDS]
+    })
       .filter((tool) => ROUTABLE_TOOL_NAMES.has(tool.function?.name))
-      .filter((tool) => options.allowLocalComputer === true || !LOCAL_COMPUTER_TOOL_NAMES.has(tool.function?.name));
+      .filter((tool) => allowLocalComputer || !LOCAL_COMPUTER_TOOL_NAMES.has(tool.function?.name))
+      .filter((tool) => mockAgentsEnabled() || !MOCK_AGENT_TOOL_NAMES.has(tool.function?.name));
   }
 
   getCapabilityManifest() {
@@ -426,7 +490,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds (inspired by nus-companion)
-      speechRms: 30,       // Normalized threshold (0-100 scale, 30 = moderate sensitivity)
+      speechRms: 12,       // Lower normalized threshold matching DSP sensitivity
       pauseMs: endpointPauseMs, // Quiet duration to end segment
       minSpeechMs: 350,      // Minimum speech duration
       preRollMs: 200,        // Pre-roll buffer before speech
@@ -475,7 +539,7 @@ class AgentRuntime extends EventEmitter {
       pendingSpeechFrames: 0,
       strayQuietFrames: 0,
       // RMS-based VAD thresholds
-      speechRms: 30,
+      speechRms: 12,
       pauseMs: 700,
       minSpeechMs: 350,
       preRollMs: 200,
@@ -774,7 +838,7 @@ class AgentRuntime extends EventEmitter {
       return;
     }
 
-    const fullPcm = Buffer.concat(this.audioSession.chunks);
+    const fullPcm = Buffer.concat([...(this.audioSession.preRollBuffer || []), ...this.audioSession.chunks]);
     this.invalidateLiveCaptions();
     this.audioSession.active = false;
     this.audioSession.isSegmenting = false;
@@ -1014,7 +1078,9 @@ class AgentRuntime extends EventEmitter {
     console.log(`[AgentRuntime Audio] Stream closed. Duration: ${durationMs}ms, Chunks: ${chunkCount}, Total Bytes: ${totalBytes}, Peak Energy: ${peakEnergy.toFixed(4)}`);
 
     const speechDetected = this.audioSession.speechDetected;
-    const fullPcm = this.audioSession.chunks.length > 0 ? Buffer.concat(this.audioSession.chunks) : Buffer.alloc(0);
+    const fullPcm = this.audioSession.chunks.length > 0
+      ? Buffer.concat([...(this.audioSession.preRollBuffer || []), ...this.audioSession.chunks])
+      : Buffer.alloc(0);
     this.audioSession.active = false;
 
     let finalTranscript = (providedTranscript || '').trim();
@@ -1147,6 +1213,7 @@ class AgentRuntime extends EventEmitter {
    * Every command is planned by the AI model; there is no local fast path.
    */
   async processCommand(rawInput, source = 'voice', options = {}) {
+    this.recentAuthPrompts = [];
     if (!rawInput) return { success: false, reason: 'Empty command' };
     if (this.commandRunning) {
       if (typeof rawInput === 'string' && /^(?:stop|cancel|never mind|stop the task)[.!\s]*$/i.test(rawInput.trim())) {
@@ -1159,10 +1226,12 @@ class AgentRuntime extends EventEmitter {
       return { success: false, reason };
     }
     this.commandRunning = true;
+    this.currentTurnAbortController = new AbortController();
     try {
       return await this._processCommand(rawInput, source, options);
     } finally {
       this.commandRunning = false;
+      this.currentTurnAbortController = null;
     }
   }
 
@@ -1473,11 +1542,13 @@ class AgentRuntime extends EventEmitter {
     let executedPlan = null;
     let savedMemories = [];
     const toolMessages = [];
+    const compactToolMessages = () => compactToolMessagesForPlanner(toolMessages);
     const getPlannerOptions = () => ({
       nativeTools: true,
       tools: this.getNativeToolDefinitions({ allowLocalComputer: Boolean(isComputerUse) }),
-      toolMessages: toolMessages.map((message) => ({ ...message })),
-      ...(savedMemories.length > 0 ? { savedMemories } : {})
+      toolMessages: compactToolMessages(),
+      ...(savedMemories.length > 0 ? { savedMemories } : {}),
+      signal: this.currentTurnAbortController?.signal
     });
     const appendAssistantToolCalls = (plan) => {
       const message = plan?.assistantMessage;
@@ -1514,8 +1585,8 @@ class AgentRuntime extends EventEmitter {
     try {
       activeTab = this.tabManager ? this.tabManager.getActiveTab() : null;
       pageContext = activeTab
-        ? { url: activeTab.url, title: activeTab.title, isShared: this.isPageShared !== false }
-        : { isShared: this.isPageShared !== false };
+        ? { url: activeTab.url, title: activeTab.title, isShared: this.isPageShared !== false, activeTaskSummary: exactPrompt }
+        : { isShared: this.isPageShared !== false, activeTaskSummary: exactPrompt };
       pageContext.voiceInput = source === 'voice';
       if (this.activeSkill) {
         pageContext.activeSkill = this.activeSkill;
@@ -1668,6 +1739,7 @@ class AgentRuntime extends EventEmitter {
       let goalPausedForUser = false;
       const stepHistory = [];
       let finalFeedback = '';
+      let iterationCapNotice = '';
       let initialPlan = null;
       
       // Action repeat detection to prevent loops (inspired by nus-companion)
@@ -2329,9 +2401,16 @@ class AgentRuntime extends EventEmitter {
             break;
           }
 
-          // If this was the last iteration, stop
+          // If this was the last iteration, stop — but leave a checkpoint so the
+          // user can resume instead of silently losing multi-step progress.
           if (iteration >= maxGoalIterations) {
             console.log(`[AgentRuntime GoalLoop] Reached max goal iterations (${maxGoalIterations}).`);
+            const doneTitles = (activeTasks || []).filter(t => t.status === 'completed').map(t => t.title).filter(Boolean);
+            iterationCapNotice = `Step limit reached after ${iteration} steps` +
+              (doneTitles.length ? ` — completed: ${doneTitles.join('; ')}` : '') +
+              `. Progress is saved; say "continue" and I'll pick up from here.`;
+            this.emit('feedback', { message: iterationCapNotice, level: 'warning' });
+            stepHistory.push({ iteration, action: 'ITERATION_CAP', status: 'INFO', summary: iterationCapNotice });
             break;
           }
 
@@ -2377,6 +2456,7 @@ class AgentRuntime extends EventEmitter {
           const livePageContext = isComputerUse
             ? { ...pageContext, terminal: this.terminalBridge ? this.terminalBridge.getStatus() : null }
             : await this.getActivePageContext(currentTab);
+          if (livePageContext) livePageContext.activeTaskSummary = exactPrompt;
           if (livePageContext && this.activeSkill) {
             livePageContext.activeSkill = this.activeSkill;
           }
@@ -2513,7 +2593,8 @@ class AgentRuntime extends EventEmitter {
 
         if (!goalAccomplished) {
           goalAborted = true;
-          finalFeedback = `The task stopped before the requested result was verified.${finalFeedback ? ` Last status: ${finalFeedback}` : ''}`;
+          const baseMsg = `The task stopped before the requested result was verified.${finalFeedback ? ` Last status: ${finalFeedback}` : ''}`;
+          finalFeedback = iterationCapNotice ? `${iterationCapNotice} ${baseMsg}` : baseMsg;
         }
         let completionMsg = '';
         if (goalAborted) {
@@ -2650,6 +2731,8 @@ class AgentRuntime extends EventEmitter {
     if (raw.includes('not found') || raw.includes('element') || raw.includes('selector')) {
       return 'The target UI element is currently unavailable or has shifted dynamically. Adaptive layout analysis active.';
     }
+    const code = err && (err.code || err.status || err.statusCode);
+    if (code) return `System error ${code}: ${typeof err?.message === 'string' ? err.message : raw}`;
     if (raw.includes('503') || raw.includes('service unavailable') || raw.includes('rate limit') || raw.includes('429')) {
       return 'The model inference service is operating under high load. Automated backoff and retry engaged.';
     }
@@ -2676,7 +2759,14 @@ class AgentRuntime extends EventEmitter {
    */
   validateIntent(intent = {}, options = {}) {
     const type = String(intent.type || '').toUpperCase();
-    const has = (value) => value !== undefined && value !== null && String(value).trim() !== '';
+    // Models sometimes emit the literal strings "undefined"/"null" for missing
+    // params. Treat them as absent so malformed actions are rejected instead of
+    // being dispatched to the page grounder.
+    const has = (value) => {
+      if (value === undefined || value === null) return false;
+      const s = String(value).trim().toLowerCase();
+      return s !== '' && s !== 'undefined' && s !== 'null';
+    };
     const registry = this.getToolRegistry();
     const definition = registry?.get?.(type);
     if (options.nativeToolCall && !definition) return `Unknown tool: ${type || '(missing name)'}`;
@@ -2723,7 +2813,7 @@ class AgentRuntime extends EventEmitter {
     this.setState(AgentState.EXECUTING_ACTION, { action: intent });
     this.emit('action-started', intent);
 
-    let executionResult = { success: true, intent };
+    let executionResult = { success: false, reason: 'not_executed', intent };
 
     const isTerminalAction = intent.type === ActionType.TERMINAL_EXEC || intent.type === 'TERMINAL_EXEC';
     const isIndependentAction = [
@@ -2764,6 +2854,45 @@ class AgentRuntime extends EventEmitter {
     }
 
     switch (intent.type) {
+      case ActionType.GET_TABS:
+      case 'GET_TABS': {
+        const tabs = this.tabManager ? Array.from(this.tabManager.tabs.values()).map((tab, index) => ({
+          id: tab.id,
+          index: index + 1,
+          title: tab.title || '',
+          url: tab.url || '',
+          isActive: tab.id === this.tabManager.activeTabId
+        })) : [];
+        executionResult = { success: true, verified: true, tabs };
+        break;
+      }
+
+      case ActionType.GET_CONSOLE_LOGS:
+      case 'GET_CONSOLE_LOGS': {
+        const logs = this.telemetry?.getConsoleLogs({ limit: intent.limit || 50 }) || [];
+        executionResult = { success: true, verified: true, logs };
+        break;
+      }
+
+      case ActionType.GET_NETWORK_LOGS:
+      case 'GET_NETWORK_LOGS': {
+        const requests = this.telemetry?.getNetworkLogs({ limit: intent.limit || 50, filter: intent.filter, failedOnly: Boolean(intent.failedOnly) }) || [];
+        executionResult = { success: true, verified: true, requests };
+        break;
+      }
+
+      case ActionType.GET_PERFORMANCE_METRICS:
+      case 'GET_PERFORMANCE_METRICS': {
+        const active = this.tabManager?.getActiveTab?.();
+        const pagePerformance = active && this.telemetry
+          ? await this.telemetry.refreshPerformance(active)
+          : null;
+        executionResult = pagePerformance
+          ? { success: true, verified: true, pagePerformance, report: `DOM nodes ${pagePerformance.domNodes}; load ${pagePerformance.loadEventMs}ms; resources ${pagePerformance.resourceCount}` }
+          : { success: false, reason: 'PERFORMANCE_METRICS_UNAVAILABLE', verified: false };
+        break;
+      }
+
       case 'CONVERSATIONAL_ACKNOWLEDGE': {
         this.setState(AgentState.IDLE);
         break;
@@ -2772,17 +2901,19 @@ class AgentRuntime extends EventEmitter {
       case 'PAGE_ANALYSIS_OR_QA': {
         // This tool returns a conversational response without performing an action.
         // The model synthesizes a direct answer based on page context and conversation history.
-        this.emit('feedback', { message: `Answering: ${intent.query || 'analyzing page...'}`, level: 'info' });
-        
+        // Native tool calls carry no params, so fall back to the user's own prompt.
+        const qaQuery = intent.query || intent.raw || options.userGoal || this.lastAuthorizingPrompt || '';
+        this.emit('feedback', { message: `Answering: ${qaQuery || 'analyzing page...'}`, level: 'info' });
+
         // If we have a query, use the model client to synthesize a response
-        if (intent.query && this.model) {
+        if (qaQuery && this.model) {
           try {
             const pageContext = await this.getActivePageContext();
             const history = options.conversationId && this.chatHistory
               ? this.chatHistory.getConversationHistory(options.conversationId, 5)
               : (this.sessionManager ? this.sessionManager.getHistory().interactions.slice(-5) : []);
-            
-            const response = await this.model.synthesizeAnswer(intent.query, pageContext, history, {
+
+            const response = await this.model.synthesizeAnswer(qaQuery, pageContext, history, {
               savedMemories: Array.isArray(options.savedMemories) ? options.savedMemories : []
             });
             
@@ -2818,6 +2949,8 @@ class AgentRuntime extends EventEmitter {
             const { spawn } = require('child_process');
             if (process.platform === 'win32') {
               const child = spawn('cmd.exe', ['/c', 'start', '', String(appName)], { windowsHide: true, detached: true, stdio: 'ignore' });
+              child.once('error', (e) => { report = e.message; });
+              child.once('exit', (code) => { if (code !== 0) report = `launch_exit_${code}`; });
               child.unref();
               launched = true;
             } else if (process.platform === 'darwin') {
@@ -2969,8 +3102,12 @@ class AgentRuntime extends EventEmitter {
         if (cmd) {
           try {
             const { exec } = require('child_process');
-            await new Promise((resolve) => exec(cmd, { timeout: 3000 }, resolve));
-          } catch (_) {}
+            const exit = await new Promise((resolve) => exec(cmd, { timeout: 3000 }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
+            if (exit.error) throw exit.error;
+          } catch (err) {
+            executionResult = { success: false, reason: 'SYSTEM_VOLUME_FAILED', verified: false, error: err.message }; 
+            break;
+          }
         }
         this.emit('feedback', { message: `System volume updated (${act}).`, level: 'success' });
         executionResult = { success: true, verified: true, action: act };
@@ -3000,7 +3137,7 @@ class AgentRuntime extends EventEmitter {
       case 'RESEARCH_TOPIC': {
         const topic = intent.topic || intent.query || 'web research';
         this.emit('feedback', { message: `🔬 Launching Deep Research Agent for: "${topic}"...`, level: 'info' });
-        if (this.multiAgents && typeof this.multiAgents.executeDeepResearch === 'function') {
+        if (mockAgentsEnabled() && this.multiAgents && typeof this.multiAgents.executeDeepResearch === 'function') {
           try {
             const res = await this.multiAgents.executeDeepResearch(topic);
             const summary = res.summary || `Synthesized research for ${topic}`;
@@ -3022,7 +3159,7 @@ class AgentRuntime extends EventEmitter {
       case 'COMPARE_PRICES': {
         const prod = intent.product || intent.query || 'product';
         this.emit('feedback', { message: `🛍️ Comparative Shopping Agent scanning prices for "${prod}"...`, level: 'info' });
-        if (this.multiAgents && typeof this.multiAgents.executeComparativeShopping === 'function') {
+        if (mockAgentsEnabled() && this.multiAgents && typeof this.multiAgents.executeComparativeShopping === 'function') {
           try {
             const res = await this.multiAgents.executeComparativeShopping(prod, intent.targets || [
               { name: 'Store 1', basePrice: 59 },
@@ -3091,7 +3228,8 @@ class AgentRuntime extends EventEmitter {
         let scrollChanged = false;
         const curWc = activeTab?.view?.webContents;
         if (curWc && !curWc.isDestroyed()) {
-          const scrollRes = await waitForScrollChange(curWc, scrollBefore?.dom?.nodes || 0, { timeoutMs: 1500 });
+          const beforeY = await curWc.executeJavaScript('window.scrollY').catch(() => scrollBefore?.dom?.nodes || 0);
+          const scrollRes = await waitForScrollChange(curWc, beforeY, { timeoutMs: 1500 });
           scrollChanged = scrollRes.ok;
         } else if (scrollBefore) {
           const now = await this.captureInteractionState({ visual: false });
@@ -3192,6 +3330,10 @@ class AgentRuntime extends EventEmitter {
             executionResult = { success: true, verified: true, closedCount: matching.length };
             break;
           }
+          const noTarget = `No open tab matches "${specificTarget}".`;
+          this.emit('feedback', { message: noTarget, level: 'warning' });
+          executionResult = { success: false, reason: 'TARGET_NOT_FOUND', verified: false, message: noTarget };
+          break;
         }
 
         if (activeTab) {
@@ -3774,7 +3916,8 @@ class AgentRuntime extends EventEmitter {
         }
 
         this.setState(AgentState.GROUNDING_UI, { target: intent.target });
-        this.emit('feedback', { message: `Grounding target: "${intent.target}"...`, level: 'info' });
+        const clickTarget = normalizeClickTarget(intent.target || intent.selector);
+        this.emit('feedback', { message: `Grounding target: "${clickTarget}"...`, level: 'info' });
 
         // Always capture pre-click state — DOM sampling does not require the
         // vision module. Gating this on `this.vision` made every click report
@@ -3787,7 +3930,7 @@ class AgentRuntime extends EventEmitter {
         let selectionControlMismatch = false;
         // Primary path: AXTree grounding returns the semantic role as well as
         // the label, so opening an item can avoid matching its checkbox first.
-        let clickRes = await this.groundClickAX(activeTab, intent.target, clickGroundingOptions);
+        let clickRes = await this.groundClickAX(activeTab, clickTarget, clickGroundingOptions);
         if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
         if (clickRes?.actionDispatched) {
           // An input event may have landed even when effect verification failed.
@@ -3800,8 +3943,8 @@ class AgentRuntime extends EventEmitter {
             tag: clickRes.role || 'ax'
           };
         } else if (!clickRes?.success) {
-          console.log(`[AgentRuntime Click] AXTree could not ground "${intent.target}" (${clickRes?.reason || 'unknown'}); falling back to DOM grounding`);
-          clickRes = await this.autonomousInspectAndClick(activeTab, intent.target, clickGroundingOptions);
+          console.log(`[AgentRuntime Click] AXTree could not ground "${clickTarget}" (${clickRes?.reason || 'unknown'}); falling back to DOM grounding`);
+          clickRes = await this.autonomousInspectAndClick(activeTab, clickTarget, clickGroundingOptions);
           if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
         } else {
           clickRes = {
@@ -3817,8 +3960,8 @@ class AgentRuntime extends EventEmitter {
         if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && !selectionControlMismatch) {
           for (let attempt = 1; attempt <= 4 && !clickRes?.success; attempt++) {
             await new Promise((r) => setTimeout(r, 1000));
-            console.log(`[AgentRuntime Click] Re-grounding "${intent.target}" after async render (attempt ${attempt})`);
-            clickRes = await this.autonomousInspectAndClick(activeTab, intent.target, clickGroundingOptions);
+            console.log(`[AgentRuntime Click] Re-grounding "${clickTarget}" after async render (attempt ${attempt})`);
+            clickRes = await this.autonomousInspectAndClick(activeTab, clickTarget, clickGroundingOptions);
             if (clickRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
           }
         }
@@ -3826,7 +3969,7 @@ class AgentRuntime extends EventEmitter {
         // resolve the target loosely in-page and click its center coordinates
         // with real mouse events, bypassing whatever blocked DOM grounding.
         if (!clickRes?.success && clickRes?.reason === 'ELEMENT_NOT_FOUND' && !selectionControlMismatch && activeTab?.view?.webContents) {
-          const coordRes = await this.attemptCoordinateFallback(activeTab, intent.target, clickGroundingOptions);
+          const coordRes = await this.attemptCoordinateFallback(activeTab, clickTarget, clickGroundingOptions);
           if (coordRes?.reason === 'TARGET_ROLE_MISMATCH') selectionControlMismatch = true;
           if (coordRes && coordRes.success) {
             clickRes = { ...coordRes, tag: 'coord' };
@@ -3905,16 +4048,16 @@ class AgentRuntime extends EventEmitter {
             break;
           }
           const visionRes = await this.attemptVisionClick(
-            intent.target,
+            clickTarget,
             clickRes?.reason === 'NON_INTERACTIVE_TARGET',
             clickGroundingOptions
           );
           if (visionRes.success) {
             executionResult = visionRes;
           } else {
-            const message = visionRes.message || `Could not locate element matching: "${intent.target}"`;
+            const message = visionRes.message || `Could not locate element matching: "${clickTarget}"`;
             this.emit('feedback', { message, level: 'warning' });
-            executionResult = { ...visionRes, success: false, reason: visionRes.reason || clickRes?.reason || `Could not locate element matching: "${intent.target}"`, message };
+            executionResult = { ...visionRes, success: false, reason: visionRes.reason || clickRes?.reason || `Could not locate element matching: "${clickTarget}"`, message };
           }
         }
         break;
@@ -3945,6 +4088,17 @@ class AgentRuntime extends EventEmitter {
 
       case ActionType.PLAY_VIDEO_FROM_THUMBNAIL: {
         const query = intent.query || intent.target || 'video';
+        // this.router was never wired — fail honestly instead of throwing
+        // after navigating. Fall back to real YouTube results the user/agent
+        // can pick from manually.
+        if (!this.router || typeof this.router.analyzeThumbnailVision !== 'function') {
+          this.emit('feedback', { message: `Vision router unavailable — opening YouTube results for "${query}" so a video can be picked manually.`, level: 'warning' });
+          executionResult = await this.executeIntent({ type: ActionType.NAVIGATE, query: `youtube ${query}` });
+          if (executionResult && typeof executionResult === 'object') {
+            executionResult = { ...executionResult, reason: 'VISION_ROUTER_UNAVAILABLE', verified: false };
+          }
+          break;
+        }
         this.emit('feedback', { message: `Vision Router: Evaluating thumbnail requirements for "${query}" (Cost Policy: $0.00 Free Tier)`, level: 'info' });
 
         // 1. If not currently on YouTube, navigate to search results
@@ -4193,6 +4347,7 @@ class AgentRuntime extends EventEmitter {
     }
 
     this.actionHistory.push({ intent, result: executionResult, timestamp: Date.now() });
+    if (this.actionHistory.length > 200) this.actionHistory.splice(0, this.actionHistory.length - 200);
     this.emit('action-finished', { ...intent, result: executionResult });
     if (!this.continuousVoice) {
       this.setState(AgentState.IDLE);
@@ -4887,10 +5042,6 @@ class AgentRuntime extends EventEmitter {
       // being verified does NOT prove submission worked (D:\help done-check).
       const preSubmitState = await this.captureInteractionState({ visual: false });
       await new Promise(r => setTimeout(r, 120));
-      contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-      contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-      contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-
       if (domResult.hasSubmitBtn) {
         await contents.executeJavaScript(`
           (() => {
@@ -4898,6 +5049,10 @@ class AgentRuntime extends EventEmitter {
             if (btn && !btn.disabled) btn.click();
           })()
         `).catch(() => null);
+      } else {
+        contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+        contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+        contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
       }
 
       // Poll briefly for a real page reaction to the submit.
@@ -5332,7 +5487,8 @@ class AgentRuntime extends EventEmitter {
           const isVisible = (el) => {
             const r = el.getBoundingClientRect();
             const s = window.getComputedStyle(el);
-            return r.width > 8 && r.height > 8 && r.height <= window.innerHeight * 1.2 && r.bottom > 0 && r.top < window.innerHeight &&
+            return r.width > 8 && r.height > 8 && r.height <= window.innerHeight * 1.2 &&
+                   r.bottom > 0 && r.top < window.innerHeight && r.right > 0 && r.left < window.innerWidth &&
                    s.display !== 'none' && s.visibility !== 'hidden';
           };
           const labelOf = (el) => (el.innerText || el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-tab') || '').replace(/\\s+/g, ' ').trim().slice(0, 120);
@@ -5447,6 +5603,19 @@ class AgentRuntime extends EventEmitter {
     const prompt = this.recentAuthPrompts.length
       ? this.recentAuthPrompts.join(' ')
       : String(this.lastAuthorizingPrompt || '');
+    if (spec.toolName) {
+      const patterns = {
+        CLICK_COORDINATE: /\b(click|tap|press)\b/i,
+        PC_CLICK: /\b(click|tap|press)\b/i,
+        PC_TYPE: /\b(type|enter|write|fill)\b/i,
+        OPEN_APP: /\b(open|launch|start|run)\b/i,
+        SYSTEM_VOLUME: /\b(volume|mute|unmute|sound|audio)\b/i
+      };
+      const pattern = patterns[spec.toolName];
+      if (!pattern || !pattern.test(prompt)) {
+        return { allowed: false, class: 'explicit', family: 'desktop', reason: 'explicit_consent_required', message: 'Desktop action requires explicit consent in the active user turn.' };
+      }
+    }
     if (prompt) this.lastAuthorizingPrompt = prompt;
     const verdict = evaluateAction(spec, prompt, intent);
     if (!verdict.allowed) {
@@ -5708,18 +5877,32 @@ class AgentRuntime extends EventEmitter {
           `).catch(() => ({ status: 'error' }));
 
           if (pageStatus && (pageStatus.status === 'sent_clicked' || pageStatus.status === 'sent_entered')) {
-            // Dispatch hardware enter keystroke & send button click for absolute delivery
-            try {
-              contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-              contents.sendInputEvent({ type: 'char', keyCode: '\r' });
-              contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-              await contents.executeJavaScript(`
+            if (pageStatus.status === 'sent_entered') {
+              const submitted = await contents.executeJavaScript(`
                 (() => {
-                  const btn = (document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"]'))?.closest('button');
-                  if (btn && !btn.disabled) btn.click();
+                  const btn = (document.querySelector('#main button[aria-label="Send"], #main span[data-icon="send"], button[aria-label="Send"], span[data-icon="send"], [data-testid="compose-btn-send"]'))?.closest('button');
+                  if (btn && !btn.disabled) { btn.click(); return 'button'; }
+                  return 'enter';
                 })()
               `).catch(() => null);
-            } catch (_) {}
+              if (submitted === 'enter') {
+                contents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+                contents.sendInputEvent({ type: 'char', keyCode: '\r' });
+                contents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+              }
+            }
+
+            await new Promise(r => setTimeout(r, 900));
+            const verified = await contents.executeJavaScript(`
+              (() => {
+                const target = ${JSON.stringify(message || '')};
+                const composer = document.querySelector('#main div[contenteditable="true"], [data-testid="conversation-compose-box-input"]');
+                const composerText = (composer?.innerText || composer?.textContent || '').trim();
+                const bodyText = document.body?.innerText || '';
+                return !composerText && (target ? bodyText.includes(target) : true);
+              })()
+            `).catch(() => false);
+            if (!verified) continue;
 
             messageSent = true;
             const successMsg = `Message "${message}" successfully sent to +${phone || 'recipient'} on WhatsApp!`;
@@ -6678,6 +6861,17 @@ class AgentRuntime extends EventEmitter {
       };
     }
 
+    const openTabs = sharedTabs.map((t, idx) => ({
+      index: idx + 1,
+      id: t.id,
+      title: t.title || 'Untitled Tab',
+      url: t.url || '',
+      isActive: this.tabManager ? t.id === this.tabManager.activeTabId : false
+    }));
+    const systemContext = '[BROWSER CONTEXT — LIVE TELEMETRY]\n' + openTabs
+      .map((tab) => `Tab #${tab.index}${tab.isActive ? ' [ACTIVE]' : ''}: ${tab.title} (${tab.url})`)
+      .join('\n');
+
     const basicContext = {
       url: activeTab.url || '',
       title: activeTab.title || 'Untitled Tab',
@@ -6685,13 +6879,8 @@ class AgentRuntime extends EventEmitter {
       headings: [],
       suggestions: [],
       isShared: true,
-      openTabs: sharedTabs.map((t, idx) => ({
-        index: idx + 1,
-        id: t.id,
-        title: t.title || 'Untitled Tab',
-        url: t.url || '',
-        isActive: this.tabManager ? t.id === this.tabManager.activeTabId : false
-      }))
+      openTabs,
+      systemContext
     };
 
     // Multi-Tab Context Sharing (Chrome Gemini Architecture)
@@ -6909,10 +7098,54 @@ class AgentRuntime extends EventEmitter {
     return basicContext;
   }
 
+  switchProfile(profileId, options = {}) {
+    const normalized = String(profileId || '').trim();
+    if (!normalized) return { success: false, reason: 'PROFILE_ID_REQUIRED' };
+    try { this.jarvisSession?.flushToFile({ immediate: true }); } catch (_) {}
+    try { this.sessionManager?.flushToFile?.({ immediate: true }); } catch (_) {}
+    const dataDir = this.sessionManager?.baseDataDir || this.jarvisSession?.dataDir;
+    const isDefaultProfile = options.isDefaultProfile === true;
+    if (dataDir) {
+      this.jarvisSession = new JarvisSession({ dataDir, profileId: normalized, isDefaultProfile });
+      this.sessionManager = new SessionManager({ dataDir, profileId: normalized, isDefaultProfile });
+    }
+    this.recentAuthPrompts = [];
+    return { success: true, profileId: normalized };
+  }
+
+  async resumeInterruptedTask() {
+    const checkpoint = this.jarvisSession?.getActiveTaskCheckpoint?.();
+    if (!checkpoint) return { resumed: false, reason: 'NO_ACTIVE_CHECKPOINT' };
+    const prompt = `Resume interrupted task: ${checkpoint.goal || 'Unknown task'}\nAlready completed (DO NOT repeat): ${Array.isArray(checkpoint.completedSubtasks) ? checkpoint.completedSubtasks.join(', ') : 'None'}\nRemaining subtasks: ${Array.isArray(checkpoint.pendingSubtasks) ? checkpoint.pendingSubtasks.join(', ') : 'Unknown'}`;
+    if (!this.model?.planActions) {
+      this.jarvisSession.clearTaskCheckpoint();
+      return { resumed: false, reason: 'MODEL_UNAVAILABLE' };
+    }
+    const result = await this.model.planActions(prompt);
+    if (result?.goalAccomplished) this.jarvisSession.clearTaskCheckpoint();
+    return { resumed: true, result, checkpoint };
+  }
+
+  getResumableTaskCheckpoint() {
+    return this.jarvisSession?.getActiveTaskCheckpoint?.() || null;
+  }
+
+  clearSession() {
+    try { this.jarvisSession?.clearSession(); } catch (_) {}
+    try { this.sessionManager?.clearSession(); } catch (_) {}
+    try { this.telemetry?.clear(); } catch (_) {}
+    try { this.contextProvider?.clear?.(); } catch (_) {}
+    try { this.contextProvider?.clearRecentLogs?.(); } catch (_) {}
+    try { this.context?.pageTextIndex?.clear(); } catch (_) {}
+    try { this.contextProvider && (this.contextProvider.recentLogs = []); } catch (_) {}
+    return { success: true };
+  }
+
   /**
    * Cancel the active task cleanly, clearing any pause resolvers and goal runs
    */
   cancelCurrentTask() {
+    try { this.currentTurnAbortController?.abort(new Error('cancelled')); } catch (_) {}
     this.goalRunId++;
     this.persistentGoal = false;
     if (this.pcEngine) this.pcEngine.stopRun('cancelled');
@@ -7089,6 +7322,9 @@ class AgentRuntime extends EventEmitter {
     try { if (this.chatHistory && typeof this.chatHistory.flushToFile === 'function') this.chatHistory.flushToFile({ immediate: true }); } catch (_) {}
   }
 }
+
+// Exposed for focused tests of the planner-context compaction logic.
+AgentRuntime.compactToolMessagesForPlanner = compactToolMessagesForPlanner;
 
 module.exports = AgentRuntime;
 

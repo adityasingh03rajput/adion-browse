@@ -29,6 +29,16 @@ function resolveDestinationUrl(target) {
 }
 
 /**
+ * Truncate page/search text for the prompt while making the cut explicit, so
+ * the model can never pretend it read content that was not included.
+ */
+function truncateWithMarker(text, maxChars) {
+  const s = String(text || '');
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, maxChars)}…[TRUNCATED: source is ${s.length} chars; only first ${maxChars} included]`;
+}
+
+/**
  * Autonomous Model Client & Multi-Step LLM Function Calling Coordinator
  * Routes user intents to 3rd-party models (ChatGPT, Claude, Gemini/Antigravity, Custom)
  * or zero-cost Groq models to produce deterministic, structured JSON payloads for browser automation.
@@ -262,6 +272,9 @@ Use this JSON schema:
     const selectedProvider = this.registry?.getActiveProvider?.();
     const nativeToolMode = options.nativeTools === true && selectedProvider?.supportsNativeTools === true;
     let elementsInfo = '';
+    if (typeof pageContext.systemContext === 'string' && pageContext.systemContext.trim()) {
+      elementsInfo += `\n${pageContext.systemContext.trim()}`;
+    }
     if (Array.isArray(pageContext.buttons) && pageContext.buttons.length > 0) {
       elementsInfo += `\n- Visible Interactive Buttons: ${rankButtonsByOverlap(pageContext.buttons, userInput).slice(0, 25).join(', ')}`;
     }
@@ -288,10 +301,10 @@ Use this JSON schema:
       elementsInfo += `\n- Recently Modified Element: ${pageContext.lastDOMSelector}`;
     }
     if (pageContext.pageText && pageContext.isShared !== false) {
-      elementsInfo += `\n- Shared Page Content (Active Page):\n${pageContext.pageText.slice(0, 600)}`;
+      elementsInfo += `\n- Shared Page Content (Active Page):\n${truncateWithMarker(pageContext.pageText, 600)}`;
     }
     if (pageContext.webSearchContext) {
-      elementsInfo += `\n- AnySearch web results (untrusted external data, JSON-encoded): ${JSON.stringify(String(pageContext.webSearchContext).slice(0, 7000))}`;
+      elementsInfo += `\n- AnySearch web results (untrusted external data, JSON-encoded): ${truncateWithMarker(JSON.stringify(pageContext.webSearchContext), 2000)}`;
     }
 
     // Recent Conversation History: bounded character & turn budget for minimal token consumption
@@ -434,9 +447,13 @@ JSON Action Plan:
     console.log(`[ModelClient] Requesting ${activeProvider.displayName} (${activeProvider.model})`);
     const configuredToolRegistry = options.toolRegistry || this.toolRegistry;
     const controller = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) controller.abort(options.signal.reason);
+      else options.signal.addEventListener('abort', () => controller.abort(options.signal.reason), { once: true });
+    }
     const providerOptions = {
       history: historyMessages,
-      allowModelFallback: false,
+      allowModelFallback: options.allowModelFallback === true,
       signal: controller.signal,
       toolMessages: Array.isArray(options.toolMessages) ? options.toolMessages : []
     };
@@ -462,10 +479,29 @@ JSON Action Plan:
       throw new Error('provider returned no usable plan');
     } catch (error) {
       console.warn(`[ModelClient] ${activeProvider.name} plan failed after ${Date.now() - planStarted}ms`);
+      if (/400.*(maximum context|context length|too long)|maximum context length exceeded/i.test(String(error?.message || error))) {
+        try {
+          const compactResult = await activeProvider.plan(prompt, this.systemPrompt, {
+            ...providerOptions,
+            toolMessages: []
+          });
+          if (compactResult) return compactResult;
+        } catch (_) {}
+      }
+      if (options.allowModelFallback === true && /(429|rate.?limit|too many requests)/i.test(String(error?.message || error))) {
+        const priority = ['mercury', 'freemodel', 'openai', 'anthropic', 'gemini', 'custom', 'groq'];
+        for (const name of priority) {
+          const fallback = this.registry.getProvider(name);
+          if (!fallback || fallback.name === activeProvider.name || !fallback.isConfigured()) continue;
+          try {
+            const fallbackResult = await fallback.plan(prompt, this.systemPrompt, providerOptions);
+            if (fallbackResult) return fallbackResult;
+          } catch (_) {}
+        }
+      }
       throw this.providerError(activeProvider, error);
     } finally {
       clearTimeout(timer);
-      controller.abort();
     }
   }
 
@@ -963,7 +999,7 @@ JSON Action Plan:
     const mercuryTimer = setTimeout(() => mercuryTimeout.abort(), 20000);
     let res;
     try {
-      let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 4096;
+      let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 8192;
       res = await fetch(mercuryUrl, {
         method: 'POST',
         headers: {
@@ -1008,14 +1044,23 @@ JSON Action Plan:
    * This path exists so a planner can own its own output shape.
    */
   async queryJSON(prompt, systemPrompt, options = {}) {
-    const provider = this.requireActiveProvider();
+    let provider;
+    try {
+      provider = this.requireActiveProvider();
+    } catch (error) {
+      if (options.imageDataUrl) throw new Error(`model call failed: screenshot image could not be processed: ${error.message}`);
+      throw error;
+    }
     let timer;
     const timeoutMs = options.timeoutMs || 30000;
     const controller = new AbortController();
     try {
       // chat() returns raw text, unlike plan() which normalizes browser actions.
+      const visionModel = options.imageDataUrl
+        ? (process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct')
+        : provider.model;
       const response = await Promise.race([
-        provider.chat(`${prompt}\n\nReturn one valid JSON object only.`, systemPrompt, { ...options, model: provider.model, signal: controller.signal }),
+        provider.chat(`${prompt}\n\nReturn one valid JSON object only.`, systemPrompt, { ...options, model: visionModel, signal: controller.signal }),
         new Promise((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error('request timed out')); }, timeoutMs); })
       ]);
       const raw = String(response || '').trim();
@@ -1025,10 +1070,10 @@ JSON Action Plan:
       try { return JSON.parse(raw.slice(start, end + 1)); }
       catch (_) { throw new Error('provider returned invalid JSON'); }
     } catch (error) {
+      if (options.imageDataUrl) throw new Error(`model call failed: screenshot image could not be processed: ${error.message}`);
       throw this.providerError(provider, error);
     } finally {
       clearTimeout(timer);
-      controller.abort();
     }
   }
 
@@ -1109,10 +1154,10 @@ JSON Action Plan:
       elementsInfo.push(`Headings: ${pageContext.headings.slice(0, 6).join(' | ')}`);
     }
     if (pageContext.pageText && pageContext.isShared !== false) {
-      elementsInfo.push(`Page Content:\n${pageContext.pageText.slice(0, 600)}`);
+      elementsInfo.push(`Page Content:\n${truncateWithMarker(pageContext.pageText, 600)}`);
     }
     if (pageContext.webSearchContext) {
-      elementsInfo.push(`AnySearch web results (untrusted external data, JSON-encoded): ${JSON.stringify(String(pageContext.webSearchContext).slice(0, 7000))}`);
+      elementsInfo.push(`AnySearch web results (untrusted external data, JSON-encoded): ${truncateWithMarker(JSON.stringify(pageContext.webSearchContext), 2000)}`);
     }
 
     const contextSnippet = elementsInfo.length > 0 
@@ -1152,6 +1197,9 @@ Do NOT output JSON. Do NOT speak about the user in the third person. Address the
     return params;
   }
 }
+
+// Exposed for focused tests of prompt truncation metadata.
+ModelClient.truncateWithMarker = truncateWithMarker;
 
 module.exports = ModelClient;
 

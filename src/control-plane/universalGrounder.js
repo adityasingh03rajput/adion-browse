@@ -158,6 +158,14 @@ function compactNormalize(str) {
 /**
  * Identifies if a query matches a known high-level semantic intent cluster
  */
+function synonymWordMatch(text, synonym) {
+  const cleanText = canonicalNormalize(String(text || ''));
+  const cleanSynonym = canonicalNormalize(String(synonym || ''));
+  if (!cleanSynonym || cleanSynonym.length < 3) return false;
+  const escaped = cleanSynonym.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(^|\\\\b)' + escaped + '(\\\\b|$)', 'i').test(cleanText);
+}
+
 function detectSemanticCluster(query) {
   const norm = canonicalNormalize(query);
   const compact = compactNormalize(query);
@@ -173,7 +181,7 @@ function detectSemanticCluster(query) {
   // Token level matching
   for (const [clusterKey, cluster] of Object.entries(SEMANTIC_CLUSTERS)) {
     for (const syn of cluster.synonyms) {
-      if (norm.includes(syn) || compact.includes(compactNormalize(syn))) {
+      if (synonymWordMatch(norm, syn) || synonymWordMatch(compact, compactNormalize(syn))) {
         return clusterKey;
       }
     }
@@ -273,7 +281,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
         }
         for (const [key, cl] of Object.entries(CLUSTERS)) {
           for (const s of cl.synonyms) {
-            if (norm.includes(s) || comp.includes(compactNormalize(s))) return key;
+            if (synonymWordMatch(norm, s) || synonymWordMatch(comp, compactNormalize(s))) return key;
           }
         }
         return null;
@@ -341,6 +349,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
       }
 
       let bestMatch = null;
+      let bestEvidence = false;
       let highestScore = 0;
       let oppositeCandidate = null;
       let ambiguousCandidates = [];
@@ -355,6 +364,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             const maxSelH = (typeof window !== 'undefined' && window.innerHeight) ? window.innerHeight * 1.5 : Infinity;
             if (r.width > 2 && r.height > 2 && r.width * r.height <= 400 * 200 && r.height <= maxSelH) {
               bestMatch = el;
+              bestEvidence = true;
               highestScore = 2000;
             }
           }
@@ -382,6 +392,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
 
         for (const el of all) {
           let score = 0;
+          let elEvidence = false;
 
           // 1. Text representations
           let rawText = '';
@@ -452,16 +463,20 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
           // -------------------------------------------------------------
           if (compactQuery && (compactText === compactQuery || compactValue === compactQuery || compactAria === compactQuery || compactTitle === compactQuery || compactAlt === compactQuery)) {
             score += 1500; // Exact compact match (e.g. "sign   up" matches "signup" or "Sign-Up")
+            elEvidence = true;
           } else if (cleanText === cleanQuery || cleanValue === cleanQuery || cleanTitle === cleanQuery || cleanAria === cleanQuery) {
             score += 1200;
+            elEvidence = true;
           }
 
           // Substring compact match
           if (compactQuery && compactQuery.length >= 3) {
             if (compactTitle.includes(compactQuery) || compactAria.includes(compactQuery)) {
               score += 700;
+              elEvidence = true;
             } else if (compactText.includes(compactQuery) || compactValue.includes(compactQuery)) {
               score += 550;
+              elEvidence = true;
             }
           }
 
@@ -478,6 +493,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
               const compSyn = compactNormalize(syn);
               if (combinedCompact.includes(compSyn) || combinedClean.includes(syn)) {
                 score += 850; // Strong semantic synonym bonus!
+                elEvidence = true;
                 break;
               }
             }
@@ -486,6 +502,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             for (const hint of currentCluster.iconHints) {
               if (svgIconHint.includes(hint) || classStr.includes(hint)) {
                 score += 450;
+                elEvidence = true;
                 break;
               }
             }
@@ -494,6 +511,7 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             for (const pattern of currentCluster.hrefPatterns) {
               if (href.includes(pattern)) {
                 score += 400;
+                elEvidence = true;
                 break;
               }
             }
@@ -536,8 +554,10 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
             const coverage = matched / queryTokens.length;
             if (coverage >= 0.99) {
               score += 400 + (queryTokens.length * 25);
+              elEvidence = true;
             } else if (coverage >= 0.5) {
               score += 200 + (matched * 20);
+              elEvidence = true;
             }
           }
 
@@ -592,12 +612,15 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
           if (score > highestScore) {
             highestScore = score;
             bestMatch = el;
+            bestEvidence = elEvidence;
           }
         }
       }
 
-      // Check if target was found
-      if (!bestMatch || highestScore < 100) {
+      // Check if target was found. Clickability and length similarity alone
+      // are not evidence: without a real text/semantic match we must not click
+      // an arbitrary control (e.g. a "Skip navigation" link for "Your designs").
+      if (!bestMatch || highestScore < 100 || !bestEvidence) {
         if (selectionControlCandidate) {
           return {
             found: false,
@@ -694,6 +717,20 @@ function buildDOMGroundingScript(targetQuery, options = {}) {
       const x = Math.round(targetRect.left + targetRect.width / 2);
       const y = Math.round(targetRect.top + targetRect.height / 2);
       const label = (safeGetAttr(bestMatch, 'title') || safeGetAttr(bestMatch, 'aria-label') || bestMatch.innerText || bestMatch.tagName || '').slice(0, 40).replace(/\\n/g, ' ');
+
+      // Off-viewport guard: skip-links and hidden utilities are positioned
+      // outside the viewport (e.g. left: -9999px) and scrollIntoView cannot
+      // reveal them. Clicking their coordinates hits nothing or the wrong UI.
+      const vw = (typeof window !== 'undefined' && window.innerWidth) || 0;
+      const vh = (typeof window !== 'undefined' && window.innerHeight) || 0;
+      if (vw > 0 && vh > 0 && (x < -2 || y < -2 || x > vw + 2 || y > vh + 2)) {
+        return {
+          found: false,
+          highestScore,
+          reason: 'TARGET_OFFSCREEN',
+          candidate: label
+        };
+      }
 
       // Chrome DevTools Telemetry Metadata
       let rawClasses = '';

@@ -334,6 +334,7 @@ function createPcEngine(options = {}) {
     log,
     runbooks,
     probeRequest: (op, params, timeout) => probe.request(op, params, timeout),
+    stateObserver,
     maxSteps: options.maxSteps
   });
 

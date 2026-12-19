@@ -75,6 +75,11 @@ class VisionGrounder {
     }
     if (!screenshot) return { success: false, reason: 'empty-screenshot' };
 
+    const cssWidth = Math.max(1, Math.round(viewport?.width || 1280));
+    const cssHeight = Math.max(1, Math.round(viewport?.height || 720));
+    imageWidth = Math.max(1, Math.round(imageWidth || cssWidth));
+    imageHeight = Math.max(1, Math.round(imageHeight || cssHeight));
+
     // Tier 1 (Zero-Token Local OCR): Resolve via local WinRT OCR before calling cloud vision
     // Instantly resolves canvas text, chart buttons, PDF controls, and web game labels with 0 cloud tokens
     try {
@@ -86,10 +91,10 @@ class VisionGrounder {
         return {
           success: true,
           found: true,
-          x: ocrMatch.x,
-          y: ocrMatch.y,
-          width: ocrMatch.width,
-          height: ocrMatch.height,
+          x: Math.round(ocrMatch.x * (cssWidth / imageWidth)),
+          y: Math.round(ocrMatch.y * (cssHeight / imageHeight)),
+          width: Math.round(ocrMatch.width * (cssWidth / imageWidth)),
+          height: Math.round(ocrMatch.height * (cssHeight / imageHeight)),
           label: ocrMatch.label,
           confidence: ocrMatch.confidence || 0.96,
           model: 'local-winrt-ocr'
@@ -98,11 +103,6 @@ class VisionGrounder {
     } catch (ocrErr) {
       console.warn('[VisionGrounder] Local WinRT OCR pass skipped:', ocrErr.message);
     }
-
-    const cssWidth = Math.max(1, Math.round(viewport?.width || 1280));
-    const cssHeight = Math.max(1, Math.round(viewport?.height || 720));
-    imageWidth = Math.max(1, Math.round(imageWidth || cssWidth));
-    imageHeight = Math.max(1, Math.round(imageHeight || cssHeight));
 
     // Tier 2: Aspect-Preserving Dimension Clamping & High-Efficiency JPEG Compression
     // Clamps maximum dimension to 1024px, preserving full UI clarity while cutting vision tokens by ~75%.

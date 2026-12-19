@@ -16,6 +16,7 @@ class ContextEngine {
     this.tabClusters = new Map(); // clusterName -> [tabIds]
     this.pageTextIndex = new Map(); // url -> text summary
     this.MAX_INDEXED_PAGES = 200;   // bound memory: evict oldest beyond this
+    this.MAX_GRAPH_NODES = 2000;
     this.ensureStorage();
   }
 
@@ -58,6 +59,14 @@ class ContextEngine {
       node.visitCount++;
       node.lastSeen = Date.now();
       if (title) node.sampleTitle = title;
+      this.sessionGraph.nodes.delete(nodeKey);
+      this.sessionGraph.nodes.set(nodeKey, node);
+    }
+
+    while (this.sessionGraph.nodes.size > this.MAX_GRAPH_NODES) {
+      const oldest = this.sessionGraph.nodes.keys().next().value;
+      if (oldest === undefined) break;
+      this.sessionGraph.nodes.delete(oldest);
     }
 
     // Build transition edge from the last visited domain to this one.
@@ -171,6 +180,12 @@ class ContextEngine {
   /**
    * Export graph statistics for the telemetry HUD
    */
+  clearSession() {
+    this.pageTextIndex?.clear();
+    this.tabGraph?.clear?.();
+    this.conversationContext = null;
+  }
+
   getStats() {
     return {
       indexedPages: this.pageTextIndex.size,

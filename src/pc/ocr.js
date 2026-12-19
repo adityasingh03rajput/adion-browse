@@ -26,7 +26,17 @@ function recognizeText(imagePath) {
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', () => {});
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      resolve('');
+    }, 5000);
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
       resolve(code === 0 ? stdout.trim() : '');
     });
     child.on('error', () => resolve(''));
@@ -55,22 +65,33 @@ function recognizeWords(imagePath) {
     let stdout = '';
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', () => {});
+    let settled = false;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill();
+      resolve({ text: '', lines: [], words: [], ok: false, error: 'OCR timeout' });
+    }, 5000);
     child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
       if (code === 0 && stdout.trim()) {
         try {
           const parsed = JSON.parse(stdout.trim());
           return resolve({
+            ok: true,
             text: parsed.text || '',
             lines: Array.isArray(parsed.lines) ? parsed.lines : [],
             words: Array.isArray(parsed.words) ? parsed.words : []
           });
         } catch (_) {
-          return resolve({ text: stdout.trim(), lines: [], words: [] });
+          return resolve({ ok: true, text: stdout.trim(), lines: [], words: [] });
         }
       }
-      resolve({ text: '', lines: [], words: [] });
+      resolve({ ok: false, text: '', lines: [], words: [], error: 'OCR process exited unsuccessfully' });
     });
-    child.on('error', () => resolve({ text: '', lines: [], words: [] }));
+    child.on('error', () => resolve({ ok: false, text: '', lines: [], words: [], error: 'OCR process failed to start' }));
   });
 }
 
@@ -198,16 +219,16 @@ async function recognizeWordsInBase64(base64Data) {
  * Locate text coordinates directly from base64 image data using local Windows OCR.
  */
 async function findTextInBase64(base64Data, query) {
-  if (!base64Data || !query) return { found: false };
+  if (!base64Data || !query) return { ok: false, found: false, error: 'empty-image-or-query' };
   const cleanB64 = base64Data.replace(/^data:image\/\w+;base64,/, '');
   const tempPath = path.join(os.tmpdir(), `adion_ocr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.png`);
   try {
     const buffer = Buffer.from(cleanB64, 'base64');
     fs.writeFileSync(tempPath, buffer);
     const result = await findWordCoordinates(tempPath, query);
-    return result;
+    return { ok: result?.found !== false, ...result };
   } catch (err) {
-    return { found: false, error: err.message };
+    return { ok: false, found: false, error: err.message };
   } finally {
     try {
       if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);

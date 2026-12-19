@@ -402,7 +402,7 @@ function createPcSession(deps = {}) {
               deadFingerprint = '';
               deadRepeats = 0;
             }
-            history.push({ action: name, ok: true, report: clip(result.report, 200), text: result.text ? clip(result.text, 200) : undefined, changed });
+            history.push({ action: name, args: { ...(args || {}) }, target: result.target ? { name: result.target.name, type: result.target.type, rect: result.target.rect } : undefined, ok: true, report: clip(result.report, 200), text: result.text ? clip(result.text, 200) : undefined, changed });
             lastFailure = null;
           ctx = await read();
           // Vision-Grounded State Transition Verification

@@ -83,6 +83,11 @@ class CDPBridge {
    * Detach debugger cleanly
    */
   detach() {
+    for (const [id, pending] of this.pendingCommands || []) {
+      clearTimeout(pending.timer);
+      pending.reject(new Error('CDP detached'));
+    }
+    this.pendingCommands?.clear();
     if (this.currentWebContents && this.isAttached) {
       try {
         if (this.currentWebContents.debugger.isAttached()) {
@@ -103,10 +108,21 @@ class CDPBridge {
     if (!this.isAttached || !this.currentWebContents) {
       throw new Error(`CDP not attached. Cannot send command: ${method}`);
     }
-    return Promise.race([
+    const id = `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    let timer;
+    const promise = Promise.race([
       this.currentWebContents.debugger.sendCommand(method, params),
-      new Promise((_, reject) => setTimeout(() => reject(new Error(`CDP command timed out: ${method}`)), timeoutMs))
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`CDP command timed out: ${method}`)), timeoutMs);
+        this.pendingCommands.set(id, { timer, reject });
+      })
     ]);
+    try {
+      return await promise;
+    } finally {
+      clearTimeout(timer);
+      this.pendingCommands.delete(id);
+    }
   }
 
   /**
@@ -124,6 +140,10 @@ class CDPBridge {
    * Scrolls element into view first if it is below the viewport fold,
    * then dispatches the full hardware-equivalent CDP event sequence.
    */
+  async clickAt(x, y, button = 'left', clickCount = 1) {
+    return this.dispatchClick(x, y, button, clickCount);
+  }
+
   async dispatchClick(x, y, button = 'left', clickCount = 1) {
     if (!this.isAttached) throw new Error('CDP not attached');
 
@@ -456,29 +476,7 @@ class CDPBridge {
           if (!clickable) {
             clickable = bestMatch.querySelector('a, button, [role="button"], [role="link"]') || bestMatch;
           }
-          try {
-            clickable.scrollIntoView({ behavior: 'auto', block: 'center', inline: 'center' });
-          } catch(e) {}
           const newRect = clickable.getBoundingClientRect();
-
-          // Dispatch dual-tier DOM pointer and mouse events
-          try {
-            const ev = { bubbles: true, cancelable: true, view: window };
-            bestMatch.dispatchEvent(new PointerEvent('pointerdown', ev));
-            bestMatch.dispatchEvent(new MouseEvent('mousedown', ev));
-            if (bestMatch.focus) bestMatch.focus();
-            bestMatch.dispatchEvent(new PointerEvent('pointerup', ev));
-            bestMatch.dispatchEvent(new MouseEvent('mouseup', ev));
-            bestMatch.dispatchEvent(new MouseEvent('click', ev));
-
-            if (clickable && clickable !== bestMatch) {
-              clickable.dispatchEvent(new PointerEvent('pointerdown', ev));
-              clickable.dispatchEvent(new MouseEvent('mousedown', ev));
-              clickable.dispatchEvent(new PointerEvent('pointerup', ev));
-              clickable.dispatchEvent(new MouseEvent('mouseup', ev));
-              try { clickable.click(); } catch(_) {}
-            }
-          } catch(e) {}
 
           return {
             found: true,

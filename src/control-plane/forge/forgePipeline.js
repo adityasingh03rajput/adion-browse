@@ -104,13 +104,19 @@ class AdionForge extends EventEmitter {
       return { success: false, reason: `Tool "${tool.id}" has no test file configured.` };
     }
 
+    const approvedPermissions = options.approvedPermissions || {};
+    const requestedKeys = Object.keys(tool.permissions || {}).filter((key) => tool.permissions[key] === true);
+    if (requestedKeys.some((key) => approvedPermissions[key] !== true)) {
+      return { success: false, reason: 'Runtime permission approval does not match the tool manifest.' };
+    }
+
     const res = await this.sandbox.executeFile({
       runtime: tool.runtime,
       filePath: tool.testPath,
       companionFiles: [tool.entryPath],
       timeoutMs: options.timeoutMs,
       requestedPermissions: tool.permissions,
-      approvedPermissions: options.approvedPermissions || tool.permissions
+      approvedPermissions
     });
 
     const combinedOutput = [res.stdout, res.stderr].filter(Boolean).join('\n');
@@ -146,6 +152,12 @@ class AdionForge extends EventEmitter {
     if (!tool.enabled) {
       return { success: false, reason: `Tool "${tool.id}" is currently disabled.` };
     }
+    const approvedPermissions = options.approvedPermissions || {};
+    const requestedKeys = Object.keys(tool.permissions || {}).filter((key) => tool.permissions[key] === true);
+    if (requestedKeys.some((key) => approvedPermissions[key] !== true)) {
+      return { success: false, reason: 'Runtime permission approval does not match the tool manifest.' };
+    }
+
     if (tool.testStatus !== 'passed' && !options.allowUntested) {
       return {
         success: false,

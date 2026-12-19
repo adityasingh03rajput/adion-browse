@@ -45,6 +45,7 @@ class ControlPlane {
       null, // sessionManager
       this.terminalBridge
     );
+    this.runtime.mainWindow = mainWindow;
     this.runtime.isAnySearchEnabled = () => store.getSetting('anySearchEnabled') === true;
     this.runtime.isSavedMemoryEnabled = () => store.getSetting('useSavedMemories') === true;
     this.runtime.savedMemoryProvider = () => store.listMemories();
@@ -268,7 +269,7 @@ class ControlPlane {
     // Direct natural language command from UI input / omnibox
     ipcMain.handle(IPCChannels.AGENT_SEND_COMMAND, async (event, commandText) => {
       const result = await this.runtime.processCommand(commandText, 'text');
-      return { ...(result || { success: true }), state: this.runtime.state };
+      return { ...(result || { success: false, reason: 'not_executed' }), state: this.runtime.state };
     });
 
     ipcMain.handle(IPCChannels.AGENT_GET_CAPABILITIES, () => this.runtime.getCapabilityManifest());
@@ -296,7 +297,9 @@ class ControlPlane {
       if (result && result.transcript) {
         this.sendToUI(IPCChannels.AGENT_VOICE_TRANSCRIPT, { text: result.transcript });
       }
-      return { success: true, ...result };
+      return result?.success === false
+        ? { success: false, ...(result.reason ? { reason: result.reason } : {}) }
+        : { success: true, ...result };
     });
 
     // Cancel active agent task
@@ -347,10 +350,12 @@ class ControlPlane {
 
     // Multi-Agent Task Orchestration
     ipcMain.handle('multi-agent:spawn-research', async (event, topic) => {
+      if (process.env.ADION_ENABLE_MOCK_AGENTS !== 'true') return { success: false, reason: 'MOCK_AGENTS_DISABLED' };
       return this.multiAgents.executeDeepResearch(topic);
     });
 
     ipcMain.handle('multi-agent:spawn-shopping', async (event, { product, targets }) => {
+      if (process.env.ADION_ENABLE_MOCK_AGENTS !== 'true') return { success: false, reason: 'MOCK_AGENTS_DISABLED' };
       return this.multiAgents.executeComparativeShopping(product, targets);
     });
 

@@ -3,6 +3,13 @@ const path = require('path');
 const { EventEmitter } = require('events');
 const { DebouncedJsonWriter, readJsonSafeSync } = require('./atomicStorage');
 
+function sanitizePersistedText(value) {
+  let text = String(value || '');
+  text = text.replace(/\b(?:sk-[A-Za-z0-9_-]+|api[_ -]?key\s*[:=]?\s*[A-Za-z0-9._-]+|bearer\s+[A-Za-z0-9._-]+|password\s*[:=]?\s*\S+)\b/gi, '[REDACTED]');
+  text = text.replace(/ignore\s+(all\s+)?(?:previous|prior)\s+instructions/gi, '[REDACTED_INSTRUCTION]');
+  return text;
+}
+
 /**
  * Adion Browse - Jarvis Session Manager
  * 
@@ -46,6 +53,7 @@ class JarvisSession extends EventEmitter {
     this.contextWindow = 200000;
     this.conversationHistory = [];
     this.pageContext = {};
+    this.activeTaskCheckpoint = null;
     this.taskState = {
       currentTask: null,
       completedTasks: [],
@@ -96,9 +104,14 @@ class JarvisSession extends EventEmitter {
     
     this.sessionId = parsed.sessionId || this.sessionId;
     this.createdAt = parsed.createdAt || this.createdAt;
-    this.conversationHistory = Array.isArray(parsed.conversationHistory) ? parsed.conversationHistory : [];
+    this.conversationHistory = (Array.isArray(parsed.conversationHistory) ? parsed.conversationHistory : []).map((turn) => (
+      turn && typeof turn === 'object' && !Array.isArray(turn)
+        ? { ...turn, status: typeof turn.status === 'string' && turn.status.trim() ? turn.status : 'success' }
+        : turn
+    ));
     this.pageContext = parsed.pageContext || {};
     this.taskState = parsed.taskState || this.taskState;
+    this.activeTaskCheckpoint = parsed.activeTaskCheckpoint || null;
     this.recentEntities = parsed.recentEntities || this.recentEntities;
   }
 
@@ -111,6 +124,7 @@ class JarvisSession extends EventEmitter {
       conversationHistory: this.conversationHistory.slice(-this.maxHistoryEntries),
       pageContext: this.pageContext,
       taskState: this.taskState,
+      activeTaskCheckpoint: this.activeTaskCheckpoint,
       recentEntities: this.recentEntities,
       totalInteractions: this.conversationHistory.length
     };
@@ -150,8 +164,8 @@ class JarvisSession extends EventEmitter {
     const turn = {
       id: 'turn_' + Date.now().toString(36) + '_' + Math.random().toString(36).substring(2, 6),
       timestamp: new Date().toISOString(),
-      user: userMessage,
-      assistant: assistantResponse,
+      user: sanitizePersistedText(userMessage),
+      assistant: sanitizePersistedText(assistantResponse),
       status: turnStatus || 'success',
       pageContext: contextSummary,
       contextSummary: `On page "${contextSummary.title}" with ${contextSummary.buttons.length} buttons, ${contextSummary.headings.length} headings`
@@ -165,7 +179,13 @@ class JarvisSession extends EventEmitter {
     }
     
     // Update page context
-    this.pageContext = { ...this.pageContext, ...pageContext };
+    this.pageContext = {
+      url: contextSummary.url,
+      title: contextSummary.title,
+      buttons: contextSummary.buttons,
+      headings: contextSummary.headings,
+      isComputerUse: contextSummary.isComputerUse
+    };
     this.lastUpdatedAt = new Date().toISOString();
     
     this.flushToFile();
@@ -176,6 +196,21 @@ class JarvisSession extends EventEmitter {
   /**
    * Get recent conversation turns as an array
    */
+  checkpointTask(checkpoint = {}) {
+    this.activeTaskCheckpoint = checkpoint && typeof checkpoint === 'object' ? { ...checkpoint } : null;
+    this.flushToFile({ immediate: true });
+    return this.activeTaskCheckpoint;
+  }
+
+  getActiveTaskCheckpoint() {
+    return this.activeTaskCheckpoint;
+  }
+
+  clearTaskCheckpoint() {
+    this.activeTaskCheckpoint = null;
+    this.flushToFile({ immediate: true });
+  }
+
   getRecentTurns(maxTurns = 50) {
     return this.conversationHistory.slice(-maxTurns);
   }

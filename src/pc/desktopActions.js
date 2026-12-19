@@ -763,6 +763,8 @@ function createDesktopActions(deps = {}) {
     }
   };
 
+  actions.list_windows = actions.windows;
+
   async function run(name, args = {}, ctx = {}) {
     const handler = actions[String(name || '').toLowerCase()];
     if (!handler) return { ok: false, report: `unknown action "${name}"` };
