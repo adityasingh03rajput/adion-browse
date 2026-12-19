@@ -15,11 +15,27 @@ const readline = require('readline');
 
 const discoveryPath = path.resolve(__dirname, '../.data/mcp_server.json');
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (_) { return false; }
+}
+
+function getMcpToken() {
+  if (process.env.ADION_MCP_TOKEN) return process.env.ADION_MCP_TOKEN;
+  if (fs.existsSync(discoveryPath)) {
+    try {
+      const data = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
+      return data.token || '';
+    } catch (_) {}
+  }
+  return '';
+}
+
 function getMcpEndpoint() {
   if (fs.existsSync(discoveryPath)) {
     try {
       const data = JSON.parse(fs.readFileSync(discoveryPath, 'utf8'));
-      if (data && data.endpoint) {
+      if (data && data.endpoint && (!data.pid || isPidAlive(data.pid))) {
         return data.endpoint;
       }
     } catch (_) {}
@@ -41,9 +57,11 @@ function forwardRequest(endpoint, requestObj) {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(postData)
+          'Content-Length': Buffer.byteLength(postData),
+          'Authorization': `Bearer ${getMcpToken()}`,
+          'X-Adion-Request-Id': requestObj.id ? String(requestObj.id) : `stdio-${Date.now()}`
         },
-        timeout: 10000
+        timeout: parseInt(process.env.ADION_MCP_REQUEST_TIMEOUT_MS, 10) || 10000
       }, (res) => {
         let body = '';
         res.on('data', chunk => { body += chunk; });

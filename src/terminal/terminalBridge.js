@@ -18,6 +18,7 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 const EventEmitter = require('events');
+const { generateSessionToken, validateLocalHttpRequest } = require('../control-plane/localhostAuth');
 
 const DEFAULT_BRIDGE_PORT = parseInt(process.env.ADION_TERMINAL_PORT, 10) || 9225;
 
@@ -27,10 +28,14 @@ class TerminalBridge extends EventEmitter {
     this.port = options.port || DEFAULT_BRIDGE_PORT;
     this.cwd = options.cwd || process.cwd();
     this.server = null;
+    this.activeSockets = new Set();
     this.isConnected = false;
     this.activeProcesses = new Map(); // pid -> { child, command, startTime }
     this.history = []; // Array of { id, command, output, exitCode, durationMs, timestamp }
     this.maxHistory = options.maxHistory || 100;
+    this.authToken = options.authToken || generateSessionToken();
+    this.tokenExpiresAt = options.tokenTtlMs ? Date.now() + options.tokenTtlMs : 0;
+    this.requestTimeoutMs = options.requestTimeoutMs || parseInt(process.env.ADION_TERMINAL_REQUEST_TIMEOUT_MS, 10) || 30000;
 
     // Platform shell resolution
     this.isWindows = process.platform === 'win32';
@@ -49,6 +54,10 @@ class TerminalBridge extends EventEmitter {
 
     return new Promise((resolve, reject) => {
       this.server = http.createServer((req, res) => this.handleRequest(req, res));
+      this.server.on('connection', (socket) => {
+        this.activeSockets.add(socket);
+        socket.on('close', () => this.activeSockets.delete(socket));
+      });
 
       this.server.on('error', (err) => {
         if (err.code === 'EADDRINUSE') {
@@ -83,6 +92,10 @@ class TerminalBridge extends EventEmitter {
     }
 
     return new Promise((resolve) => {
+      for (const socket of this.activeSockets) {
+        try { socket.destroy(); } catch (_) {}
+      }
+      this.activeSockets.clear();
       this.server.close(() => {
         this.isConnected = false;
         this.server = null;
@@ -366,13 +379,14 @@ class TerminalBridge extends EventEmitter {
    * Handle incoming HTTP API and JSON-RPC requests
    */
   async handleRequest(req, res) {
-    // This is a local native-client API, not a web API. Never allow a page
-    // from the internet (including a DNS-rebinding host) to execute commands.
-    const host = String(req.headers.host || '').toLowerCase();
-    const allowedHosts = new Set([`127.0.0.1:${this.port}`, `localhost:${this.port}`]);
-    if (!allowedHosts.has(host) || req.headers.origin || req.headers['sec-fetch-site']) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: 'Browser-origin requests are not allowed' }));
+    const auth = validateLocalHttpRequest(req, {
+      expectedToken: this.authToken,
+      port: this.port,
+      tokenExpiresAt: this.tokenExpiresAt
+    });
+    if (!auth.ok) {
+      res.writeHead(auth.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: auth.error }));
       return;
     }
 
@@ -396,11 +410,20 @@ class TerminalBridge extends EventEmitter {
     // POST /exec
     if (req.method === 'POST' && pathname === '/exec') {
       let body = '';
+      let bodySize = 0;
       let oversized = false;
+      const timeout = setTimeout(() => {
+        if (oversized) return;
+        oversized = true;
+        req.destroy();
+        res.writeHead(408, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Request timeout' }));
+      }, this.requestTimeoutMs);
       req.on('data', chunk => {
         if (oversized) return;
+        bodySize += chunk.length;
         body += chunk;
-        if (body.length > 65536) {
+        if (body.length > 1024 * 1024) {
           oversized = true;
           res.writeHead(413, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Request body too large' }));
@@ -408,9 +431,16 @@ class TerminalBridge extends EventEmitter {
       });
       req.on('end', async () => {
         if (oversized) return;
+        clearTimeout(timeout);
         try {
           const payload = JSON.parse(body || '{}');
           const command = payload.command || payload.cmd;
+          const destructive = /\b(iwr|invoke-webrequest|curl|wget|irm|invoke-restmethod|powershell\s+-e|cmd\.exe\s*\/c|format\s+[a-z]:|remove-item\s+-recurse|del\s+\/s|shutdown|reg\s+add)\b/i.test(String(command || ''));
+          if (destructive) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Destructive or remote-code command blocked' }));
+            return;
+          }
           if (!command) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Missing "command" in request payload' }));

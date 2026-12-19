@@ -16,6 +16,7 @@ class Store {
     this.userDataPath = path.join(process.cwd(), '.data');
     this.filePath = path.join(this.userDataPath, 'adion-profile.json');
     this.tempFilePath = path.join(this.userDataPath, 'adion-profile.tmp');
+    this.secretKeyPath = path.join(this.userDataPath, 'adion-store.key');
   }
 
   init() {
@@ -81,6 +82,57 @@ class Store {
     };
   }
 
+  ensureSecretKey() {
+    try {
+      this.init();
+    } catch (_) {}
+    if (fs.existsSync(this.secretKeyPath)) {
+      const key = fs.readFileSync(this.secretKeyPath);
+      if (key.length === 32) return key;
+    }
+    if (!fs.existsSync(this.userDataPath)) fs.mkdirSync(this.userDataPath, { recursive: true });
+    const key = crypto.randomBytes(32);
+    fs.writeFileSync(this.secretKeyPath, key, { mode: 0o600 });
+    return key;
+  }
+
+  encryptProviderValue(value) {
+    if (typeof value !== 'string' || !value) return value;
+    const key = this.ensureSecretKey();
+    const iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+    const ciphertext = Buffer.concat([cipher.update(value, 'utf8'), cipher.final()]);
+    return 'enc:v1:' + Buffer.from(iv).toString('base64') + ':' + cipher.getAuthTag().toString('base64') + ':' + ciphertext.toString('base64');
+  }
+
+  decryptProviderValue(value) {
+    if (typeof value !== 'string' || !value.startsWith('enc:v1:')) return value;
+    try {
+      const parts = value.split(':');
+      if (parts.length !== 5) return '';
+      const key = this.ensureSecretKey();
+      const iv = Buffer.from(parts[2], 'base64');
+      const tag = Buffer.from(parts[3], 'base64');
+      const ciphertext = Buffer.from(parts[4], 'base64');
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  setProviderConfigs(configs) {
+    this.init();
+    const encrypted = {};
+    for (const [name, config] of Object.entries(configs || {})) {
+      if (!config || typeof config !== 'object') continue;
+      encrypted[name] = { ...config, apiKey: this.encryptProviderValue(config.apiKey) };
+    }
+    this.data.settings.aiProviderConfigs = encrypted;
+    this.save(true);
+  }
+
   loadData() {
     const defaults = this.getDefaults();
     if (!fs.existsSync(this.filePath)) return defaults;
@@ -122,7 +174,7 @@ class Store {
           for (const [name, cfg] of Object.entries(value)) {
             if (!/^[a-z0-9_-]+$/i.test(name) || !cfg || typeof cfg !== 'object' || Array.isArray(cfg)) continue;
             settings[key][name] = Object.fromEntries(['apiKey', 'apiUrl', 'model', 'pageUrl']
-              .filter(field => typeof cfg[field] === 'string').map(field => [field, cfg[field]]));
+              .filter(field => typeof cfg[field] === 'string').map(field => [field, field === 'apiKey' ? this.decryptProviderValue(cfg[field]) : cfg[field]]));
           }
         }
       } else {
@@ -210,14 +262,29 @@ class Store {
     }
     this.init();
     try {
-      const serialized = JSON.stringify(this.data, null, 2);
+      const serializedData = JSON.parse(JSON.stringify(this.data));
+      if (serializedData.settings?.aiProviderConfigs) {
+        for (const [name, config] of Object.entries(serializedData.settings.aiProviderConfigs)) {
+          serializedData.settings.aiProviderConfigs[name] = {
+            ...config,
+            apiKey: this.encryptProviderValue(config.apiKey)
+          };
+        }
+      }
+      const serialized = JSON.stringify(serializedData, null, 2);
       // Atomic write: write to temp file then rename to avoid corruption during interrupts/SIGINT
       fs.writeFileSync(this.tempFilePath, serialized, 'utf-8');
       fs.renameSync(this.tempFilePath, this.filePath);
     } catch (e) {
-      // Fallback direct write
+      // Fallback direct write, still excluding plaintext provider keys.
       try {
-        fs.writeFileSync(this.filePath, JSON.stringify(this.data, null, 2), 'utf-8');
+        const fallbackData = JSON.parse(JSON.stringify(this.data));
+        if (fallbackData.settings?.aiProviderConfigs) {
+          for (const [name, config] of Object.entries(fallbackData.settings.aiProviderConfigs)) {
+            fallbackData.settings.aiProviderConfigs[name] = { ...config, apiKey: this.encryptProviderValue(config.apiKey) };
+          }
+        }
+        fs.writeFileSync(this.filePath, JSON.stringify(fallbackData, null, 2), 'utf-8');
       } catch (err) {
         console.error('[Store] Failed to save profile data:', err.message);
       }

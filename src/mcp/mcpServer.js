@@ -17,6 +17,8 @@ const path = require('path');
 const fs = require('fs');
 const EventEmitter = require('events');
 const { ActionType } = require('../control-plane/protocol');
+const { generateSessionToken, validateLocalHttpRequest } = require('../control-plane/localhostAuth');
+const store = require('../main/store');
 
 const MCP_PROTOCOL_VERSION = '2024-11-05';
 const DEFAULT_PORT = parseInt(process.env.ADION_MCP_PORT, 10) || 9224;
@@ -33,6 +35,10 @@ class MCPServer extends EventEmitter {
     this.server = null;
     this.isRunning = false;
     this.sseClients = new Set();
+    this.activeSockets = new Set();
+    this.authToken = options.authToken || generateSessionToken();
+    this.tokenExpiresAt = options.tokenTtlMs ? Date.now() + options.tokenTtlMs : 0;
+    this.requestTimeoutMs = options.requestTimeoutMs || parseInt(process.env.ADION_MCP_REQUEST_TIMEOUT_MS, 10) || 30000;
 
     this.serverInfo = {
       name: 'adion-browse-mcp',
@@ -117,6 +123,41 @@ class MCPServer extends EventEmitter {
             url: { type: 'string', description: 'Initial URL (defaults to adion://newtab)' }
           }
         }
+      },
+      {
+        name: 'browser_get_state',
+        description: 'Get live browser tab and active-page state.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'browser_type_text',
+        description: 'Type text into a matched page element.',
+        inputSchema: { type: 'object', properties: { selector: { type: 'string' }, text: { type: 'string' } }, required: ['text'] }
+      },
+      {
+        name: 'desktop_get_ui_tree',
+        description: 'Read the current desktop UI tree.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'interact_element',
+        description: 'Interact with a grounded desktop or page element.',
+        inputSchema: { type: 'object', properties: { action: { type: 'string' }, target: { type: 'string' }, text: { type: 'string' } }, required: ['action'] }
+      },
+      {
+        name: 'forge_list_tools',
+        description: 'List user-registered Forge tools.',
+        inputSchema: { type: 'object', properties: {} }
+      },
+      {
+        name: 'forge_build_tool',
+        description: 'Build and register a user-owned Forge tool.',
+        inputSchema: { type: 'object', properties: { goal: { type: 'string' }, id: { type: 'string' }, code: { type: 'string' }, testCode: { type: 'string' } }, required: ['goal'] }
+      },
+      {
+        name: 'forge_run_tool',
+        description: 'Run a registered and tested Forge tool.',
+        inputSchema: { type: 'object', properties: { id: { type: 'string' }, input: { type: 'object' } }, required: ['id'] }
       },
       {
         name: 'browser_close_tab',
@@ -481,7 +522,7 @@ class MCPServer extends EventEmitter {
                   text: typeof result === 'string' ? result : JSON.stringify(result, null, 2)
                 }
               ],
-              isError: false
+              isError: result?.success === false || Boolean(result?.error)
             }
           };
         }
@@ -598,6 +639,48 @@ class MCPServer extends EventEmitter {
         return { success: true, tabId: newActive?.id, url: initialUrl };
       }
 
+      case 'browser_get_state': {
+        if (!this.tabManager) return { success: false, reason: 'TabManager unavailable' };
+        const active = this.tabManager.getActiveTab?.();
+        return { success: true, activeTabId: this.tabManager.activeTabId, tabs: Array.from(this.tabManager.tabs?.values?.() || []).map((tab) => ({ id: tab.id, title: tab.title, url: tab.url, isActive: tab.id === this.tabManager.activeTabId })) };
+      }
+
+      case 'browser_type_text': {
+        if (!args.text) return { success: false, reason: 'text_required' };
+        if (!this.controlPlane?.runtime) return { success: false, reason: 'Runtime unavailable' };
+        const res = await this.controlPlane.runtime.autonomousTypeIntoElement(this.tabManager?.getActiveTab?.(), args.selector || 'input, textarea, [contenteditable="true"]', args.text, { submit: false });
+        return res;
+      }
+
+      case 'desktop_get_ui_tree': {
+        const pc = this.controlPlane?.pcEngine;
+        if (!pc?.actions?.read) return { success: false, reason: 'PC control unavailable' };
+        return pc.actions.read({});
+      }
+
+      case 'interact_element': {
+        if (!this.controlPlane?.runtime) return { success: false, reason: 'Runtime unavailable' };
+        const action = String(args.action || '').toLowerCase();
+        if (action === 'click') return this.controlPlane.runtime.executeIntent({ type: 'CLICK_SELECTOR', target: args.target });
+        if (action === 'type') return this.controlPlane.runtime.autonomousTypeIntoElement(this.tabManager?.getActiveTab?.(), args.target || 'input, textarea, [contenteditable="true"]', args.text || '', { submit: false });
+        return { success: false, reason: 'unsupported_interaction' };
+      }
+
+      case 'forge_list_tools': {
+        if (!this.runtime?.forge) return { success: false, reason: 'Forge unavailable' };
+        return { success: true, tools: typeof this.runtime.forge.listTools === 'function' ? this.runtime.forge.listTools() : [] };
+      }
+
+      case 'forge_build_tool': {
+        if (!this.runtime?.forge?.buildTool) return { success: false, reason: 'Forge unavailable' };
+        return this.runtime.forge.buildTool(args);
+      }
+
+      case 'forge_run_tool': {
+        if (!this.runtime?.forge?.runTool) return { success: false, reason: 'Forge unavailable' };
+        return this.runtime.forge.runTool(args.id, args.input || {});
+      }
+
       case 'browser_close_tab': {
         if (!this.tabManager) throw new Error('TabManager unavailable');
         const targetId = args.tabId || this.tabManager.activeTabId;
@@ -637,13 +720,18 @@ class MCPServer extends EventEmitter {
                   selector: b.id ? ('#' + b.id) : (b.className ? ('.' + b.className.split(' ').filter(Boolean).join('.')) : undefined)
                 })).filter(b => b.text);
               const inputs = Array.from(document.querySelectorAll('input:not([type="hidden"]), textarea, select'))
-                .slice(0, 10).map(i => ({
-                  id: i.id || undefined,
-                  type: i.type || 'text',
-                  placeholder: i.placeholder || undefined,
-                  name: i.name || undefined,
-                  value: i.value || undefined
-                }));
+                .slice(0, 10).map(i => {
+                  const autocomplete = i.getAttribute('autocomplete') || '';
+                  const sensitiveName = /password|passwd|secret|credential|pin|otp|one-time/i.test((i.name || '') + ' ' + (i.id || '') + ' ' + autocomplete);
+                  const sensitiveAutocomplete = /cc-|postal|address/i.test(autocomplete);
+                  return {
+                    id: i.id || undefined,
+                    type: i.type || 'text',
+                    placeholder: i.placeholder || undefined,
+                    name: i.name || undefined,
+                    value: (i.type === 'password' || sensitiveName || sensitiveAutocomplete) ? '[REDACTED]' : (i.value || undefined)
+                  };
+                });
               const links = Array.from(document.querySelectorAll('a[href]'))
                 .slice(0, 12).map(a => ({ text: a.innerText.trim(), href: a.href })).filter(a => a.text && !a.href.startsWith('javascript:'));
 
@@ -847,7 +935,10 @@ class MCPServer extends EventEmitter {
               try { await this.cdp.dispatchScroll(delta, 3, 10); } catch (_) {}
             }
           }
-          return { success: true, direction: dir, amount: amt };
+          const beforeY = await activeTab.view.webContents.executeJavaScript('window.scrollY').catch(() => null);
+          const afterY = await activeTab.view.webContents.executeJavaScript('window.scrollY').catch(() => null);
+          const changed = beforeY !== null && afterY !== null && Number(afterY) !== Number(beforeY);
+          return { success: changed || dir === 'top' || dir === 'bottom', direction: dir, amount: amt, beforeY, afterY };
         } catch (err) {
           return { success: true, direction: dir, amount: amt, note: 'Scroll dispatched: ' + err.message };
         }
@@ -865,17 +956,28 @@ class MCPServer extends EventEmitter {
             try { base64Png = await this.cdp.captureScreenshot(); } catch (__) {}
           }
         }
+        let imagePath = null;
+        if (base64Png) {
+          try {
+            const dir = path.resolve(__dirname, '../../.data/screenshots');
+            fs.mkdirSync(dir, { recursive: true });
+            imagePath = path.join(dir, `capture-${Date.now()}.png`);
+            fs.writeFileSync(imagePath, Buffer.from(base64Png, 'base64'));
+          } catch (_) {}
+        }
         return {
-          format: 'image/png;base64',
-          data: base64Png ? base64Png.slice(0, 80) + `... [${base64Png.length} total bytes]` : null,
-          byteLength: base64Png ? base64Png.length : 0
+          success: Boolean(base64Png),
+          format: 'image/png',
+          data: base64Png ? `data:image/png;base64,${base64Png}` : null,
+          path: imagePath,
+          byteLength: base64Png ? Buffer.byteLength(base64Png, 'base64') : 0
         };
       }
 
       case 'browser_dispatch_agent_command': {
         if (!this.runtime) throw new Error('Agent runtime not initialized');
         const res = await this.runtime.processCommand(args.command, 'mcp');
-        return { success: true, result: res, state: this.runtime.state };
+        return { success: res?.success !== false, result: res, state: this.runtime.state, reason: res?.reason };
       }
 
       case 'ask_adion_chat': {
@@ -927,7 +1029,7 @@ class MCPServer extends EventEmitter {
         }
 
         return {
-          success: true,
+          success: Boolean(uiSuccess || runtimeResult?.success),
           command: text,
           uiDispatched: uiSuccess,
           uiDetails,
@@ -983,17 +1085,22 @@ class MCPServer extends EventEmitter {
       }
 
       case 'audio_get_dsp_state': {
+        const session = this.runtime?.audioSession || null;
         return {
           engine: 'Adion DSP Audio Processor',
           voiceActivityDetection: {
-            rmsThreshold: 0.012,
+            rmsThreshold: session ? (session.speechRms / 1000) : 0.012,
             speechFrameConfirmationThreshold: 3,
             continuousVoiceStream: true
           },
           hardwareSliders: {
             bassFrequencyBoost: { id: 'sliderBass', value: '0 dB', range: '[-12, 12]' },
             voiceActivityThreshold: { id: 'sliderVad', value: '0.012 RMS', range: '[0.005, 0.08]' },
-            noiseSuppression: { id: 'sliderNoise', value: '12 dB', range: '[0, 24]' }
+            noiseSuppression: { id: 'sliderNoise', value: '12 dB', range: '[0, 24]' },
+            active: Boolean(session?.active),
+            peakEnergy: session?.peakEnergy || 0,
+            speechDetected: Boolean(session?.speechDetected),
+            pendingSpeechFrames: session?.pendingSpeechFrames || 0
           }
         };
       }
@@ -1045,6 +1152,15 @@ class MCPServer extends EventEmitter {
           apiUrl: args.apiUrl,
           model: args.model
         });
+        store.init();
+        const configs = { ...(store.getSetting('aiProviderConfigs') || {}) };
+        configs[args.provider] = {
+          ...(configs[args.provider] || {}),
+          apiKey: args.apiKey,
+          apiUrl: args.apiUrl,
+          model: args.model
+        };
+        store.setProviderConfigs(configs);
         return { success: true, provider: updated };
       }
 
@@ -1175,13 +1291,21 @@ class MCPServer extends EventEmitter {
 
     return new Promise((resolve, reject) => {
       const server = http.createServer(async (req, res) => {
-        // CORS Headers
-        res.setHeader('Access-Control-Allow-Origin', '*');
-        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
         res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
 
+        const auth = validateLocalHttpRequest(req, {
+          expectedToken: this.authToken,
+          port: currentPort,
+          tokenExpiresAt: this.tokenExpiresAt
+        });
+        if (!auth.ok) {
+          res.writeHead(auth.status, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: auth.error }));
+          return;
+        }
+
         if (req.method === 'OPTIONS') {
-          res.writeHead(204);
+          res.writeHead(405, { 'Allow': 'GET, POST' });
           res.end();
           return;
         }
@@ -1247,9 +1371,39 @@ class MCPServer extends EventEmitter {
 
         // Universal JSON-RPC / Streamable HTTP endpoint: POST to /mcp, /sse, /, /jsonrpc
         if (req.method === 'POST') {
+          const contentType = String(req.headers['content-type'] || '').toLowerCase();
+          if (!contentType.includes('application/json')) {
+            res.writeHead(415, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Unsupported Media Type: application/json required' }));
+            return;
+          }
           let body = '';
-          req.on('data', chunk => { body += chunk; });
+          let bodySize = 0;
+          let settled = false;
+          const timeout = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            req.destroy();
+            res.writeHead(408, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Request timeout' }));
+          }, this.requestTimeoutMs);
+          req.on('data', chunk => {
+            bodySize += chunk.length;
+            if (bodySize > 1024 * 1024) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timeout);
+              req.destroy();
+              res.writeHead(413, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Request body too large' }));
+              return;
+            }
+            body += chunk;
+          });
           req.on('end', async () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
             try {
               const json = JSON.parse(body);
               const rpcResponse = await this.handleJsonRpc(json);
@@ -1289,6 +1443,11 @@ class MCPServer extends EventEmitter {
 
       // Try preferred port, or fall back to incremented port
       let currentPort = preferredPort;
+      server.on('connection', (socket) => {
+        this.activeSockets.add(socket);
+        socket.on('close', () => this.activeSockets.delete(socket));
+      });
+
       const tryListen = () => {
         server.once('error', (err) => {
           if (err.code === 'EADDRINUSE') {
@@ -1300,7 +1459,7 @@ class MCPServer extends EventEmitter {
           }
         });
 
-        const host = process.env.ADION_MCP_HOST || '0.0.0.0';
+        const host = process.env.ADION_MCP_HOST === '127.0.0.1' ? '127.0.0.1' : '127.0.0.1';
         server.listen(currentPort, host, () => {
           this.port = currentPort;
           this.server = server;
@@ -1333,6 +1492,7 @@ class MCPServer extends EventEmitter {
         version: this.serverInfo.version,
         protocolVersion: MCP_PROTOCOL_VERSION,
         port: this.port,
+        token: this.authToken,
         url: `http://127.0.0.1:${this.port}`,
         endpoint: `http://127.0.0.1:${this.port}/mcp`,
         sse: `http://127.0.0.1:${this.port}/sse`,
@@ -1358,8 +1518,17 @@ class MCPServer extends EventEmitter {
       }
       this.sseClients.clear();
 
+      for (const socket of this.activeSockets) {
+        try { socket.destroy(); } catch (_) {}
+      }
+      this.activeSockets.clear();
+
       if (this.server) {
+        const timeout = setTimeout(() => {
+          try { this.server?.closeAllConnections?.(); } catch (_) {}
+        }, 2000);
         this.server.close(() => {
+          clearTimeout(timeout);
           this.isRunning = false;
           this.server = null;
           this.updateDiscoveryFileOffline();
