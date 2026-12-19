@@ -110,10 +110,16 @@ class BaseProvider {
       ].filter(Boolean);
     }).flat();
 
+    const userContent = typeof options.imageDataUrl === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(options.imageDataUrl)
+      ? [
+          { type: 'text', text: prompt },
+          { type: 'image_url', image_url: { url: options.imageDataUrl } }
+        ]
+      : prompt;
     const messages = [
       { role: 'system', content: systemPrompt },
       ...this.coalesceMessages(formattedHistory),
-      { role: 'user', content: prompt }
+      { role: 'user', content: userContent }
     ];
 
     const payload = {

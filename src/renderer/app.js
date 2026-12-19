@@ -3889,6 +3889,8 @@ document.addEventListener('DOMContentLoaded', () => {
       audioStream = null;
     }
 
+    if (typeof transcript === 'object' && transcript.skipTranscription) return;
+
     window.adionAPI.agent.stopVoice(transcript).catch(err => {
       console.error('[Voice UI] Could not stop voice session:', err);
       showAdionToast('Voice session failed to stop cleanly.', 'error');
@@ -3939,8 +3941,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnCancelAgent) {
     btnCancelAgent.addEventListener('click', () => {
-      stopMicrophoneStream();
       window.adionAPI.agent.cancelTask();
+      stopMicrophoneStream({ skipTranscription: true });
       if (voiceTts) voiceTts.stop();
       agentHudOverlay.classList.remove('visible');
     });

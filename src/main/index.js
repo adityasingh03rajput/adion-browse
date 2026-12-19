@@ -27,8 +27,10 @@ app.commandLine.appendSwitch('enable-features', 'WebRTCPipeWireCapturer');
 // OAuth workaround: hide automation indicators and disable features that fingerprint Electron
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
 app.commandLine.appendSwitch('disable-features', 'OutOfBlinkCors,BlockInsecurePrivateNetworkRequests');
-app.commandLine.appendSwitch('disable-web-security', false);
-app.commandLine.appendSwitch('disable-site-isolation-trials', true);
+if (process.env.ADION_ALLOW_INSECURE_CHROMIUM === 'true') {
+  app.commandLine.appendSwitch('disable-web-security');
+  app.commandLine.appendSwitch('disable-site-isolation-trials');
+}
 
 // Main Electron process
 let mainWindow = null;

@@ -32,6 +32,8 @@
     let lastSpokenText = '';
     let lastSpokenAt = 0;
     let pausedByUser = false;
+    let resumeSentence = 0;
+    let resumeOffset = 0;
 
     function isEnabled() {
       try {
@@ -51,6 +53,8 @@
     }
 
     function stop() {
+      resumeSentence = 0;
+      resumeOffset = 0;
       try {
         pausedByUser = false;
         if (synth && typeof synth.cancel === 'function') {
@@ -109,13 +113,16 @@
       try {
         if (options.interrupt !== false) stop();
         pausedByUser = false;
-        const utter = new UtteranceCtor(clean);
+        const utter = new UtteranceCtor(clean.slice(resumeOffset));
         const voices = typeof synth.getVoices === 'function' ? synth.getVoices() : [];
         if (Array.isArray(voices) && voices.length > 0) {
           const en = voices.find((v) => /^en/i.test(v.lang || '')) || voices[0];
           if (en) utter.voice = en;
         }
         utter.rate = options.rate || 1.05;
+        utter.addEventListener?.('boundary', (event) => {
+          if (Number.isFinite(event.charIndex)) resumeOffset = resumeOffset + event.charIndex;
+        });
         synth.speak(utter);
         lastSpokenText = clean;
         lastSpokenAt = now;

@@ -32,7 +32,12 @@ class GeminiProvider extends BaseProvider {
     }
 
     const modelToUse = options.model || this.model || 'gemini-2.0-flash';
-    const endpoint = `${this.apiUrl.replace(/\/$/, '')}/${modelToUse}:generateContent?key=${this.apiKey}`;
+    const endpoint = `${this.apiUrl.replace(/\/$/, '')}/${modelToUse}:generateContent`;
+
+    // Opt-in explicit context cache: pass a CachedContent resource name
+    // (created via POST {apiUrl}/cachedContents). It must embed the system
+    // instruction + static context; per-request history stays in contents.
+    const useCachedContent = typeof options.cachedContent === 'string' && options.cachedContent.length > 0;
 
     const userParts = [];
     if (options.imageDataUrl && typeof options.imageDataUrl === 'string') {
@@ -51,13 +56,16 @@ class GeminiProvider extends BaseProvider {
     userParts.push({ text: prompt });
 
     const payload = {
-      systemInstruction: {
-        parts: [
-          {
-            text: systemPrompt + '\nYou MUST respond strictly with raw JSON matching the required schema. Do NOT include markdown code blocks or explanations.'
-          }
-        ]
-      },
+      ...(useCachedContent ? {} : {
+        systemInstruction: {
+          parts: [
+            {
+              text: systemPrompt + '\nYou MUST respond strictly with raw JSON matching the required schema. Do NOT include markdown code blocks or explanations.'
+            }
+          ]
+        }
+      }),
+      ...(useCachedContent ? { cachedContent: options.cachedContent } : {}),
       contents: [
         ...this.coalesceMessages(options.history).map((turn) => ({
           role: turn.role === 'assistant' ? 'model' : 'user',
@@ -81,14 +89,15 @@ class GeminiProvider extends BaseProvider {
       method: 'POST',
       signal: options.signal,
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey
       },
       body: JSON.stringify(payload)
     });
 
     if (!res.ok) {
       const errBody = await res.text().catch(() => '');
-      throw new Error(`Gemini API error ${res.status}: ${errBody}`);
+      throw new Error(`Gemini API error ${res.status}: ${String(errBody).replace(/[^\x20-\x7E\n]/g, '').slice(0, 240)}`);
     }
 
     const data = await res.json();
@@ -112,7 +121,7 @@ class GeminiProvider extends BaseProvider {
     }
 
     const modelToUse = options.model || this.model || 'gemini-1.5-pro';
-    const endpoint = `${this.apiUrl.replace(/\/$/, '')}/${modelToUse}:generateContent?key=${this.apiKey}`;
+    const endpoint = `${this.apiUrl.replace(/\/$/, '')}/${modelToUse}:generateContent`;
 
     const rawHistory = Array.isArray(options.history) ? options.history : [];
     const formattedHistory = rawHistory.map(h => {
@@ -123,14 +132,18 @@ class GeminiProvider extends BaseProvider {
       ].filter(Boolean);
     }).flat();
 
+    const useCachedContent = typeof options.cachedContent === 'string' && options.cachedContent.length > 0;
     const payload = {
-      systemInstruction: {
-        parts: [
-          {
-            text: systemPrompt
-          }
-        ]
-      },
+      ...(useCachedContent ? {} : {
+        systemInstruction: {
+          parts: [
+            {
+              text: systemPrompt
+            }
+          ]
+        }
+      }),
+      ...(useCachedContent ? { cachedContent: options.cachedContent } : {}),
       contents: [
         ...this.coalesceMessages(formattedHistory).map((turn) => ({
           role: turn.role === 'assistant' ? 'model' : 'user',
@@ -158,7 +171,8 @@ class GeminiProvider extends BaseProvider {
       method: 'POST',
       signal: options.signal,
       headers: {
-        'Content-Type': 'application/json'
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey
       },
       body: JSON.stringify(payload)
     });

@@ -20,6 +20,19 @@ class AnthropicProvider extends BaseProvider {
       'claude-3-5-haiku-20241022',
       'claude-3-opus-20240229'
     ];
+    // Opt-in prompt caching (ADION_PROMPT_CACHE=1 or options.promptCaching).
+    // The system prompt is static, so an ephemeral cache breakpoint is safe.
+    this.promptCaching = options.promptCaching === true ||
+      ['1', 'true'].includes(String(process.env.ADION_PROMPT_CACHE || '').toLowerCase());
+  }
+
+  systemBlocks(systemPrompt, enabled) {
+    if (!enabled) return systemPrompt;
+    return [{
+      type: 'text',
+      text: systemPrompt,
+      cache_control: { type: 'ephemeral' }
+    }];
   }
 
   isConfigured() {
@@ -36,7 +49,7 @@ class AnthropicProvider extends BaseProvider {
     const payload = {
       model: modelToUse,
       max_tokens: 1600,
-      system: systemPrompt + '\nYou MUST respond strictly with raw JSON matching the required schema. Do NOT include markdown code blocks or explanations.',
+      system: this.systemBlocks(systemPrompt + '\nYou MUST respond strictly with raw JSON matching the required schema. Do NOT include markdown code blocks or explanations.', this.promptCaching || options.promptCaching === true),
       messages: [
         ...this.coalesceMessages(options.history).map((turn) => ({
           role: turn.role === 'assistant' ? 'assistant' : 'user',
@@ -101,7 +114,7 @@ class AnthropicProvider extends BaseProvider {
     const payload = {
       model: modelToUse,
       max_tokens: options.maxTokens || 1000,
-      system: systemPrompt,
+      system: this.systemBlocks(systemPrompt, this.promptCaching || options.promptCaching === true),
       messages: [
         ...this.coalesceMessages(formattedHistory).map((turn) => ({
           role: turn.role === 'assistant' ? 'assistant' : 'user',

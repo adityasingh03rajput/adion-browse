@@ -35,9 +35,12 @@ class GroqProvider extends BaseProvider {
       throw new Error('Groq API key is not configured');
     }
 
+    // Always include the zero-cost candidates: a pinned model
+    // (allowModelFallback === false) still rotates to them on HTTP 429,
+    // because each Groq model has an independent rate-limit bucket.
     const candidates = [
       options.model || this.model,
-      ...(options.allowModelFallback === false ? [] : this.zeroCostCandidates)
+      ...this.zeroCostCandidates
     ].filter(Boolean).filter((m, idx, arr) => arr.indexOf(m) === idx);
 
     const maxRetries = candidates.length;
@@ -115,6 +118,9 @@ class GroqProvider extends BaseProvider {
         if (status === 401 || status === 403) break;
 
         if ([400, 404, 503, 502, 504, 429].includes(status) || !res) {
+          // Pinned-model mode: only a rate limit justifies trying another
+          // Groq model; every other failure stays fatal to honor the choice.
+          if (options.allowModelFallback === false && status !== 429) break;
           const nextModel = candidates[(attempt + 1) % candidates.length];
           const retryHeader = res?.headers?.get ? res.headers.get('retry-after') : null;
           const retrySec = retryHeader ? parseFloat(retryHeader) : null;

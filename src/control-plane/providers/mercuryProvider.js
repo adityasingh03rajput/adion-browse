@@ -33,7 +33,7 @@ class MercuryProvider extends BaseProvider {
       targetUrl = targetUrl.replace(/\/+$/, '') + '/chat/completions';
     }
 
-    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 4096;
+    let maxTokens = options.max_tokens || parseInt(process.env.MERCURY_MAX_TOKENS, 10) || 8192;
 
     const headers = {
       'Content-Type': 'application/json',
@@ -62,7 +62,10 @@ class MercuryProvider extends BaseProvider {
       throw new Error(`Mercury API error ${res.status}: ${errBody.slice(0, 120)}`);
     }
 
-    let data = await res.json();
+    let data = await Promise.race([
+      res.json(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Mercury response body timeout')), Number(process.env.MERCURY_BODY_TIMEOUT_MS) || 30000))
+    ]);
     let choice = data.choices?.[0];
 
     // If truncated due to max_tokens limit while reasoning, retry with extended budget
