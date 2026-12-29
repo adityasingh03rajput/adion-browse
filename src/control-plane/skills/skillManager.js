@@ -745,6 +745,17 @@ When operating on the host PC or local workspace:
 2. NO FAKE COMPLETION: Only claim a command succeeded if verified by terminal exit code 0 and actual output.
 3. MULTI-STEP LOGIC: If a previous command checked for existence and returned empty, execute the creation step immediately.
 4. CLEAN WORKING TREE: Avoid creating unnecessary temporary clutter. Clean up scratch scripts.`
+      },
+      {
+        name: 'nvidia-noca',
+        title: 'NVIDIA NOCA Computer Use',
+        trigger: '/pc_noca',
+        description: 'Delegate desktop, browser, and terminal tasks to an existing NVIDIA NOCA sandbox and linked target.',
+        tags: ['noca', 'pc', 'computer-use', 'desktop', 'sandbox'],
+        icon: 'terminal',
+        isBuiltin: true,
+        instructions: `# NVIDIA NOCA Computer Use
+Use /pc_noca <plain-language task> to delegate directly to the remembered or unambiguously discovered ready NOCA sandbox. If several eligible sandboxes exist, ask the user to choose one with /pc_noca use <sandbox>. Do not silently switch to local Adion PC controls. Do not auto-approve NOCA tool requests; wait for the user to review and respond.`
       }
     ];
 

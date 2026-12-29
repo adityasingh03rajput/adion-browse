@@ -47,6 +47,7 @@ class Store {
         mcpServerEnabled: true, // Enabled for Claude Web and external agents
         terminalBridgeEnabled: false,
         pcControlEnabled: false,
+        nocaTarget: '',
         activeAIProvider: '',
         aiProviderConfigs: {},
         taskModeEnabled: true,  // Gemini Task Mode (Stateful loop, Work Panel, Human-in-the-Loop Takeover)

@@ -242,7 +242,30 @@ Profiles use separate Chromium session partitions for cookies and site storage. 
 
 ### Voice, PC control, and the terminal
 
-Voice transcription needs a configured Groq key or a running local Whisper endpoint. Conversation mode keeps listening until stopped; review the transcript before relying on it for consequential actions. PC screen control is currently Windows-only and requires its sidecars; an in-flight action may finish after stop.
+Voice transcription needs a configured Groq key or a running local Whisper endpoint. Conversation mode keeps listening until stopped; review the transcript before relying on it for consequential actions. Adion's native PC screen control is currently Windows-only and requires its sidecars; an in-flight action may finish after stop.
+
+#### NVIDIA NOCA mode (`/pc_noca`)
+
+Ask Adion can optionally delegate computer-use tasks to an existing NVIDIA NOCA sandbox:
+
+- Run `/pc_noca setup` to check the NOCA CLI, OpenShell gateway, model router/routes, and linked desktop sandboxes.
+- If exactly one ready sandbox is linked to a desktop VM, Adion selects and remembers it automatically. If there is more than one, select once with `/pc_noca use <sandbox>`; that preference is saved in Adion's local profile.
+- Then send short natural-language requests directly, for example `/pc_noca send hi to tillu` or `/pc_noca open Notepad and type hello`.
+- `/pc_noca --target <sandbox> <task>` overrides the remembered sandbox for one request.
+- `/pc_noca list`, `/pc_noca status`, `/pc_noca result`, and `/pc_noca stop` inspect or manage sandboxes/tasks.
+- `/pc_noca approvals [task-id]` lists pending NOCA requests; use `/pc_noca approve <request-id> [--task-id <task-id>]`, `/pc_noca deny <request-id> [--task-id <task-id>]`, or `/pc_noca reply <request-id> <message> [--task-id <task-id>]` to respond.
+
+This is an optional CLI bridge, not a bundled NOCA installation. NOCA must already be installed and configured, its gateway/model routing must be ready, and the chosen sandbox must be linked to a desktop target. Adion does not provision VMs/sandboxes, start gateways, or pass NOCA's `--approve-tools` option; NOCA's own approval policy remains active. Tasks start asynchronously, so use `/pc_noca status` to check completion.
+
+On Linux/macOS, the `noca` CLI must be on `PATH`. On Windows, Adion invokes `noca` inside WSL2 by default; install/configure NOCA there. Set `ADION_NOCA_WSL_DISTRO` if the desired WSL distribution is not the default, or `ADION_NOCA_WSL_BIN` if the CLI is not on the WSL login shell's `PATH`. Normally, choose a default once with `/pc_noca use <sandbox>` inside Ask Adion; it is saved in the local profile. `ADION_NOCA_TARGET` can optionally override that default when launching Adion. For example, in PowerShell:
+
+```powershell
+$env:ADION_NOCA_TARGET = "my-sandbox" # optional target override
+$env:ADION_NOCA_WSL_DISTRO = "Ubuntu-24.04" # optional
+npm start
+```
+
+See [NVIDIA/NOCA](https://github.com/NVIDIA/NOCA) for NOCA setup requirements.
 
 The optional terminal HTTP bridge listens on loopback and rejects browser-origin
 requests. It is not authenticated against other local processes: enable it only

@@ -10,6 +10,7 @@ const ZKPMesh = require('./zkpMesh');
 const MCPServer = require('../mcp/mcpServer');
 const TerminalBridge = require('../terminal/terminalBridge');
 const { createPcEngine } = require('../pc');
+const { createNocaClient } = require('../pc/nocaClient');
 const store = require('../main/store');
 const { IPCChannels, AgentState } = require('./protocol');
 const { createTaskModeStatus } = require('../shared/taskModeContract');
@@ -68,6 +69,15 @@ class ControlPlane {
       log: (...args) => console.log('[PcEngine]', ...args)
     });
     this.runtime.pcEngine = this.pcEngine;
+
+    // Optional bridge to an operator-configured NVIDIA NOCA installation.
+    // NOCA is not installed or provisioned by Adion; /pc_noca only talks to
+    // the explicitly selected existing sandbox.
+    this.nocaClient = createNocaClient({
+      getSavedTarget: () => store.getSetting('nocaTarget'),
+      setSavedTarget: (target) => store.setSetting('nocaTarget', target)
+    });
+    this.runtime.nocaClient = this.nocaClient;
 
     // Initialize Chromium Model Context Protocol (MCP) Server
     this.mcpServer = new MCPServer({

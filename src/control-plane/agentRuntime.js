@@ -53,6 +53,7 @@ const SkillManager = require('./skills/skillManager');
 const { ModelContextProvider } = require('./modelContextProvider');
 const BrowserTelemetry = require('./browserTelemetry');
 const VadGate = require('./vadGate');
+const { parsePcNocaCommand, NOCA_SETUP_URL } = require('../pc/nocaClient');
 
 // Only expose functions that have a concrete AgentRuntime dispatch case. The
 // catalog also contains future/IPC-only entries; those must not appear as
@@ -1208,9 +1209,180 @@ class AgentRuntime extends EventEmitter {
     return null;
   }
 
+  async executePcNocaCommand(command, source, conversationId, rawPrompt) {
+    const client = this.nocaClient;
+    let response = '';
+    let level = 'info';
+    let outcome = 'success';
+    let pageContext = { isComputerUse: true, computerUseBackend: 'noca' };
+    const clip = (value, max = 7_000) => String(value || '').trim().slice(0, max);
+    const taskIdentity = (task) => task ? `task \`${task.taskId}\` on sandbox \`${task.target}\`` : 'the selected NOCA task';
+
+    this.setState(AgentState.PARSING_INTENT, { input: rawPrompt });
+    try {
+      if (command.action === 'help') {
+        response = [
+          '**NOCA PC Use** — short natural-language tasks go straight to your selected NOCA sandbox.',
+          '',
+          '- `/pc_noca send hi to tillu` — example; you can write the task in your own words.',
+          '- `/pc_noca setup` — check the NOCA CLI, gateway, model router/routes, and ready linked sandboxes.',
+          '- `/pc_noca use <sandbox>` — remember the sandbox once; after that, no target flag is needed.',
+          '- `/pc_noca --target <sandbox> <goal>` — select a sandbox for one request.',
+          '- `/pc_noca list` — list configured NOCA sandboxes.',
+          '- `/pc_noca status` or `/pc_noca result` — inspect the last task.',
+          '- `/pc_noca stop` — request a cooperative stop.',
+          '- `/pc_noca approvals [task-id]` — inspect pending NOCA requests, then `/pc_noca approve <request-id> [--task-id <task-id>]` or `/pc_noca deny <request-id> [--task-id <task-id>]` for tool approvals.',
+          '- `/pc_noca reply <request-id> <message> [--task-id <task-id>]` — answer a NOCA feedback request.',
+          '',
+          'Requires the NOCA CLI, a ready sandbox linked to a desktop target, and NOCA services/model routing configured. On Windows, the default adapter calls `noca` through WSL2. Adion does not install/provision NOCA or pre-approve its tools.',
+          `Setup/reference: ${NOCA_SETUP_URL}`
+        ].join('\n');
+      } else {
+        if (!client) throw new Error(`NOCA integration is not initialized. See ${NOCA_SETUP_URL}.`);
+
+        switch (command.action) {
+          case 'setup': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_SETUP_CHECK' });
+            const setup = await client.getSetupStatus();
+            const lines = [
+              '**NOCA setup check**',
+              `CLI: ${setup.version.ok ? `ready — ${clip(setup.version.output, 600)}` : `needs setup — ${clip(setup.version.output, 1_000)}`}`,
+              `OpenShell gateway: ${setup.gateway.ready ? `ready (${setup.gateway.state})` : `not ready (${setup.gateway.state})${setup.gateway.output ? ` — ${clip(setup.gateway.output, 700)}` : ''}`}`,
+              `Model router: ${setup.router.healthy ? `healthy (${setup.router.providers} provider(s), ${setup.router.routeCount} route(s))` : `not ready${setup.router.output ? ` — ${clip(setup.router.output, 700)}` : ''}`}`,
+              `Required routes: ${setup.routes.missingRequired.length ? `missing ${setup.routes.missingRequired.join(', ')}` : 'noca/planning and noca/general ready'}`,
+              `Ready sandboxes linked to a desktop: ${setup.usableSandboxes.length ? setup.usableSandboxes.map((sandbox) => `\`${sandbox.id}\``).join(', ') : 'none found'}`,
+              setup.selectedTarget ? `Default sandbox: \`${setup.selectedTarget}\` — ${setup.selectedTargetUsable ? `ready${setup.autoSelected ? ' (auto-selected as the only eligible sandbox)' : ''}` : 'not found, not ready, or not linked'}` : '',
+              setup.usableSandboxes.length > 1 && !setup.selectedTarget ? 'Choose a default once: `/pc_noca use <sandbox>`.' : '',
+              !setup.usableSandboxes.length ? `Complete NOCA's target/sandbox setup and link a desktop VM, then run this check again. Setup guide: ${NOCA_SETUP_URL}` : '',
+              'Adion checks and routes tasks; it does not create VMs/sandboxes or start the NOCA gateway for you.'
+            ].filter(Boolean);
+            response = lines.join('\n');
+            if (!setup.version.ok || !setup.gateway.ready || !setup.router.healthy || setup.routes.missingRequired.length || !setup.selectedTargetUsable) {
+              level = 'warning';
+              outcome = 'failed';
+            }
+            break;
+          }
+          case 'select': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_SELECT_TARGET' });
+            const selected = await client.selectTarget(command.target);
+            pageContext = { ...pageContext, nocaTarget: selected.target };
+            response = `Saved ${selected.target} as your default NOCA sandbox. From now on, send a task directly after /pc_noca, for example: /pc_noca send hi to tillu.`;
+            level = 'success';
+            break;
+          }
+          case 'list': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_LIST' });
+            const result = await client.listSandboxes();
+            const lines = (result.sandboxes || []).map((sandbox) =>
+              `- \`${sandbox.id}\` — ${sandbox.state}${sandbox.linkedVM ? ` · linked to ${sandbox.linkedVM}` : ' · not linked to a desktop VM'}`
+            );
+            response = `**NOCA sandboxes**\n\n${lines.length ? lines.join('\n') : 'No sandbox records found.'}${client.getSavedTarget() ? `\n\nDefault: \`${client.getSavedTarget()}\`` : ''}`;
+            break;
+          }
+          case 'run': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_TASK' });
+            this.emit('feedback', { message: '🖥️ Sending this task to NVIDIA NOCA. Its configured approval policy remains in effect.', level: 'info' });
+            const task = await client.startTask(command.goal, command.target);
+            pageContext = { ...pageContext, nocaTarget: task.target, nocaTaskId: task.taskId };
+            response = [
+              `Started NOCA ${taskIdentity(task)}.`,
+              `Current state: **${task.state || 'starting'}**.`,
+              task.statusError ? `Status check is pending: ${clip(task.statusError, 1_000)}` : '',
+              'This is an asynchronous task; I am not claiming it is complete. Use `/pc_noca status` to check it or `/pc_noca stop` to request a stop.',
+              'NOCA tool approvals are not auto-approved. Use `/pc_noca approvals` to inspect pending requests.'
+            ].filter(Boolean).join('\n');
+            level = 'success';
+            break;
+          }
+          case 'status': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_STATUS' });
+            const status = await client.getTaskStatus(command.target, command.taskId);
+            pageContext = { ...pageContext, nocaTarget: status.target, nocaTaskId: status.taskId };
+            response = [
+              `**NOCA ${taskIdentity(status)}**`,
+              `State: **${status.state || 'unknown'}**${status.reason ? ` — ${clip(status.reason, 1_000)}` : ''}`,
+              ['awaiting_feedback', 'awaiting_input', 'paused'].includes(status.state)
+                ? 'NOCA is waiting for input or approval. Use `/pc_noca approvals` to inspect requests.' : '',
+              Array.isArray(status.pendingRequests) && status.pendingRequests.length
+                ? `Pending requests:\n${clip(JSON.stringify(status.pendingRequests, null, 2), 3_000)}` : '',
+              status.resultText ? `Result:\n${clip(status.resultText, 5_000)}` : '',
+              status.resultError ? `Result could not be read: ${clip(status.resultError, 1_000)}` : '',
+              status.state === 'unknown' && status.statusText ? `Status output:\n${clip(status.statusText, 2_000)}` : ''
+            ].filter(Boolean).join('\n');
+            level = ['failed', 'interrupted', 'stopped', 'canceled', 'cancelled', 'timeout', 'timed_out'].includes(status.state) ? 'warning' : 'info';
+            if (level === 'warning') outcome = 'failed';
+            break;
+          }
+          case 'result': {
+            const result = await client.getTaskResult(command.target, command.taskId);
+            pageContext = { ...pageContext, nocaTarget: result.target, nocaTaskId: result.taskId };
+            response = `**NOCA ${taskIdentity(result)} — result**\n\n${clip(result.resultText || '(No result text returned.)', 6_000)}`;
+            break;
+          }
+          case 'stop': {
+            this.setState(AgentState.EXECUTING_ACTION, { action: 'PC_NOCA_STOP' });
+            const stopped = await client.stopTask(command.target, command.taskId);
+            pageContext = { ...pageContext, nocaTarget: stopped.target, nocaTaskId: stopped.taskId };
+            response = `Stop requested for NOCA ${taskIdentity(stopped)}.\n${clip(stopped.output, 1_500)}`;
+            level = 'warning';
+            break;
+          }
+          case 'feedback': {
+            const feedback = await client.listFeedback(command.target, command.taskId);
+            pageContext = { ...pageContext, nocaTarget: feedback.target, nocaTaskId: feedback.taskId };
+            response = `**NOCA feedback/approval requests for ${taskIdentity(feedback)}**\n\n${clip(feedback.output || '(No requests returned.)', 6_000)}`;
+            break;
+          }
+          case 'approve':
+          case 'deny': {
+            const decision = await client.respondToFeedback(command.target, command.taskId, command.requestId, { decision: command.action });
+            pageContext = { ...pageContext, nocaTarget: decision.target, nocaTaskId: decision.taskId };
+            response = `Sent **${command.action}** for NOCA request \`${decision.requestId}\` on ${taskIdentity(decision)}.\n${clip(decision.output, 1_500)}`;
+            level = command.action === 'approve' ? 'success' : 'warning';
+            break;
+          }
+          case 'reply': {
+            const reply = await client.respondToFeedback(command.target, command.taskId, command.requestId, { message: command.message });
+            pageContext = { ...pageContext, nocaTarget: reply.target, nocaTaskId: reply.taskId };
+            response = `Sent your reply to NOCA request \`${reply.requestId}\` on ${taskIdentity(reply)}.\n${clip(reply.output, 1_500)}`;
+            level = 'success';
+            break;
+          }
+          default:
+            throw new Error('Unknown /pc_noca command. Type `/pc_noca` for help.');
+        }
+      }
+    } catch (error) {
+      outcome = 'failed';
+      level = 'warning';
+      response = `NOCA PC Use could not complete that request: ${clip(error?.message || 'unknown error', 2_000)}`;
+    } finally {
+      if (!response) response = 'NOCA PC Use finished without a response.';
+      this.emit('feedback', { message: response, level });
+      this.setState(AgentState.IDLE);
+      try {
+        this.sessionManager?.recordInteraction?.({
+          source,
+          rawPrompt,
+          transcription: rawPrompt,
+          pageContext,
+          modelResponse: { provider: 'noca', actions: [] },
+          status: outcome,
+          feedback: response
+        });
+      } catch (_) {}
+      try {
+        this.recordConversationTurn(source, conversationId, rawPrompt, response, pageContext, outcome);
+      } catch (_) {}
+    }
+
+    return { success: outcome === 'success', outcome, message: response };
+  }
+
   /**
-   * Process incoming voice or natural language text command
-   * Every command is planned by the AI model; there is no local fast path.
+   * Process incoming voice or text command. Natural-language tasks go through
+   * the planner; explicit slash/control commands use their dedicated route.
    */
   async processCommand(rawInput, source = 'voice', options = {}) {
     this.recentAuthPrompts = [];
@@ -1328,6 +1500,14 @@ class AgentRuntime extends EventEmitter {
     const exactPrompt = commandInput; // Strict prompt fidelity preservation
     const text = exactPrompt;
     if (!text) return;
+
+    // Explicit NOCA PC mode bypasses the browser planner and delegates only to
+    // the configured NOCA CLI/sandbox. It never silently falls back to Adion's
+    // local Windows sidecars or terminal bridge.
+    const pcNocaCommand = parsePcNocaCommand(exactPrompt);
+    if (pcNocaCommand) {
+      return this.executePcNocaCommand(pcNocaCommand, source, chatConversationId, exactPrompt);
+    }
 
     // External research is exclusive to the optional assistant chat route; voice,
     // direct actions, and mechanical browser tasks never trigger this fallback.
@@ -3105,7 +3285,7 @@ class AgentRuntime extends EventEmitter {
             const exit = await new Promise((resolve) => exec(cmd, { timeout: 3000 }, (error, stdout, stderr) => resolve({ error, stdout, stderr })));
             if (exit.error) throw exit.error;
           } catch (err) {
-            executionResult = { success: false, reason: 'SYSTEM_VOLUME_FAILED', verified: false, error: err.message }; 
+            executionResult = { success: false, reason: 'SYSTEM_VOLUME_FAILED', verified: false, error: err.message };
             break;
           }
         }
